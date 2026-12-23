@@ -2,6 +2,7 @@
 #include "hal_display.h"
 #include "hal_input.h"
 #include "sys_hw.h"
+#include "sys_log.h"
 #include "sys_wifi.h"
 #include "app_runner.h"
 #include "ui/ui_manager.h"
@@ -76,10 +77,10 @@ static void wake_screen(a7_display_t *disp, int saved_brightness) {
     if (sys_hw_get_brightness() < 10) {
         int target = (saved_brightness >= 10) ? saved_brightness : 128;
         (void)sys_hw_set_brightness(target);
-    }
-    lv_obj_t *scr = lv_screen_active();
-    if (scr) {
-        lv_obj_invalidate(scr);
+        lv_obj_t *scr = lv_screen_active();
+        if (scr) {
+            lv_obj_invalidate(scr);
+        }
     }
 }
 
@@ -117,17 +118,23 @@ int main(int argc, char **argv) {
 
     (void)signal(SIGPIPE, SIG_IGN);
 
+    sys_hw_init();
+    a7_log_init(sys_hw_is_stage2());
+    a7_logf("MAIN", "startup mode=%s", sys_hw_is_stage2() ? "Stage2(B)" : "Stage1(trial)");
+
     lv_init();
     lv_tick_set_cb(monotonic_ms_u32);
 
     a7_display_t *disp = hal_display_init(NULL);
     if (!disp) {
+        a7_logf("MAIN", "failed to initialize DRM display");
         fprintf(stderr, "a7-shell: failed to initialize DRM display\n");
         return 1;
     }
 
     lv_display_t *lv_disp = hal_display_create_lvgl(disp);
     if (!lv_disp) {
+        a7_logf("MAIN", "failed to create LVGL display");
         fprintf(stderr, "a7-shell: failed to create LVGL display\n");
         hal_display_deinit(disp);
         return 1;
@@ -138,7 +145,6 @@ int main(int argc, char **argv) {
         (void)hal_input_create_lvgl_pointer(input, lv_disp);
     }
 
-    sys_hw_init();
     a7_wifi_t *wifi = sys_wifi_init();
 
     pending_app_t pending_app;
@@ -172,15 +178,16 @@ int main(int argc, char **argv) {
             a7_app_manifest_t app_copy = pending_app.app;
             pending_app.active = false;
 
-            (void)app_runner_launch(&app_copy, disp, input);
+            a7_logf("APP", "launch id=%s exec=%s", app_copy.id, app_copy.exec_path);
+            int app_rc = app_runner_launch(&app_copy, disp, input);
+            a7_logf("APP", "exit id=%s rc=%d", app_copy.id, app_rc);
 
             if (!hal_display_is_on(disp)) {
                 wake_screen(disp, saved_brightness);
-            } else {
-                lv_obj_t *scr = lv_screen_active();
-                if (scr) {
-                    lv_obj_invalidate(scr);
-                }
+            }
+            lv_obj_t *scr = lv_screen_active();
+            if (scr) {
+                lv_obj_invalidate(scr);
             }
             last_activity_ms = monotonic_ms_u64();
             last_refresh_ms = 0;
@@ -205,14 +212,18 @@ int main(int argc, char **argv) {
 
         if (key_ev == A7_KEY_POWER_SHORT) {
             if (screen_on) {
+                a7_logf("MAIN", "power key short -> sleep");
                 sleep_screen(disp, &saved_brightness);
                 screen_on = false;
             } else {
+                a7_logf("MAIN", "power key short -> wake");
                 wake_screen(disp, saved_brightness);
                 screen_on = true;
                 last_activity_ms = now;
             }
         } else if (key_ev == A7_KEY_POWER_LONG) {
+            a7_logf("MAIN", "power key long -> power menu (was_on=%d)",
+                    screen_on ? 1 : 0);
             if (!screen_on) {
                 wake_screen(disp, saved_brightness);
                 screen_on = true;
@@ -221,9 +232,11 @@ int main(int argc, char **argv) {
             ui_manager_show_power_menu();
         } else if (key_ev == A7_KEY_HOME_SHORT) {
             if (!screen_on) {
+                a7_logf("MAIN", "home key -> wake");
                 wake_screen(disp, saved_brightness);
                 screen_on = true;
             } else {
+                a7_logf("MAIN", "home key -> home");
                 ui_manager_close_modal();
                 ui_manager_show_page(UI_PAGE_HOME);
             }
@@ -235,6 +248,7 @@ int main(int argc, char **argv) {
                 now >= last_activity_ms &&
                 (now - last_activity_ms) >=
                     (uint64_t)ui_ctx.idle_timeout_sec * 1000u) {
+                a7_logf("MAIN", "idle auto-sleep after %ds", ui_ctx.idle_timeout_sec);
                 sleep_screen(disp, &saved_brightness);
                 screen_on = false;
             }

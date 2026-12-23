@@ -1,4 +1,5 @@
 #include "sys_wifi.h"
+#include "sys_log.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -389,6 +390,7 @@ static bool poll_status_once(a7_wifi_t *w, a7_wifi_status_t *out_status) {
 }
 
 static void handle_scan(a7_wifi_t *w) {
+    a7_logf("WIFI", "scan start");
     pthread_mutex_lock(&w->lock);
     w->snap.scanning = true;
     wifi_set_msg_locked(w, "正在扫描...");
@@ -399,6 +401,7 @@ static void handle_scan(a7_wifi_t *w) {
     bool started = run_wpa_cli(scan_args, 1, out, sizeof(out), 3000);
 
     if (wait_interruptible_ms(w, A7_WIFI_SCAN_WAIT_MS)) {
+        a7_logf("WIFI", "scan interrupted");
         pthread_mutex_lock(&w->lock);
         w->snap.scanning = false;
         pthread_mutex_unlock(&w->lock);
@@ -429,9 +432,14 @@ static void handle_scan(a7_wifi_t *w) {
     }
     w->snap.scanning = false;
     pthread_mutex_unlock(&w->lock);
+    a7_logf("WIFI", "scan done ok=%d ap_count=%zu", got_results ? 1 : 0, ap_cnt);
 }
 
 static void handle_connect(a7_wifi_t *w, const char *ssid, const char *psk) {
+    bool has_psk = (psk != NULL && psk[0] != '\0');
+    a7_logf("WIFI", "connect start ssid=%s secured=%d",
+            ssid ? ssid : "", has_psk ? 1 : 0);
+
     pthread_mutex_lock(&w->lock);
     w->snap.connecting = true;
     w->snap.radio_enabled = true;
@@ -440,11 +448,11 @@ static void handle_connect(a7_wifi_t *w, const char *ssid, const char *psk) {
 
     char quoted_ssid[128];
     char quoted_psk[160];
-    bool has_psk = (psk != NULL && psk[0] != '\0');
 
     if (!ssid || ssid[0] == '\0' ||
         !format_wpa_quoted(ssid, quoted_ssid, sizeof(quoted_ssid)) ||
         (has_psk && !format_wpa_quoted(psk, quoted_psk, sizeof(quoted_psk)))) {
+        a7_logf("WIFI", "connect failed: invalid args");
         pthread_mutex_lock(&w->lock);
         w->snap.connecting = false;
         wifi_set_msg_locked(w, "参数错误");
@@ -457,6 +465,7 @@ static void handle_connect(a7_wifi_t *w, const char *ssid, const char *psk) {
     int net_id = -1;
     if (!run_wpa_cli(add_args, 1, out, sizeof(out), 3000) ||
         !parse_network_id(out, &net_id)) {
+        a7_logf("WIFI", "connect failed: add_network");
         pthread_mutex_lock(&w->lock);
         w->snap.connecting = false;
         wifi_set_msg_locked(w, "连接失败");
@@ -481,6 +490,7 @@ static void handle_connect(a7_wifi_t *w, const char *ssid, const char *psk) {
     }
 
     if (!cfg_ok) {
+        a7_logf("WIFI", "connect failed: set_network id=%d", net_id);
         const char *rm_args[] = { "remove_network", id_str };
         (void)run_wpa_cli(rm_args, 2, out, sizeof(out), 2000);
         pthread_mutex_lock(&w->lock);
@@ -502,12 +512,15 @@ static void handle_connect(a7_wifi_t *w, const char *ssid, const char *psk) {
     uint64_t deadline = wifi_now_ms() + A7_WIFI_CONNECT_WAIT_MS;
     bool connected = false;
     bool renewed_after_assoc = false;
+    char conn_ip[32];
+    conn_ip[0] = '\0';
 
     while (wifi_now_ms() < deadline) {
         a7_wifi_status_t st;
         if (poll_status_once(w, &st) && st.connected) {
             connected = true;
             if (st.ip[0] != '\0') {
+                snprintf(conn_ip, sizeof(conn_ip), "%s", st.ip);
                 break;
             }
             if (!renewed_after_assoc) {
@@ -524,9 +537,12 @@ static void handle_connect(a7_wifi_t *w, const char *ssid, const char *psk) {
     w->snap.connecting = false;
     wifi_set_msg_locked(w, connected ? "已连接" : "连接失败");
     pthread_mutex_unlock(&w->lock);
+    a7_logf("WIFI", "connect done ssid=%s connected=%d ip=%s",
+            ssid, connected ? 1 : 0, conn_ip[0] ? conn_ip : "-");
 }
 
 static void handle_disconnect(a7_wifi_t *w) {
+    a7_logf("WIFI", "disconnect requested");
     const char *args[] = { "disconnect" };
     char out[128];
     (void)run_wpa_cli(args, 1, out, sizeof(out), 2500);
@@ -539,6 +555,7 @@ static void handle_disconnect(a7_wifi_t *w) {
 }
 
 static void handle_toggle(a7_wifi_t *w, bool enable) {
+    a7_logf("WIFI", "toggle enable=%d", enable ? 1 : 0);
     char out[128];
     if (enable) {
         const char *en_args[] = { "enable_network", "all" };

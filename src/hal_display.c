@@ -1,5 +1,6 @@
 #include "hal_display.h"
 #include "hal_rotate.h"
+#include "sys_log.h"
 
 #include <drm_fourcc.h>
 #include <errno.h>
@@ -11,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 #include <xf86drm.h>
 #include <xf86drmMode.h>
@@ -18,6 +20,7 @@
 #define A7_DISPLAY_BUF_COUNT   2
 #define A7_DISPLAY_DEFAULT_DEV "/dev/dri/card0"
 #define A7_BL_POWER_PATH       "/sys/class/backlight/backlight/bl_power"
+#define A7_TP_SUSPEND_PATH     "/sys/kernel/touchscreen/tp_suspend"
 #define A7_LVGL_DRAW_LINES     86 /* 640 * 86 * 2 = 110,080 bytes (~107.5 KiB) */
 
 struct a7_display {
@@ -51,27 +54,38 @@ struct a7_display {
     bool page_flip_unsupported;
 };
 
-static bool write_bl_power(const char *val) {
-    int bl_fd = open(A7_BL_POWER_PATH, O_WRONLY | O_CLOEXEC);
-    if (bl_fd < 0) {
+static uint64_t display_now_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0;
+    }
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+static bool write_sysfs_str(const char *path, const char *val) {
+    if (!path || !val) {
+        return false;
+    }
+    int sfd = open(path, O_WRONLY | O_CLOEXEC);
+    if (sfd < 0) {
         return false;
     }
 
     size_t len = strlen(val);
     size_t written = 0;
     while (written < len) {
-        ssize_t n = write(bl_fd, val + written, len - written);
+        ssize_t n = write(sfd, val + written, len - written);
         if (n < 0) {
             if (errno == EINTR) {
                 continue;
             }
-            close(bl_fd);
+            close(sfd);
             return false;
         }
         written += (size_t)n;
     }
 
-    close(bl_fd);
+    close(sfd);
     return true;
 }
 
@@ -269,17 +283,41 @@ static void wait_pending_flip(a7_display_t *d, int timeout_ms) {
     evctx.version = DRM_EVENT_CONTEXT_VERSION;
     evctx.page_flip_handler = drm_page_flip_handler;
 
-    struct pollfd pfd;
-    pfd.fd = d->fd;
-    pfd.events = POLLIN;
-    pfd.revents = 0;
+    uint64_t deadline = display_now_ms() +
+                        (uint64_t)(timeout_ms > 0 ? timeout_ms : 1);
 
-    int rc = poll(&pfd, 1, timeout_ms);
-    if (rc > 0 && (pfd.revents & POLLIN) != 0) {
-        (void)drmHandleEvent(d->fd, &evctx);
-    } else if (rc == 0) {
-        /* Timed out waiting for VSync event; clear flag so UI never deadlocks */
-        d->flip_pending = false;
+    while (d->flip_pending) {
+        uint64_t now = display_now_ms();
+        if (now >= deadline) {
+            /* Timed out waiting for VSync event; clear flag so UI never deadlocks */
+            d->flip_pending = false;
+            break;
+        }
+
+        int rem_ms = (int)(deadline - now);
+        struct pollfd pfd;
+        pfd.fd = d->fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+
+        int rc = poll(&pfd, 1, rem_ms);
+        if (rc < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            d->flip_pending = false;
+            break;
+        }
+        if (rc == 0) {
+            d->flip_pending = false;
+            break;
+        }
+        if ((pfd.revents & POLLIN) != 0) {
+            (void)drmHandleEvent(d->fd, &evctx);
+        } else if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+            d->flip_pending = false;
+            break;
+        }
     }
 }
 
@@ -292,8 +330,11 @@ static void present_frame(a7_display_t *d) {
         wait_pending_flip(d, 50);
         int target = d->front_buf;
         memcpy(d->buf_map[target], d->phys_stage, (size_t)d->fb_size);
-        if (drmModeSetCrtc(d->fd, d->crtc_id, d->fb_id[target], 0, 0,
-                           &d->conn_id, 1, &d->mode) == 0) {
+        int rc = drmModeSetCrtc(d->fd, d->crtc_id, d->fb_id[target], 0, 0,
+                                &d->conn_id, 1, &d->mode);
+        a7_logf("DRM", "SetCrtc fb=%u buf=%d rc=%d",
+                (unsigned)d->fb_id[target], target, rc);
+        if (rc == 0) {
             d->painted = true;
             d->need_modeset = false;
             d->flip_pending = false;
@@ -325,6 +366,8 @@ static void present_frame(a7_display_t *d) {
         }
         /* Driver refused PageFlip: switch permanently to flicker-free in-place
          * front-buffer update instead of triggering full SetCrtc modesets. */
+        a7_logf("DRM", "PageFlip unsupported (rc=%d errno=%d), falling back to front-buf",
+                rc, errno);
         d->page_flip_unsupported = true;
         d->flip_pending = false;
     }
@@ -411,6 +454,18 @@ a7_display_t *hal_display_init(const char *drm_path) {
     d->painted = false;
     d->released = false;
     d->need_modeset = true;
+
+    a7_logf("DRM", "init ok dev=%s conn=%u crtc=%u mode=%ux%u@%u pitch=%u fb_ids=%u,%u dpms=%u",
+            path,
+            (unsigned)d->conn_id,
+            (unsigned)d->crtc_id,
+            (unsigned)d->width,
+            (unsigned)d->height,
+            (unsigned)d->mode.vrefresh,
+            (unsigned)d->pitch,
+            (unsigned)d->fb_id[0],
+            (unsigned)d->fb_id[1],
+            d->has_dpms_prop ? (unsigned)d->dpms_prop_id : 0u);
     return d;
 }
 
@@ -495,32 +550,45 @@ bool hal_display_set_power(a7_display_t *d, bool on) {
 
     if (!on) {
         wait_pending_flip(d, 50);
-        (void)write_bl_power("4\n");
+        bool bl_ok = write_sysfs_str(A7_BL_POWER_PATH, "4\n");
+        bool tp_ok = write_sysfs_str(A7_TP_SUSPEND_PATH, "1\n");
+        int dpms_rc = 0;
         if (d->has_dpms_prop) {
-            (void)drmModeConnectorSetProperty(d->fd, d->conn_id,
-                                              d->dpms_prop_id,
-                                              DRM_MODE_DPMS_OFF);
+            dpms_rc = drmModeConnectorSetProperty(d->fd, d->conn_id,
+                                                  d->dpms_prop_id,
+                                                  DRM_MODE_DPMS_OFF);
         }
+        usleep(20000);
         d->screen_on = false;
+        a7_logf("DRM", "screen OFF (bl=4 tp_suspend=1 dpms=OFF) [bl=%d tp=%d dpms=%d]",
+                bl_ok ? 1 : 0, tp_ok ? 1 : 0, dpms_rc);
         return true;
     }
 
     if (!d->released && (d->need_modeset || !d->painted)) {
         memcpy(d->buf_map[d->front_buf], d->phys_stage, (size_t)d->fb_size);
-        if (drmModeSetCrtc(d->fd, d->crtc_id, d->fb_id[d->front_buf], 0, 0,
-                           &d->conn_id, 1, &d->mode) == 0) {
+        int crtc_rc = drmModeSetCrtc(d->fd, d->crtc_id, d->fb_id[d->front_buf], 0, 0,
+                                     &d->conn_id, 1, &d->mode);
+        a7_logf("DRM", "wake SetCrtc fb=%u rc=%d",
+                (unsigned)d->fb_id[d->front_buf], crtc_rc);
+        if (crtc_rc == 0) {
             d->need_modeset = false;
             d->painted = true;
         }
     }
 
+    int dpms_rc = 0;
     if (d->has_dpms_prop) {
-        (void)drmModeConnectorSetProperty(d->fd, d->conn_id,
-                                          d->dpms_prop_id, DRM_MODE_DPMS_ON);
+        dpms_rc = drmModeConnectorSetProperty(d->fd, d->conn_id,
+                                              d->dpms_prop_id, DRM_MODE_DPMS_ON);
     }
-    usleep(15000);
-    (void)write_bl_power("0\n");
+    usleep(80000);
+    bool tp_ok = write_sysfs_str(A7_TP_SUSPEND_PATH, "0\n");
+    usleep(60000);
+    bool bl_ok = write_sysfs_str(A7_BL_POWER_PATH, "0\n");
     d->screen_on = true;
+    a7_logf("DRM", "screen ON (dpms=ON tp_suspend=0 bl=0) [dpms=%d tp=%d bl=%d]",
+            dpms_rc, tp_ok ? 1 : 0, bl_ok ? 1 : 0);
     return true;
 }
 
@@ -535,9 +603,11 @@ void hal_display_release(a7_display_t *d) {
     wait_pending_flip(d, 50);
     d->released = true;
     d->need_modeset = true;
+    int rc = 0;
     if (d->fd >= 0) {
-        (void)drmDropMaster(d->fd);
+        rc = drmDropMaster(d->fd);
     }
+    a7_logf("DRM", "release master rc=%d", rc);
 }
 
 bool hal_display_reacquire(a7_display_t *d) {
@@ -545,12 +615,15 @@ bool hal_display_reacquire(a7_display_t *d) {
         return false;
     }
 
-    (void)drmSetMaster(d->fd);
+    int master_rc = drmSetMaster(d->fd);
     d->released = false;
 
     memcpy(d->buf_map[d->front_buf], d->phys_stage, (size_t)d->fb_size);
-    if (drmModeSetCrtc(d->fd, d->crtc_id, d->fb_id[d->front_buf], 0, 0,
-                       &d->conn_id, 1, &d->mode) != 0) {
+    int crtc_rc = drmModeSetCrtc(d->fd, d->crtc_id, d->fb_id[d->front_buf], 0, 0,
+                                 &d->conn_id, 1, &d->mode);
+    a7_logf("DRM", "reacquire master_rc=%d SetCrtc fb=%u rc=%d",
+            master_rc, (unsigned)d->fb_id[d->front_buf], crtc_rc);
+    if (crtc_rc != 0) {
         d->need_modeset = true;
         return false;
     }
@@ -564,7 +637,7 @@ bool hal_display_reacquire(a7_display_t *d) {
                                               d->dpms_prop_id,
                                               DRM_MODE_DPMS_ON);
         }
-        (void)write_bl_power("0\n");
+        (void)write_sysfs_str(A7_BL_POWER_PATH, "0\n");
     }
 
     if (d->lv_disp) {

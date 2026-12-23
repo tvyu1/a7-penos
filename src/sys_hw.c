@@ -1,4 +1,5 @@
 #include "sys_hw.h"
+#include "sys_log.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -668,7 +669,9 @@ bool sys_hw_set_brightness(int val) {
     int clamped = clamp_int(val, A7_BRIGHTNESS_MIN, A7_BRIGHTNESS_MAX);
     char buf[16];
     snprintf(buf, sizeof(buf), "%d\n", clamped);
-    return write_file_text(A7_BACKLIGHT_PATH, buf);
+    bool ok = write_file_text(A7_BACKLIGHT_PATH, buf);
+    a7_logf("HW", "set_brightness val=%d ok=%d", clamped, ok ? 1 : 0);
+    return ok;
 }
 
 int sys_hw_get_volume(void) {
@@ -730,10 +733,12 @@ bool sys_hw_set_volume(int val) {
     int rc = -1;
     char *argv[] = { (char *)tm, (char *)"set", (char *)"23", val_str, NULL };
     if (!run_cmd_capture(argv, out, sizeof(out), 2000, &rc) || rc != 0) {
+        a7_logf("HW", "set_volume val=%d failed rc=%d", clamped, rc);
         return false;
     }
 
     g_cached_volume = clamped;
+    a7_logf("HW", "set_volume val=%d ok", clamped);
     return true;
 }
 
@@ -744,6 +749,7 @@ bool sys_hw_is_adb_running(void) {
 }
 
 bool sys_hw_set_adb(bool enable) {
+    a7_logf("HW", "set_adb enable=%d", enable ? 1 : 0);
     if (access("/etc/init.d/S15usb-adb", X_OK) == 0) {
         char out[256];
         int rc = -1;
@@ -753,12 +759,16 @@ bool sys_hw_set_adb(bool enable) {
             NULL
         };
         if (run_cmd_capture(argv, out, sizeof(out), 8000, &rc) && rc == 0) {
-            return enable ? sys_hw_is_adb_running() : !sys_hw_is_adb_running();
+            bool ok = enable ? sys_hw_is_adb_running() : !sys_hw_is_adb_running();
+            a7_logf("HW", "set_adb via S15usb-adb enable=%d ok=%d", enable ? 1 : 0, ok ? 1 : 0);
+            return ok;
         }
     }
 
     if (!enable) {
-        return stop_proc_by_comm("adbd");
+        bool ok = stop_proc_by_comm("adbd");
+        a7_logf("HW", "set_adb stop adbd ok=%d", ok ? 1 : 0);
+        return ok;
     }
 
     if (sys_hw_is_adb_running()) {
@@ -772,21 +782,26 @@ bool sys_hw_set_adb(bool enable) {
     };
     const char *adbd = find_exec_path(adbd_paths);
     if (!adbd || access(adbd, X_OK) != 0) {
+        a7_logf("HW", "set_adb failed: adbd not found");
         return false;
     }
 
     char *argv[] = { (char *)adbd, NULL };
     if (!spawn_detached(argv)) {
+        a7_logf("HW", "set_adb failed: spawn adbd");
         return false;
     }
 
     for (int i = 0; i < 6; i++) {
         hw_sleep_ms(50);
         if (sys_hw_is_adb_running()) {
+            a7_logf("HW", "set_adb started adbd ok");
             return true;
         }
     }
-    return sys_hw_is_adb_running();
+    bool running = sys_hw_is_adb_running();
+    a7_logf("HW", "set_adb start done running=%d", running ? 1 : 0);
+    return running;
 }
 
 bool sys_hw_is_ssh_running(void) {
@@ -796,8 +811,11 @@ bool sys_hw_is_ssh_running(void) {
 }
 
 bool sys_hw_set_ssh(bool enable) {
+    a7_logf("HW", "set_ssh enable=%d", enable ? 1 : 0);
     if (!enable) {
-        return stop_proc_by_comm("dropbear");
+        bool ok = stop_proc_by_comm("dropbear");
+        a7_logf("HW", "set_ssh stop dropbear ok=%d", ok ? 1 : 0);
+        return ok;
     }
 
     if (sys_hw_is_ssh_running()) {
@@ -857,10 +875,13 @@ bool sys_hw_set_ssh(bool enable) {
     for (int i = 0; i < 6; i++) {
         hw_sleep_ms(50);
         if (sys_hw_is_ssh_running()) {
+            a7_logf("HW", "set_ssh started dropbear ok");
             return true;
         }
     }
-    return sys_hw_is_ssh_running();
+    bool running = sys_hw_is_ssh_running();
+    a7_logf("HW", "set_ssh start done running=%d", running ? 1 : 0);
+    return running;
 }
 
 bool sys_hw_is_stage2(void) {
@@ -871,6 +892,7 @@ bool sys_hw_is_stage2(void) {
 }
 
 bool sys_hw_confirm_slot_b(void) {
+    a7_logf("HW", "confirm_slot_b start");
     static const char *const ue_paths[] = {
         "/usr/bin/update_engine",
         "/sbin/update_engine",
@@ -878,6 +900,7 @@ bool sys_hw_confirm_slot_b(void) {
     };
     const char *ue = find_exec_path(ue_paths);
     if (!ue || access(ue, X_OK) != 0) {
+        a7_logf("HW", "confirm_slot_b failed: update_engine not found");
         return false;
     }
 
@@ -885,14 +908,17 @@ bool sys_hw_confirm_slot_b(void) {
     int rc = -1;
     char *argv[] = { (char *)ue, (char *)"--misc=now", NULL };
     if (!run_cmd_capture(argv, out, sizeof(out), 10000, &rc) || rc != 0) {
+        a7_logf("HW", "confirm_slot_b failed rc=%d", rc);
         return false;
     }
 
     refresh_slot_info();
+    a7_logf("HW", "confirm_slot_b ok");
     return true;
 }
 
 bool sys_hw_switch_to_stock(void) {
+    a7_logf("HW", "switch_to_stock stage2=%d", sys_hw_is_stage2() ? 1 : 0);
     if (sys_hw_is_stage2()) {
         static const char *const ue_paths[] = {
             "/usr/bin/update_engine",
@@ -901,6 +927,7 @@ bool sys_hw_switch_to_stock(void) {
         };
         const char *ue = find_exec_path(ue_paths);
         if (!ue || access(ue, X_OK) != 0) {
+            a7_logf("HW", "switch_to_stock failed: update_engine not found");
             return false;
         }
 
@@ -909,21 +936,27 @@ bool sys_hw_switch_to_stock(void) {
         int rc = -1;
         char *argv[] = { (char *)ue, (char *)"--misc=other", NULL };
         if (!run_cmd_capture(argv, out, sizeof(out), 10000, &rc) || rc != 0) {
+            a7_logf("HW", "switch_to_stock failed rc=%d", rc);
             return false;
         }
 
+        a7_logf("HW", "switch_to_stock slot switched, rebooting");
         sys_hw_reboot();
         return true;
     }
 
     if (access(A7_STAGE1_CTL_PATH, X_OK) != 0) {
+        a7_logf("HW", "switch_to_stock failed: a7os-ctl not found");
         return false;
     }
     char *ctl_argv[] = { (char *)A7_STAGE1_CTL_PATH, (char *)"restore", NULL };
-    return spawn_detached(ctl_argv);
+    bool ok = spawn_detached(ctl_argv);
+    a7_logf("HW", "switch_to_stock stage1 restore ok=%d", ok ? 1 : 0);
+    return ok;
 }
 
 void sys_hw_reboot(void) {
+    a7_logf("HW", "reboot requested");
     static const char *const reboot_paths[] = {
         "/sbin/reboot",
         "/usr/sbin/reboot",
@@ -943,6 +976,7 @@ void sys_hw_reboot(void) {
 }
 
 void sys_hw_poweroff(void) {
+    a7_logf("HW", "poweroff requested");
     static const char *const poweroff_paths[] = {
         "/sbin/poweroff",
         "/usr/sbin/poweroff",
