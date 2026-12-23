@@ -41,6 +41,11 @@ setup_gadget() {
         echo 500 > "$CFG/MaxPower"
         echo "adb" > "$CFG/strings/0x409/configuration"
         [ -e "$CFG/f1" ] || ln -s "$FUNC" "$CFG/f1"
+
+        echo 1 > "$GADGET/os_desc/use" 2>/dev/null || true
+        echo 0x1 > "$GADGET/os_desc/b_vendor_code" 2>/dev/null || true
+        echo "MSFT100" > "$GADGET/os_desc/qw_sign" 2>/dev/null || true
+        [ -e "$GADGET/os_desc/b.1" ] || ln -s "$CFG" "$GADGET/os_desc/b.1" 2>/dev/null || true
     fi
 
     mkdir -p "$FFS_DIR"
@@ -64,7 +69,7 @@ start_adbd_loop() {
     setsid /bin/sh -c '
         echo "$$" > /var/run/adbd-respawn.pid
         while [ ! -f /tmp/adbd.stop ]; do
-            if ! ps | awk "\$5 == \"/usr/bin/adbd\" || \$5 == \"adbd\" {found=1} END {exit !found}"; then
+            if ! ps | grep -q "[ /]adbd$"; then
                 /usr/bin/adbd </dev/null >/dev/null 2>&1
             fi
             sleep 1
