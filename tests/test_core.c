@@ -1,0 +1,364 @@
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "hal_rotate.h"
+#include "sys_hw_parse.h"
+#include "sys_wifi_parse.h"
+
+static uint16_t read_phys_px(const uint8_t *fb, uint32_t pitch, int px, int py) {
+    uint16_t v = 0;
+    memcpy(&v, fb + (size_t)py * pitch + (size_t)px * 2, sizeof(v));
+    return v;
+}
+
+static void test_hal_rotate_corners_and_pitch(void) {
+    const uint32_t pitch = 352; /* 176 px aligned instead of 172 * 2 = 344 */
+    uint8_t *fb = (uint8_t *)calloc((size_t)A7_PHYS_H, pitch);
+    uint16_t *src = (uint16_t *)calloc((size_t)A7_LOGICAL_W * A7_LOGICAL_H, sizeof(uint16_t));
+    assert(fb && src);
+
+    /* Fill sentinel pattern in padding bytes of every row to verify no padding corruption */
+    for (int py = 0; py < A7_PHYS_H; py++) {
+        memset(fb + (size_t)py * pitch + A7_PHYS_W * 2, 0xA5, pitch - A7_PHYS_W * 2);
+    }
+
+    /* Mark 4 logical corners */
+    src[0 * A7_LOGICAL_W + 0] = 0x1111;       /* (0, 0) -> (0, 639) */
+    src[0 * A7_LOGICAL_W + 639] = 0x2222;     /* (639, 0) -> (0, 0) */
+    src[171 * A7_LOGICAL_W + 0] = 0x3333;     /* (0, 171) -> (171, 639) */
+    src[171 * A7_LOGICAL_W + 639] = 0x4444;   /* (639, 171) -> (171, 0) */
+    src[10 * A7_LOGICAL_W + 25] = 0x5678;     /* (25, 10) -> (10, 614) */
+
+    hal_rotate_rgb565_270(src, 0, 0, A7_LOGICAL_W - 1, A7_LOGICAL_H - 1, fb, pitch);
+
+    assert(read_phys_px(fb, pitch, 0, 639) == 0x1111);
+    assert(read_phys_px(fb, pitch, 0, 0) == 0x2222);
+    assert(read_phys_px(fb, pitch, 171, 639) == 0x3333);
+    assert(read_phys_px(fb, pitch, 171, 0) == 0x4444);
+    assert(read_phys_px(fb, pitch, 10, 614) == 0x5678);
+
+    /* Verify padding bytes untouched */
+    for (int py = 0; py < A7_PHYS_H; py++) {
+        for (uint32_t b = A7_PHYS_W * 2; b < pitch; b++) {
+            assert(fb[(size_t)py * pitch + b] == 0xA5);
+        }
+    }
+
+    /* Sub-rect update test */
+    uint16_t sub[3 * 2] = {
+        0xAAAA, 0xBBBB, 0xCCCC,
+        0xDDDD, 0xEEEE, 0xFFFF
+    };
+    hal_rotate_rgb565_270(sub, 100, 50, 102, 51, fb, pitch);
+    assert(read_phys_px(fb, pitch, 50, 639 - 100) == 0xAAAA);
+    assert(read_phys_px(fb, pitch, 50, 639 - 101) == 0xBBBB);
+    assert(read_phys_px(fb, pitch, 50, 639 - 102) == 0xCCCC);
+    assert(read_phys_px(fb, pitch, 51, 639 - 100) == 0xDDDD);
+    assert(read_phys_px(fb, pitch, 51, 639 - 101) == 0xEEEE);
+    assert(read_phys_px(fb, pitch, 51, 639 - 102) == 0xFFFF);
+
+    /* Out-of-bounds clipping & invalid arguments safety (no crash / no OOB) */
+    uint16_t oob[4 * 4];
+    for (int i = 0; i < 16; i++) oob[i] = (uint16_t)(0x7000 + i);
+    hal_rotate_rgb565_270(oob, -2, -2, 1, 1, fb, pitch);
+    assert(read_phys_px(fb, pitch, 0, 639) == 0x700A); /* (x=0,y=0) is row 2 col 2 -> index 10 */
+    assert(read_phys_px(fb, pitch, 1, 638) == 0x700F); /* (x=1,y=1) is row 3 col 3 -> index 15 */
+
+    hal_rotate_rgb565_270(oob, 638, 170, 641, 173, fb, pitch);
+    assert(read_phys_px(fb, pitch, 170, 1) == 0x7000); /* (638, 170) -> idx 0 */
+    assert(read_phys_px(fb, pitch, 171, 0) == 0x7005); /* (639, 171) -> row 1 col 1 -> idx 5 */
+
+    /* Degenerate / null inputs */
+    hal_rotate_rgb565_270(NULL, 0, 0, 10, 10, fb, pitch);
+    hal_rotate_rgb565_270(oob, 10, 10, 5, 5, fb, pitch);
+    hal_rotate_rgb565_270(oob, -10, -10, -1, -1, fb, pitch);
+    hal_rotate_rgb565_270(oob, 0, 0, 1, 1, fb, 100); /* pitch too small */
+
+    free(src);
+    free(fb);
+}
+
+static void test_proc_stat_and_cpu_percent(void) {
+    const char *s1 =
+        "cpu  1000 100 400 8000 500 0 0 0 0 0\n"
+        "cpu0 1000 100 400 8000 500 0 0 0 0 0\n";
+    const char *s2 =
+        "cpu  1250 100 500 8600 550 0 0 0 0 0\n";
+
+    a7_cpu_sample_t p1 = {0}, p2 = {0};
+    assert(a7_parse_proc_stat(s1, &p1));
+    assert(p1.total == 10000);
+    assert(p1.idle == 8500);
+
+    assert(a7_parse_proc_stat(s2, &p2));
+    assert(p2.total == 11000);
+    assert(p2.idle == 9150);
+
+    /* dt = 1000, di = 650, busy = 350 -> 35% */
+    assert(a7_calc_cpu_percent(p1, p2) == 35);
+
+    /* Guard against zero / negative deltas */
+    assert(a7_calc_cpu_percent(p1, p1) == 0);
+    assert(a7_calc_cpu_percent(p2, p1) == 0);
+
+    a7_cpu_sample_t full_busy_prev = { 100, 50 };
+    a7_cpu_sample_t full_busy_cur  = { 200, 50 };
+    assert(a7_calc_cpu_percent(full_busy_prev, full_busy_cur) == 100);
+
+    a7_cpu_sample_t all_idle_prev = { 100, 50 };
+    a7_cpu_sample_t all_idle_cur  = { 200, 150 };
+    assert(a7_calc_cpu_percent(all_idle_prev, all_idle_cur) == 0);
+
+    /* Invalid text */
+    assert(!a7_parse_proc_stat("not a stat file\n", &p1));
+    assert(!a7_parse_proc_stat(NULL, &p1));
+}
+
+static void test_meminfo(void) {
+    const char *sample =
+        "MemTotal:         115344 kB\n"
+        "MemFree:           12340 kB\n"
+        "MemAvailable:      61200 kB\n"
+        "Buffers:            2048 kB\n"
+        "SwapTotal:         65536 kB\n"
+        "SwapFree:          60000 kB\n";
+
+    a7_mem_info_t info;
+    assert(a7_parse_meminfo(sample, &info));
+    assert(info.mem_total_kb == 115344);
+    assert(info.mem_avail_kb == 61200);
+    assert(info.swap_total_kb == 65536);
+    assert(info.swap_free_kb == 60000);
+
+    /* Fallback to MemFree when MemAvailable absent */
+    const char *fallback =
+        "MemTotal:         115344 kB\n"
+        "MemFree:           22000 kB\n";
+    assert(a7_parse_meminfo(fallback, &info));
+    assert(info.mem_total_kb == 115344);
+    assert(info.mem_avail_kb == 22000);
+    assert(info.swap_total_kb == 0);
+
+    /* Missing MemTotal fails */
+    assert(!a7_parse_meminfo("MemFree: 1000 kB\n", &info));
+}
+
+static void test_battery_uevent(void) {
+    const char *rk816_charging =
+        "POWER_SUPPLY_NAME=battery\n"
+        "POWER_SUPPLY_STATUS=Charging\n"
+        "POWER_SUPPLY_PRESENT=1\n"
+        "POWER_SUPPLY_VOLTAGE_NOW=4126000\n"
+        "POWER_SUPPLY_CURRENT_NOW=450000\n"
+        "POWER_SUPPLY_CAPACITY=87\n"
+        "POWER_SUPPLY_TEMP=230\n";
+
+    a7_battery_info_t bat;
+    assert(a7_parse_battery_uevent(rk816_charging, &bat));
+    assert(bat.capacity_pct == 87);
+    assert(bat.voltage_mv == 4126);
+    assert(bat.temp_deci_c == 230);
+    assert(bat.charging == true);
+    assert(bat.usb_online == false);
+    assert(strcmp(bat.status, "Charging") == 0);
+
+    const char *rk816_full =
+        "POWER_SUPPLY_STATUS=Full\n"
+        "POWER_SUPPLY_VOLTAGE_NOW=4200000\n"
+        "POWER_SUPPLY_CAPACITY=100\n"
+        "POWER_SUPPLY_TEMP=245\n";
+    assert(a7_parse_battery_uevent(rk816_full, &bat));
+    assert(bat.capacity_pct == 100);
+    assert(bat.voltage_mv == 4200);
+    assert(bat.temp_deci_c == 245);
+    assert(bat.charging == false);
+    assert(strcmp(bat.status, "Full") == 0);
+
+    assert(!a7_parse_battery_uevent("", &bat));
+}
+
+static void test_cmdline_and_update_engine_slots(void) {
+    char slot = 0;
+
+    assert(a7_parse_cmdline_slot("console=ttyFIQ0 androidboot.slot_suffix=_a root=/dev/mmcblk0p9", &slot));
+    assert(slot == 'a');
+
+    assert(a7_parse_cmdline_slot("console=ttyFIQ0 androidboot.slot_suffix=_b root=/dev/mmcblk0p10", &slot));
+    assert(slot == 'b');
+
+    /* Fallback to root=/dev/mmcblk0p9 / p10 */
+    assert(a7_parse_cmdline_slot("console=ttyFIQ0 root=/dev/mmcblk0p9 rw", &slot));
+    assert(slot == 'a');
+
+    assert(a7_parse_cmdline_slot("console=ttyFIQ0 root=/dev/mmcblk0p10 rw", &slot));
+    assert(slot == 'b');
+
+    /* Boundary check: p90 must not match p9 */
+    assert(!a7_parse_cmdline_slot("console=ttyFIQ0 root=/dev/mmcblk0p90 rw", &slot));
+    assert(slot == '?');
+
+    assert(!a7_parse_cmdline_slot("console=ttyFIQ0 quiet", &slot));
+    assert(slot == '?');
+
+    /* Exact live A7 update_engine --misc=display output */
+    const char *ue_out =
+        "LOG_INFO: *** update_engine: Version V1.3.0 ***.\n"
+        "slot.[0]->priority = 15.\n"
+        "slot.[0]->successful_boot = 0.\n"
+        "slot.[0]->tries_remaining = 3.\n"
+        "slot.[1]->priority = 14.\n"
+        "slot.[1]->successful_boot = 1.\n"
+        "slot.[1]->tries_remaining = 2.\n";
+
+    a7_slot_info_t info;
+    assert(a7_parse_update_engine_display(ue_out, &info));
+    assert(info.valid == true);
+    assert(info.active_slot == '?');
+    assert(info.slot_a_priority == 15);
+    assert(info.slot_a_successful == 0);
+    assert(info.slot_a_tries == 3);
+    assert(info.slot_b_priority == 14);
+    assert(info.slot_b_successful == 1);
+    assert(info.slot_b_tries == 2);
+
+    /* Incomplete output returns false and valid == false */
+    const char *ue_partial =
+        "slot.[0]->priority = 15.\n"
+        "slot.[0]->successful_boot = 0.\n";
+    assert(!a7_parse_update_engine_display(ue_partial, &info));
+    assert(info.valid == false);
+}
+
+static void test_wifi_parsers(void) {
+    char buf[96];
+
+    a7_wifi_unescape_ssid("\\xe4\\xb8\\xad\\xe6\\x96\\x87WiFi", buf, sizeof(buf));
+    assert(strcmp(buf, "\xe4\xb8\xad\xe6\x96\x87WiFi") == 0); /* 中文WiFi */
+
+    a7_wifi_unescape_ssid("A\\\\B\\\"C\\tD\\nE", buf, sizeof(buf));
+    assert(strcmp(buf, "A\\B\"C\tD\nE") == 0);
+
+    /* Hidden NUL-encoded SSID unescapes to empty string */
+    a7_wifi_unescape_ssid("\\x00\\x00\\x00\\x00", buf, sizeof(buf));
+    assert(buf[0] == '\0');
+
+    const char *scan =
+        "bssid / frequency / signal level / flags / ssid\n"
+        "aa:bb:cc:dd:ee:01\t2412\t-72\t[WPA2-PSK-CCMP][ESS]\tOfficeNet\n"
+        "aa:bb:cc:dd:ee:02\t2437\t-45\t[WPA2-PSK-CCMP][ESS]\t\\xe4\\xb8\\xad\\xe6\\x96\\x87WiFi\n"
+        "aa:bb:cc:dd:ee:03\t2462\t-55\t[WPA2-PSK-CCMP][ESS]\tOfficeNet\n"
+        "aa:bb:cc:dd:ee:04\t2412\t-38\t[ESS]\t\n"
+        "aa:bb:cc:dd:ee:05\t2412\t-39\t[ESS]\t\\x00\\x00\\x00\n"
+        "aa:bb:cc:dd:ee:06\t5180\t-60\t[ESS]\tCafe Open\n";
+
+    a7_wifi_ap_t aps[A7_WIFI_MAX_APS];
+    size_t n = a7_parse_wpa_scan_results(scan, aps, A7_WIFI_MAX_APS);
+    assert(n == 3);
+
+    /* Sorted descending by RSSI */
+    assert(strcmp(aps[0].ssid, "\xe4\xb8\xad\xe6\x96\x87WiFi") == 0);
+    assert(aps[0].rssi == -45);
+    assert(aps[0].freq_mhz == 2437);
+    assert(aps[0].secured == true);
+
+    /* OfficeNet deduplicated keeping stronger -55 (freq 2462) */
+    assert(strcmp(aps[1].ssid, "OfficeNet") == 0);
+    assert(aps[1].rssi == -55);
+    assert(aps[1].freq_mhz == 2462);
+    assert(aps[1].secured == true);
+
+    /* Open network */
+    assert(strcmp(aps[2].ssid, "Cafe Open") == 0);
+    assert(aps[2].rssi == -60);
+    assert(aps[2].freq_mhz == 5180);
+    assert(aps[2].secured == false);
+
+    /* wpa_cli status */
+    const char *st_ok =
+        "bssid=aa:bb:cc:dd:ee:02\n"
+        "freq=2437\n"
+        "ssid=\\xe4\\xb8\\xad\\xe6\\x96\\x87WiFi\n"
+        "id=0\n"
+        "mode=station\n"
+        "wpa_state=COMPLETED\n"
+        "ip_address=192.168.1.42\n";
+    a7_wifi_status_t st;
+    assert(a7_parse_wpa_status(st_ok, &st));
+    assert(st.connected == true);
+    assert(strcmp(st.state, "COMPLETED") == 0);
+    assert(strcmp(st.ssid, "\xe4\xb8\xad\xe6\x96\x87WiFi") == 0);
+    assert(strcmp(st.ip, "192.168.1.42") == 0);
+
+    const char *st_disc =
+        "wpa_state=DISCONNECTED\n"
+        "address=00:11:22:33:44:55\n";
+    assert(a7_parse_wpa_status(st_disc, &st));
+    assert(st.connected == false);
+    assert(strcmp(st.state, "DISCONNECTED") == 0);
+    assert(st.ssid[0] == '\0');
+    assert(st.ip[0] == '\0');
+}
+
+static void test_app_manifest(void) {
+    const char *valid_json =
+        "{\n"
+        "  \"id\": \"reader\",\n"
+        "  \"name\": \"\\u9605\\u8bfb\\u5668 \\\"Pro\\\"\",\n"
+        "  \"exec\": \"/oem/apps/reader/run.sh\",\n"
+        "  \"cwd\": \"/oem/apps/reader\",\n"
+        "  \"icon\": \"BK\"\n"
+        "}\n";
+
+    a7_app_manifest_t m;
+    assert(a7_parse_app_manifest(valid_json, &m));
+    assert(strcmp(m.id, "reader") == 0);
+    assert(strcmp(m.name, "\xe9\x98\x85\xe8\xaf\xbb\xe5\x99\xa8 \"Pro\"") == 0);
+    assert(strcmp(m.exec_path, "/oem/apps/reader/run.sh") == 0);
+    assert(strcmp(m.cwd, "/oem/apps/reader") == 0);
+    assert(strcmp(m.icon, "BK") == 0);
+
+    /* Direct UTF-8 name, omitted cwd & icon, plus unknown nested fields */
+    const char *minimal_json =
+        "{\"extra\": {\"exec\": \"/wrong\"}, \"id\": \"calc\", "
+        "\"name\": \"\xe8\xae\xa1\xe7\xae\x97\xe5\x99\xa8\", "
+        "\"exec\": \"/usr/local/bin/calc\", \"ver\": 2}";
+    assert(a7_parse_app_manifest(minimal_json, &m));
+    assert(strcmp(m.id, "calc") == 0);
+    assert(strcmp(m.name, "\xe8\xae\xa1\xe7\xae\x97\xe5\x99\xa8") == 0);
+    assert(strcmp(m.exec_path, "/usr/local/bin/calc") == 0);
+    assert(strcmp(m.cwd, "/usr/local/bin") == 0);
+    assert(strcmp(m.icon, "") == 0);
+
+    /* Reject missing exec */
+    assert(!a7_parse_app_manifest("{\"id\":\"a\",\"name\":\"A\"}", &m));
+
+    /* Reject relative exec path */
+    assert(!a7_parse_app_manifest("{\"id\":\"a\",\"name\":\"A\",\"exec\":\"bin/app\"}", &m));
+
+    /* Reject path traversal in exec */
+    assert(!a7_parse_app_manifest("{\"id\":\"a\",\"name\":\"A\",\"exec\":\"/oem/../etc/passwd\"}", &m));
+    assert(!a7_parse_app_manifest("{\"id\":\"a\",\"name\":\"A\",\"exec\":\"/oem/apps/..\"}", &m));
+
+    /* Reject path traversal or relative cwd */
+    assert(!a7_parse_app_manifest("{\"id\":\"a\",\"name\":\"A\",\"exec\":\"/bin/true\",\"cwd\":\"../tmp\"}", &m));
+    assert(!a7_parse_app_manifest("{\"id\":\"a\",\"name\":\"A\",\"exec\":\"/bin/true\",\"cwd\":\"/tmp/../etc\"}", &m));
+
+    /* Reject missing id or name */
+    assert(!a7_parse_app_manifest("{\"id\":\"\",\"name\":\"A\",\"exec\":\"/bin/true\"}", &m));
+    assert(!a7_parse_app_manifest("{\"id\":\"a\",\"name\":\"\",\"exec\":\"/bin/true\"}", &m));
+}
+
+int main(void) {
+    test_hal_rotate_corners_and_pitch();
+    test_proc_stat_and_cpu_percent();
+    test_meminfo();
+    test_battery_uevent();
+    test_cmdline_and_update_engine_slots();
+    test_wifi_parsers();
+    test_app_manifest();
+    printf("ALL CORE UNIT TESTS PASSED\n");
+    return 0;
+}

@@ -1,0 +1,53 @@
+#ifndef A7_SYS_HW_PARSE_H
+#define A7_SYS_HW_PARSE_H
+#include <stdbool.h>
+#include <stdint.h>
+
+typedef struct {
+    uint64_t total;
+    uint64_t idle;
+} a7_cpu_sample_t;
+
+typedef struct {
+    uint32_t mem_total_kb;
+    uint32_t mem_avail_kb;
+    uint32_t swap_total_kb;
+    uint32_t swap_free_kb;
+} a7_mem_info_t;
+
+typedef struct {
+    int capacity_pct;
+    int voltage_mv;
+    int temp_deci_c;
+    bool charging;
+    bool usb_online;
+    char status[24];
+} a7_battery_info_t;
+
+typedef struct {
+    char active_slot;       /* 'a', 'b', or '?' */
+    int slot_a_priority;
+    int slot_a_tries;
+    int slot_a_successful;
+    int slot_b_priority;
+    int slot_b_tries;
+    int slot_b_successful;
+    bool valid;
+} a7_slot_info_t;
+
+typedef struct {
+    char id[48];
+    char name[64];
+    char exec_path[256];
+    char cwd[256];
+    char icon[16];
+} a7_app_manifest_t;
+
+bool a7_parse_proc_stat(const char *text, a7_cpu_sample_t *out);
+int  a7_calc_cpu_percent(a7_cpu_sample_t prev, a7_cpu_sample_t cur);
+bool a7_parse_meminfo(const char *text, a7_mem_info_t *out);
+bool a7_parse_battery_uevent(const char *text, a7_battery_info_t *out);
+bool a7_parse_cmdline_slot(const char *cmdline, char *out_slot);
+bool a7_parse_update_engine_display(const char *text, a7_slot_info_t *out);
+bool a7_parse_app_manifest(const char *json_text, a7_app_manifest_t *out);
+#endif
