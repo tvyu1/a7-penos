@@ -744,6 +744,19 @@ bool sys_hw_is_adb_running(void) {
 }
 
 bool sys_hw_set_adb(bool enable) {
+    if (access("/etc/init.d/S15usb-adb", X_OK) == 0) {
+        char out[256];
+        int rc = -1;
+        char *argv[] = {
+            (char *)"/etc/init.d/S15usb-adb",
+            (char *)(enable ? "start" : "stop"),
+            NULL
+        };
+        if (run_cmd_capture(argv, out, sizeof(out), 8000, &rc) && rc == 0) {
+            return enable ? sys_hw_is_adb_running() : !sys_hw_is_adb_running();
+        }
+    }
+
     if (!enable) {
         return stop_proc_by_comm("adbd");
     }

@@ -98,9 +98,11 @@ bind_udc() {
 
     if [ -n "$UDC" ] && [ -w "$GADGET/UDC" ]; then
         cur=$(cat "$GADGET/UDC" 2>/dev/null || true)
-        if [ -z "$cur" ]; then
-            echo "$UDC" > "$GADGET/UDC" 2>/dev/null || true
+        if [ -n "$cur" ]; then
+            echo "" > "$GADGET/UDC" 2>/dev/null || true
+            sleep 0.2
         fi
+        echo "$UDC" > "$GADGET/UDC" 2>/dev/null || true
     fi
 }
 
