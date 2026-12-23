@@ -251,6 +251,7 @@ for rel in \
     "usr/bin/vendor_storage" \
     "usr/bin/tinymix" \
     "usr/bin/update_engine" \
+    "usr/bin/get_pcba_version" \
     "usr/bin/dropbearkey" \
     "usr/bin/dropbearconvert" \
     "usr/bin/coreutils" \
