@@ -1,5 +1,6 @@
 #include "ui/ui_manager.h"
 #include "ui/ui_theme.h"
+#include "sys_log.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -13,11 +14,14 @@ static lv_obj_t *s_badge_pill = NULL;
 static lv_obj_t *s_badge_lbl = NULL;
 static lv_obj_t *s_clock_lbl = NULL;
 static lv_obj_t *s_wifi_lbl = NULL;
+static lv_obj_t *s_log_pill = NULL;
+static lv_obj_t *s_log_lbl = NULL;
 static lv_obj_t *s_adb_pill = NULL;
 static lv_obj_t *s_adb_lbl = NULL;
 static lv_obj_t *s_ssh_pill = NULL;
 static lv_obj_t *s_ssh_lbl = NULL;
 static lv_obj_t *s_ram_lbl = NULL;
+static lv_obj_t *s_bat_pill = NULL;
 static lv_obj_t *s_bat_lbl = NULL;
 
 static lv_obj_t *s_content = NULL;
@@ -59,20 +63,16 @@ static void update_topbar(const a7_hw_state_t *hw,
         return;
     }
 
-    /* Stage badge */
+    /* MIUIX pill badge */
     if (hw->is_stage2) {
-        lv_label_set_text(s_badge_lbl, "A7OS B槽");
-        lv_obj_set_style_bg_color(s_badge_pill, UI_COLOR(0x133329u), 0);
-        lv_obj_set_style_border_color(s_badge_pill, UI_COLOR(UI_COL_GREEN), 0);
+        lv_label_set_text(s_badge_lbl, "A7OS · B槽");
         lv_obj_set_style_text_color(s_badge_lbl, UI_COLOR(UI_COL_GREEN), 0);
     } else {
-        lv_label_set_text(s_badge_lbl, "A7OS 试用");
-        lv_obj_set_style_bg_color(s_badge_pill, UI_COLOR(0x1E293Bu), 0);
-        lv_obj_set_style_border_color(s_badge_pill, UI_COLOR(UI_COL_CYAN), 0);
-        lv_obj_set_style_text_color(s_badge_lbl, UI_COLOR(UI_COL_CYAN), 0);
+        lv_label_set_text(s_badge_lbl, "A7OS · 试用");
+        lv_obj_set_style_text_color(s_badge_lbl, UI_COLOR(UI_COL_BLUE), 0);
     }
 
-    /* Local time HH:MM */
+    /* Center HH:MM clock */
     time_t now_t = time(NULL);
     struct tm tm_now;
     if (localtime_r(&now_t, &tm_now) != NULL) {
@@ -84,32 +84,41 @@ static void update_topbar(const a7_hw_state_t *hw,
     /* Wi-Fi icon */
     lv_obj_set_style_text_color(
         s_wifi_lbl,
-        UI_COLOR(wifi->status.connected ? UI_COL_GREEN : UI_COL_TEXT_MUTED),
+        UI_COLOR(wifi->status.connected ? UI_COL_BLUE : UI_COL_DIM),
         0);
+
+    /* LOG pill (shown in Mi Orange only when debug logging is enabled) */
+    if (a7_log_is_enabled()) {
+        lv_obj_remove_flag(s_log_pill, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_style_bg_color(s_log_pill, UI_COLOR(UI_COL_TINT_ORANGE), 0);
+        lv_obj_set_style_text_color(s_log_lbl, UI_COLOR(UI_COL_ORANGE), 0);
+    } else {
+        lv_obj_add_flag(s_log_pill, LV_OBJ_FLAG_HIDDEN);
+    }
 
     /* ADB pill */
     if (hw->adb_running) {
-        lv_obj_set_style_bg_color(s_adb_pill, UI_COLOR(0x133329u), 0);
+        lv_obj_set_style_bg_color(s_adb_pill, UI_COLOR(UI_COL_TINT_GREEN), 0);
         lv_obj_set_style_text_color(s_adb_lbl, UI_COLOR(UI_COL_GREEN), 0);
     } else {
-        lv_obj_set_style_bg_color(s_adb_pill, UI_COLOR(UI_COL_SLATE_DARK), 0);
-        lv_obj_set_style_text_color(s_adb_lbl, UI_COLOR(UI_COL_TEXT_MUTED), 0);
+        lv_obj_set_style_bg_color(s_adb_pill, UI_COLOR(UI_COL_SURFACE), 0);
+        lv_obj_set_style_text_color(s_adb_lbl, UI_COLOR(UI_COL_DIM), 0);
     }
 
     /* SSH pill */
     if (hw->ssh_running) {
-        lv_obj_set_style_bg_color(s_ssh_pill, UI_COLOR(0x133329u), 0);
-        lv_obj_set_style_text_color(s_ssh_lbl, UI_COLOR(UI_COL_GREEN), 0);
+        lv_obj_set_style_bg_color(s_ssh_pill, UI_COLOR(UI_COL_TINT_INDIGO), 0);
+        lv_obj_set_style_text_color(s_ssh_lbl, UI_COLOR(UI_COL_INDIGO), 0);
     } else {
-        lv_obj_set_style_bg_color(s_ssh_pill, UI_COLOR(UI_COL_SLATE_DARK), 0);
-        lv_obj_set_style_text_color(s_ssh_lbl, UI_COLOR(UI_COL_TEXT_MUTED), 0);
+        lv_obj_set_style_bg_color(s_ssh_pill, UI_COLOR(UI_COL_SURFACE), 0);
+        lv_obj_set_style_text_color(s_ssh_lbl, UI_COLOR(UI_COL_DIM), 0);
     }
 
     /* Free RAM */
     unsigned free_mb = (unsigned)((hw->mem.mem_avail_kb + 512u) / 1024u);
     lv_label_set_text_fmt(s_ram_lbl, "%uM", free_mb);
 
-    /* Battery */
+    /* MIUIX Battery pill */
     int pct = hw->bat.capacity_pct;
     if (pct < 0) {
         pct = 0;
@@ -119,13 +128,15 @@ static void update_topbar(const a7_hw_state_t *hw,
 
     if (hw->bat.charging) {
         lv_label_set_text_fmt(s_bat_lbl, LV_SYMBOL_CHARGE " %d%%", pct);
+        lv_obj_set_style_bg_color(s_bat_pill, UI_COLOR(UI_COL_TINT_GREEN), 0);
         lv_obj_set_style_text_color(s_bat_lbl, UI_COLOR(UI_COL_GREEN), 0);
     } else {
         lv_label_set_text_fmt(s_bat_lbl, "%d%%", pct);
+        lv_obj_set_style_bg_color(s_bat_pill, UI_COLOR(UI_COL_SURFACE), 0);
         if (pct <= 15) {
-            lv_obj_set_style_text_color(s_bat_lbl, UI_COLOR(UI_COL_ROSE), 0);
+            lv_obj_set_style_text_color(s_bat_lbl, UI_COLOR(UI_COL_RED), 0);
         } else if (pct <= 35) {
-            lv_obj_set_style_text_color(s_bat_lbl, UI_COLOR(UI_COL_AMBER), 0);
+            lv_obj_set_style_text_color(s_bat_lbl, UI_COLOR(UI_COL_ORANGE), 0);
         } else {
             lv_obj_set_style_text_color(s_bat_lbl, UI_COLOR(UI_COL_TEXT), 0);
         }
@@ -196,10 +207,10 @@ static lv_obj_t *create_status_pill(lv_obj_t *parent, const char *text,
     lv_obj_t *pill = lv_obj_create(parent);
     ui_style_clear_container(pill);
     lv_obj_set_size(pill, LV_SIZE_CONTENT, 18);
-    lv_obj_set_style_bg_color(pill, UI_COLOR(UI_COL_SLATE_DARK), 0);
+    lv_obj_set_style_bg_color(pill, UI_COLOR(UI_COL_SURFACE), 0);
     lv_obj_set_style_bg_opa(pill, LV_OPA_COVER, 0);
-    lv_obj_set_style_radius(pill, 4, 0);
-    lv_obj_set_style_pad_hor(pill, 5, 0);
+    lv_obj_set_style_radius(pill, 9, 0);
+    lv_obj_set_style_pad_hor(pill, 6, 0);
     lv_obj_set_style_pad_ver(pill, 0, 0);
     lv_obj_set_flex_flow(pill, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(pill, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER,
@@ -208,7 +219,7 @@ static lv_obj_t *create_status_pill(lv_obj_t *parent, const char *text,
     lv_obj_t *lbl = lv_label_create(pill);
     lv_label_set_text(lbl, text);
     lv_obj_set_style_text_font(lbl, UI_FONT_14, 0);
-    lv_obj_set_style_text_color(lbl, UI_COLOR(UI_COL_TEXT_MUTED), 0);
+    lv_obj_set_style_text_color(lbl, UI_COLOR(UI_COL_DIM), 0);
     if (out_lbl) {
         *out_lbl = lbl;
     }
@@ -222,25 +233,20 @@ static void create_topbar(lv_obj_t *scr) {
     lv_obj_set_size(s_topbar, UI_W, UI_TOPBAR_H);
     lv_obj_set_style_bg_color(s_topbar, UI_COLOR(UI_COL_TOPBAR), 0);
     lv_obj_set_style_bg_opa(s_topbar, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_color(s_topbar, UI_COLOR(UI_COL_TOPBAR_BORDER), 0);
-    lv_obj_set_style_border_width(s_topbar, 1, 0);
-    lv_obj_set_style_border_side(s_topbar, LV_BORDER_SIDE_BOTTOM, 0);
 
-    /* Left group: back button + mode badge */
+    /* Left cluster (explicit width = 210): pill back button + MIUIX badge */
     lv_obj_t *left_grp = lv_obj_create(s_topbar);
     ui_style_clear_container(left_grp);
-    lv_obj_set_size(left_grp, LV_SIZE_CONTENT, UI_TOPBAR_H);
-    lv_obj_align(left_grp, LV_ALIGN_LEFT_MID, 6, 0);
+    lv_obj_set_size(left_grp, 210, UI_TOPBAR_H);
+    lv_obj_align(left_grp, LV_ALIGN_LEFT_MID, 8, 0);
     lv_obj_set_flex_flow(left_grp, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(left_grp, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER,
                           LV_FLEX_ALIGN_CENTER);
     lv_obj_set_style_pad_column(left_grp, 6, 0);
 
     s_back_btn = lv_button_create(left_grp);
-    lv_obj_set_size(s_back_btn, 68, 22);
-    ui_style_button(s_back_btn, UI_COL_SLATE_DARK, UI_COL_TEXT, 6);
-    lv_obj_set_style_border_color(s_back_btn, UI_COLOR(UI_COL_CARD_BORDER), 0);
-    lv_obj_set_style_border_width(s_back_btn, 1, 0);
+    lv_obj_set_size(s_back_btn, 64, 22);
+    ui_style_button(s_back_btn, UI_COL_MODAL, UI_COL_TEXT, 11);
     lv_obj_add_event_cb(s_back_btn, on_back_clicked, LV_EVENT_CLICKED, NULL);
     lv_obj_add_flag(s_back_btn, LV_OBJ_FLAG_HIDDEN);
 
@@ -251,43 +257,46 @@ static void create_topbar(lv_obj_t *scr) {
 
     s_badge_pill = lv_obj_create(left_grp);
     ui_style_clear_container(s_badge_pill);
-    lv_obj_set_size(s_badge_pill, LV_SIZE_CONTENT, 20);
-    lv_obj_set_style_bg_color(s_badge_pill, UI_COLOR(UI_COL_SLATE_DARK), 0);
+    lv_obj_set_size(s_badge_pill, LV_SIZE_CONTENT, 22);
+    lv_obj_set_style_bg_color(s_badge_pill, UI_COLOR(UI_COL_SURFACE), 0);
     lv_obj_set_style_bg_opa(s_badge_pill, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_color(s_badge_pill, UI_COLOR(UI_COL_CYAN), 0);
-    lv_obj_set_style_border_width(s_badge_pill, 1, 0);
-    lv_obj_set_style_radius(s_badge_pill, 6, 0);
-    lv_obj_set_style_pad_hor(s_badge_pill, 7, 0);
+    lv_obj_set_style_radius(s_badge_pill, 11, 0);
+    lv_obj_set_style_pad_hor(s_badge_pill, 9, 0);
     lv_obj_set_flex_flow(s_badge_pill, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(s_badge_pill, LV_FLEX_ALIGN_CENTER,
                           LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
 
     s_badge_lbl = lv_label_create(s_badge_pill);
-    lv_label_set_text(s_badge_lbl, "A7OS 试用");
+    lv_label_set_text(s_badge_lbl, "A7OS · 试用");
     lv_obj_set_style_text_font(s_badge_lbl, UI_FONT_14, 0);
-    lv_obj_set_style_text_color(s_badge_lbl, UI_COLOR(UI_COL_CYAN), 0);
+    lv_obj_set_style_text_color(s_badge_lbl, UI_COLOR(UI_COL_BLUE), 0);
 
-    /* Center: HH:MM clock */
+    /* Center cluster (width = 72): HH:MM clock */
     s_clock_lbl = lv_label_create(s_topbar);
+    lv_obj_set_width(s_clock_lbl, 72);
     lv_label_set_text(s_clock_lbl, "00:00");
     lv_obj_set_style_text_font(s_clock_lbl, UI_FONT_14, 0);
     lv_obj_set_style_text_color(s_clock_lbl, UI_COLOR(UI_COL_TEXT), 0);
+    lv_obj_set_style_text_align(s_clock_lbl, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_align(s_clock_lbl, LV_ALIGN_CENTER, 0, 0);
 
-    /* Right group: Wi-Fi, ADB, SSH, RAM, Battery */
+    /* Right cluster (explicit fixed width = 290, NEVER LV_SIZE_CONTENT with END) */
     lv_obj_t *right_grp = lv_obj_create(s_topbar);
     ui_style_clear_container(right_grp);
-    lv_obj_set_size(right_grp, 250, UI_TOPBAR_H);
-    lv_obj_align(right_grp, LV_ALIGN_RIGHT_MID, -6, 0);
+    lv_obj_set_size(right_grp, 290, UI_TOPBAR_H);
+    lv_obj_align(right_grp, LV_ALIGN_RIGHT_MID, -8, 0);
     lv_obj_set_flex_flow(right_grp, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(right_grp, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_CENTER,
                           LV_FLEX_ALIGN_CENTER);
-    lv_obj_set_style_pad_column(right_grp, 6, 0);
+    lv_obj_set_style_pad_column(right_grp, 5, 0);
 
     s_wifi_lbl = lv_label_create(right_grp);
     lv_label_set_text(s_wifi_lbl, LV_SYMBOL_WIFI);
     lv_obj_set_style_text_font(s_wifi_lbl, UI_FONT_14, 0);
-    lv_obj_set_style_text_color(s_wifi_lbl, UI_COLOR(UI_COL_TEXT_MUTED), 0);
+    lv_obj_set_style_text_color(s_wifi_lbl, UI_COLOR(UI_COL_DIM), 0);
+
+    s_log_pill = create_status_pill(right_grp, "LOG", &s_log_lbl);
+    lv_obj_add_flag(s_log_pill, LV_OBJ_FLAG_HIDDEN);
 
     s_adb_pill = create_status_pill(right_grp, "ADB", &s_adb_lbl);
     s_ssh_pill = create_status_pill(right_grp, "SSH", &s_ssh_lbl);
@@ -295,9 +304,20 @@ static void create_topbar(lv_obj_t *scr) {
     s_ram_lbl = lv_label_create(right_grp);
     lv_label_set_text(s_ram_lbl, "--M");
     lv_obj_set_style_text_font(s_ram_lbl, UI_FONT_14, 0);
-    lv_obj_set_style_text_color(s_ram_lbl, UI_COLOR(UI_COL_TEXT_DIM), 0);
+    lv_obj_set_style_text_color(s_ram_lbl, UI_COLOR(UI_COL_MUTED), 0);
 
-    s_bat_lbl = lv_label_create(right_grp);
+    s_bat_pill = lv_obj_create(right_grp);
+    ui_style_clear_container(s_bat_pill);
+    lv_obj_set_size(s_bat_pill, LV_SIZE_CONTENT, 20);
+    lv_obj_set_style_bg_color(s_bat_pill, UI_COLOR(UI_COL_SURFACE), 0);
+    lv_obj_set_style_bg_opa(s_bat_pill, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(s_bat_pill, 10, 0);
+    lv_obj_set_style_pad_hor(s_bat_pill, 7, 0);
+    lv_obj_set_flex_flow(s_bat_pill, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(s_bat_pill, LV_FLEX_ALIGN_CENTER,
+                          LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+    s_bat_lbl = lv_label_create(s_bat_pill);
     lv_label_set_text(s_bat_lbl, "--%");
     lv_obj_set_style_text_font(s_bat_lbl, UI_FONT_14, 0);
     lv_obj_set_style_text_color(s_bat_lbl, UI_COLOR(UI_COL_TEXT), 0);
@@ -374,11 +394,14 @@ void ui_manager_deinit(void) {
     s_badge_lbl = NULL;
     s_clock_lbl = NULL;
     s_wifi_lbl = NULL;
+    s_log_pill = NULL;
+    s_log_lbl = NULL;
     s_adb_pill = NULL;
     s_adb_lbl = NULL;
     s_ssh_pill = NULL;
     s_ssh_lbl = NULL;
     s_ram_lbl = NULL;
+    s_bat_pill = NULL;
     s_bat_lbl = NULL;
     s_content = NULL;
     memset(s_pages, 0, sizeof(s_pages));
@@ -471,20 +494,21 @@ void ui_manager_confirm(const char *title,
     ui_style_clear_container(s_modal_backdrop);
     lv_obj_set_pos(s_modal_backdrop, 0, 0);
     lv_obj_set_size(s_modal_backdrop, UI_W, UI_H);
-    lv_obj_set_style_bg_color(s_modal_backdrop, UI_COLOR(0x000000u), 0);
-    lv_obj_set_style_bg_opa(s_modal_backdrop, LV_OPA_70, 0);
+    lv_obj_set_style_bg_color(s_modal_backdrop, UI_COLOR(UI_COL_BG), 0);
+    lv_obj_set_style_bg_opa(s_modal_backdrop, 166, 0); /* 65% opacity */
     lv_obj_add_flag(s_modal_backdrop, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_move_foreground(s_modal_backdrop);
 
+    /* Authentic MIUIX alert dialog card (420x128, radius=24, #242428) */
     lv_obj_t *card = lv_obj_create(s_modal_backdrop);
-    ui_style_card(card, 12);
-    lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+    ui_style_clear_container(card);
+    lv_obj_set_style_bg_color(card, UI_COLOR(UI_COL_MODAL), 0);
+    lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(card, 24, 0);
     lv_obj_set_size(card, 420, 128);
     lv_obj_center(card);
-    lv_obj_set_style_border_color(
-        card, UI_COLOR(is_danger ? UI_COL_ROSE : UI_COL_CYAN), 0);
-    lv_obj_set_style_pad_hor(card, 16, 0);
-    lv_obj_set_style_pad_ver(card, 10, 0);
+    lv_obj_set_style_pad_hor(card, 18, 0);
+    lv_obj_set_style_pad_ver(card, 12, 0);
     lv_obj_set_flex_flow(card, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_flex_align(card, LV_FLEX_ALIGN_SPACE_BETWEEN,
                           LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
@@ -493,35 +517,35 @@ void ui_manager_confirm(const char *title,
     lv_label_set_text(title_lbl, title ? title : "确认操作");
     lv_obj_set_style_text_font(title_lbl, UI_FONT_18, 0);
     lv_obj_set_style_text_color(
-        title_lbl, UI_COLOR(is_danger ? UI_COL_ROSE : UI_COL_TEXT), 0);
+        title_lbl, UI_COLOR(is_danger ? UI_COL_RED : UI_COL_TEXT), 0);
 
     lv_obj_t *body_lbl = lv_label_create(card);
     lv_label_set_text(body_lbl, body ? body : "");
     lv_label_set_long_mode(body_lbl, LV_LABEL_LONG_WRAP);
     lv_obj_set_width(body_lbl, 384);
     lv_obj_set_style_text_font(body_lbl, UI_FONT_14, 0);
-    lv_obj_set_style_text_color(body_lbl, UI_COLOR(UI_COL_TEXT_DIM), 0);
+    lv_obj_set_style_text_color(body_lbl, UI_COLOR(UI_COL_MUTED), 0);
     lv_obj_set_style_text_align(body_lbl, LV_TEXT_ALIGN_CENTER, 0);
 
     lv_obj_t *btn_row = lv_obj_create(card);
     ui_style_clear_container(btn_row);
-    lv_obj_set_size(btn_row, 384, 34);
+    lv_obj_set_size(btn_row, 384, 36);
     lv_obj_set_flex_flow(btn_row, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(btn_row, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER,
                           LV_FLEX_ALIGN_CENTER);
-    lv_obj_set_style_pad_column(btn_row, 16, 0);
+    lv_obj_set_style_pad_column(btn_row, 12, 0);
 
     lv_obj_t *cancel_btn = lv_button_create(btn_row);
-    lv_obj_set_size(cancel_btn, 130, 32);
-    ui_style_button(cancel_btn, UI_COL_SLATE, UI_COL_TEXT, 8);
+    lv_obj_set_size(cancel_btn, 186, 36);
+    ui_style_button(cancel_btn, UI_COL_BTN_SEC, UI_COL_TEXT, 18);
     lv_obj_add_event_cb(cancel_btn, on_modal_cancel_clicked, LV_EVENT_CLICKED, NULL);
     lv_obj_t *cancel_lbl = lv_label_create(cancel_btn);
     lv_label_set_text(cancel_lbl, "取消");
     lv_obj_center(cancel_lbl);
 
     lv_obj_t *ok_btn = lv_button_create(btn_row);
-    lv_obj_set_size(ok_btn, 150, 32);
-    ui_style_button(ok_btn, is_danger ? UI_COL_ROSE : UI_COL_BLUE, UI_COL_TEXT, 8);
+    lv_obj_set_size(ok_btn, 186, 36);
+    ui_style_button(ok_btn, is_danger ? UI_COL_RED : UI_COL_BLUE, UI_COL_TEXT, 18);
     lv_obj_add_event_cb(ok_btn, on_modal_confirm_clicked, LV_EVENT_CLICKED, NULL);
     lv_obj_t *ok_lbl = lv_label_create(ok_btn);
     lv_label_set_text(ok_lbl, confirm_label ? confirm_label : "确定");
@@ -540,18 +564,21 @@ void ui_manager_show_power_menu(void) {
     ui_style_clear_container(s_modal_backdrop);
     lv_obj_set_pos(s_modal_backdrop, 0, 0);
     lv_obj_set_size(s_modal_backdrop, UI_W, UI_H);
-    lv_obj_set_style_bg_color(s_modal_backdrop, UI_COLOR(0x000000u), 0);
-    lv_obj_set_style_bg_opa(s_modal_backdrop, LV_OPA_70, 0);
+    lv_obj_set_style_bg_color(s_modal_backdrop, UI_COLOR(UI_COL_BG), 0);
+    lv_obj_set_style_bg_opa(s_modal_backdrop, 166, 0); /* 65% opacity */
     lv_obj_add_flag(s_modal_backdrop, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_move_foreground(s_modal_backdrop);
 
+    /* MIUIX power modal card */
     lv_obj_t *card = lv_obj_create(s_modal_backdrop);
-    ui_style_card(card, 12);
-    lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_size(card, 500, 110);
+    ui_style_clear_container(card);
+    lv_obj_set_style_bg_color(card, UI_COLOR(UI_COL_MODAL), 0);
+    lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(card, 24, 0);
+    lv_obj_set_size(card, 504, 118);
     lv_obj_center(card);
-    lv_obj_set_style_pad_hor(card, 14, 0);
-    lv_obj_set_style_pad_ver(card, 10, 0);
+    lv_obj_set_style_pad_hor(card, 16, 0);
+    lv_obj_set_style_pad_ver(card, 12, 0);
     lv_obj_set_flex_flow(card, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_flex_align(card, LV_FLEX_ALIGN_SPACE_BETWEEN,
                           LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
@@ -559,11 +586,11 @@ void ui_manager_show_power_menu(void) {
     lv_obj_t *hdr = lv_label_create(card);
     lv_label_set_text(hdr, LV_SYMBOL_POWER " 电源与系统操作");
     lv_obj_set_style_text_font(hdr, UI_FONT_14, 0);
-    lv_obj_set_style_text_color(hdr, UI_COLOR(UI_COL_TEXT_DIM), 0);
+    lv_obj_set_style_text_color(hdr, UI_COLOR(UI_COL_MUTED), 0);
 
     lv_obj_t *row = lv_obj_create(card);
     ui_style_clear_container(row);
-    lv_obj_set_size(row, 472, 60);
+    lv_obj_set_size(row, 472, 62);
     lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(row, LV_FLEX_ALIGN_SPACE_BETWEEN,
                           LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
@@ -572,19 +599,19 @@ void ui_manager_show_power_menu(void) {
     struct {
         const char *label;
         uint32_t bg;
+        uint32_t txt;
         lv_event_cb_t cb;
     } items[4] = {
-        { "切回原厂", UI_COL_AMBER, on_power_btn_stock },
-        { "重启",     UI_COL_BLUE,  on_power_btn_reboot },
-        { "关机",     UI_COL_ROSE,  on_power_btn_poweroff },
-        { "取消",     UI_COL_SLATE, on_modal_cancel_clicked },
+        { "切回原厂", UI_COL_BLUE,       UI_COL_TEXT,  on_power_btn_stock },
+        { "重启",     UI_COL_BTN_SEC,    UI_COL_TEXT,  on_power_btn_reboot },
+        { "关机",     UI_COL_RED,        UI_COL_TEXT,  on_power_btn_poweroff },
+        { "取消",     UI_COL_SURFACE_HI, UI_COL_MUTED, on_modal_cancel_clicked },
     };
 
     for (int i = 0; i < 4; i++) {
         lv_obj_t *btn = lv_button_create(row);
-        lv_obj_set_size(btn, 110, 56);
-        uint32_t txt = (items[i].bg == UI_COL_AMBER) ? UI_COL_BG : UI_COL_TEXT;
-        ui_style_button(btn, items[i].bg, txt, 10);
+        lv_obj_set_size(btn, 110, 60);
+        ui_style_button(btn, items[i].bg, items[i].txt, 18);
         lv_obj_add_event_cb(btn, items[i].cb, LV_EVENT_CLICKED, NULL);
 
         lv_obj_t *lbl = lv_label_create(btn);

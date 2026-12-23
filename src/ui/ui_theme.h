@@ -4,38 +4,44 @@
 #include "lvgl/lvgl.h"
 #include "fonts/a7_fonts.h"
 
-/* Display and shell layout geometry (640x172 horizontal strip) */
+/* Display and shell layout geometry (640x172 ultra-wide strip) */
 #define UI_W            640
 #define UI_H            172
-#define UI_TOPBAR_H     26
-#define UI_CONTENT_H    146
+#define UI_TOPBAR_H     28
+#define UI_CONTENT_H    144
 
-/* Dark modern slate color palette */
-#define UI_COL_BG            0x0B1220u
-#define UI_COL_TOPBAR        0x111A2Eu
-#define UI_COL_TOPBAR_BORDER 0x24324Au
-#define UI_COL_CARD          0x162238u
-#define UI_COL_CARD_PRESSED  0x223352u
-#define UI_COL_CARD_BORDER   0x293B5Au
-#define UI_COL_SURFACE       0x0F172Au
-#define UI_COL_TRACK         0x1E293Bu
+/* MIUIX (Xiaomi HyperOS Dark) color tokens */
+#define UI_COL_BG            0x000000u
+#define UI_COL_TOPBAR        0x000000u
+#define UI_COL_SURFACE       0x1C1C1Eu
+#define UI_COL_SURFACE_HI    0x2C2C30u
+#define UI_COL_SURFACE_ROW   0x252529u
+#define UI_COL_MODAL         0x242428u
+#define UI_COL_BORDER        0x2A2A2Eu
+#define UI_COL_TRACK         0x2C2C30u
+#define UI_COL_BTN_SEC       0x3A3A3Eu
 
-#define UI_COL_CYAN          0x38BDF8u
-#define UI_COL_GREEN         0x22C55Eu
-#define UI_COL_AMBER         0xF59E0Bu
-#define UI_COL_ROSE          0xF43F5Eu
-#define UI_COL_PURPLE        0xA78BFAu
-#define UI_COL_BLUE          0x2563EBu
-#define UI_COL_SLATE         0x334155u
-#define UI_COL_SLATE_DARK    0x1E293Bu
+/* Signature Mi Accents */
+#define UI_COL_BLUE          0x3482FFu
+#define UI_COL_GREEN         0x30D158u
+#define UI_COL_ORANGE        0xFF9F0Au
+#define UI_COL_RED           0xFF453Au
+#define UI_COL_INDIGO        0x5E5CE6u
+#define UI_COL_PURPLE        0xBF5AF2u
 
-#define UI_COL_TEXT          0xF8FAFCu
-#define UI_COL_TEXT_DIM      0x94A3B8u
-#define UI_COL_TEXT_MUTED    0x64748Bu
+/* Subtle tinted pill backgrounds for topbar status indicators */
+#define UI_COL_TINT_GREEN    0x132B1Au
+#define UI_COL_TINT_INDIGO   0x1C1B38u
+#define UI_COL_TINT_ORANGE   0x332005u
+
+/* Typography */
+#define UI_COL_TEXT          0xFFFFFFu
+#define UI_COL_MUTED         0x8E8E93u
+#define UI_COL_DIM           0x636366u
 
 #define UI_COLOR(hex)        lv_color_hex((hex))
 
-/* Fonts */
+/* Fonts (HarmonyOS Sans SC + Montserrat fallback for LV_SYMBOL_*) */
 #define UI_FONT_14           (&a7_font_cn_14)
 #define UI_FONT_18           (&a7_font_cn_18)
 
@@ -50,11 +56,10 @@ static inline void ui_style_clear_container(lv_obj_t *obj) {
 }
 
 static inline void ui_style_card(lv_obj_t *obj, int32_t radius) {
-    lv_obj_set_style_bg_color(obj, UI_COLOR(UI_COL_CARD), 0);
+    lv_obj_set_style_bg_color(obj, UI_COLOR(UI_COL_SURFACE), 0);
     lv_obj_set_style_bg_opa(obj, LV_OPA_COVER, 0);
-    lv_obj_set_style_bg_color(obj, UI_COLOR(UI_COL_CARD_PRESSED), LV_STATE_PRESSED);
-    lv_obj_set_style_border_color(obj, UI_COLOR(UI_COL_CARD_BORDER), 0);
-    lv_obj_set_style_border_width(obj, 1, 0);
+    lv_obj_set_style_bg_color(obj, UI_COLOR(UI_COL_SURFACE_HI), LV_STATE_PRESSED);
+    lv_obj_set_style_border_width(obj, 0, 0);
     lv_obj_set_style_outline_width(obj, 0, 0);
     lv_obj_set_style_shadow_width(obj, 0, 0);
     lv_obj_set_style_radius(obj, radius, 0);
@@ -75,13 +80,13 @@ static inline void ui_style_button(lv_obj_t *btn, uint32_t bg_hex,
     lv_obj_set_style_pad_all(btn, 0, 0);
 }
 
-static inline void ui_style_bar(lv_obj_t *bar, uint32_t ind_hex) {
+static inline void ui_style_bar(lv_obj_t *bar, uint32_t ind_hex, int32_t radius) {
     lv_obj_set_style_bg_color(bar, UI_COLOR(UI_COL_TRACK), LV_PART_MAIN);
     lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, LV_PART_MAIN);
-    lv_obj_set_style_radius(bar, 4, LV_PART_MAIN);
+    lv_obj_set_style_radius(bar, radius, LV_PART_MAIN);
     lv_obj_set_style_bg_color(bar, UI_COLOR(ind_hex), LV_PART_INDICATOR);
     lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, LV_PART_INDICATOR);
-    lv_obj_set_style_radius(bar, 4, LV_PART_INDICATOR);
+    lv_obj_set_style_radius(bar, radius, LV_PART_INDICATOR);
 }
 
 #endif /* A7_UI_THEME_H */

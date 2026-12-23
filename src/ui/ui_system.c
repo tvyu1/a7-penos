@@ -60,31 +60,30 @@ static void on_lock_slot_b_clicked(lv_event_t *e) {
                        "确认锁定", false, do_confirm_slot_b, NULL);
 }
 
-static lv_obj_t *create_action_btn(lv_obj_t *parent,
-                                   const char *icon,
-                                   const char *title,
-                                   uint32_t bg_hex,
-                                   uint32_t txt_hex,
-                                   lv_event_cb_t cb) {
+static lv_obj_t *create_action_tile(lv_obj_t *parent,
+                                    const char *icon,
+                                    const char *title,
+                                    uint32_t bg_hex,
+                                    lv_event_cb_t cb) {
     lv_obj_t *btn = lv_button_create(parent);
-    lv_obj_set_height(btn, 82);
+    lv_obj_set_height(btn, 92);
     lv_obj_set_flex_grow(btn, 1);
-    ui_style_button(btn, bg_hex, txt_hex, 10);
+    ui_style_button(btn, bg_hex, UI_COL_TEXT, 20);
     lv_obj_set_flex_flow(btn, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_flex_align(btn, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER,
                           LV_FLEX_ALIGN_CENTER);
-    lv_obj_set_style_pad_row(btn, 4, 0);
+    lv_obj_set_style_pad_row(btn, 6, 0);
     lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, NULL);
 
     lv_obj_t *ico = lv_label_create(btn);
     lv_label_set_text(ico, icon);
     lv_obj_set_style_text_font(ico, UI_FONT_18, 0);
-    lv_obj_set_style_text_color(ico, UI_COLOR(txt_hex), 0);
+    lv_obj_set_style_text_color(ico, UI_COLOR(UI_COL_TEXT), 0);
 
     lv_obj_t *lbl = lv_label_create(btn);
     lv_label_set_text(lbl, title);
     lv_obj_set_style_text_font(lbl, UI_FONT_18, 0);
-    lv_obj_set_style_text_color(lbl, UI_COLOR(txt_hex), 0);
+    lv_obj_set_style_text_color(lbl, UI_COLOR(UI_COL_TEXT), 0);
 
     return btn;
 }
@@ -96,18 +95,19 @@ lv_obj_t *ui_system_create(lv_obj_t *parent, a7_ui_ctx_t *ctx) {
     ui_style_clear_container(page);
     lv_obj_set_pos(page, 0, 0);
     lv_obj_set_size(page, UI_W, UI_CONTENT_H);
-    lv_obj_set_style_pad_all(page, 8, 0);
-    lv_obj_set_style_pad_row(page, 10, 0);
+    lv_obj_set_style_pad_hor(page, 10, 0);
+    lv_obj_set_style_pad_ver(page, 6, 0);
+    lv_obj_set_style_pad_row(page, 8, 0);
     lv_obj_set_flex_flow(page, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_flex_align(page, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER,
                           LV_FLEX_ALIGN_CENTER);
 
-    /* Top info banner (624x34) */
+    /* Top status capsule (620x32, radius=16, #1C1C1E) */
     lv_obj_t *banner = lv_obj_create(page);
-    ui_style_card(banner, 8);
+    ui_style_card(banner, 16);
     lv_obj_remove_flag(banner, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_size(banner, 624, 34);
-    lv_obj_set_style_pad_hor(banner, 12, 0);
+    lv_obj_set_size(banner, 620, 32);
+    lv_obj_set_style_pad_hor(banner, 14, 0);
     lv_obj_set_flex_flow(banner, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(banner, LV_FLEX_ALIGN_SPACE_BETWEEN,
                           LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
@@ -115,33 +115,33 @@ lv_obj_t *ui_system_create(lv_obj_t *parent, a7_ui_ctx_t *ctx) {
     s_mode_lbl = lv_label_create(banner);
     lv_label_set_text(s_mode_lbl, "当前: A槽 试用模式 (安全)");
     lv_obj_set_style_text_font(s_mode_lbl, UI_FONT_14, 0);
-    lv_obj_set_style_text_color(s_mode_lbl, UI_COLOR(UI_COL_TEXT), 0);
+    lv_obj_set_style_text_color(s_mode_lbl, UI_COLOR(UI_COL_BLUE), 0);
 
     s_slot_lbl = lv_label_create(banner);
     lv_label_set_text(s_slot_lbl, "");
     lv_obj_set_style_text_font(s_slot_lbl, UI_FONT_14, 0);
-    lv_obj_set_style_text_color(s_slot_lbl, UI_COLOR(UI_COL_TEXT_DIM), 0);
+    lv_obj_set_style_text_color(s_slot_lbl, UI_COLOR(UI_COL_MUTED), 0);
 
-    /* Action buttons row (624x86) */
+    /* Bottom squircle action tiles (620x92, radius=20) */
     lv_obj_t *row = lv_obj_create(page);
     ui_style_clear_container(row);
-    lv_obj_set_size(row, 624, 86);
+    lv_obj_set_size(row, 620, 92);
     lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(row, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER,
                           LV_FLEX_ALIGN_CENTER);
     lv_obj_set_style_pad_column(row, 10, 0);
 
-    (void)create_action_btn(row, LV_SYMBOL_LOOP, "切回原厂系统",
-                            UI_COL_BLUE, UI_COL_TEXT, on_switch_stock_clicked);
-    (void)create_action_btn(row, LV_SYMBOL_REFRESH, "重启设备",
-                            UI_COL_SLATE, UI_COL_TEXT, on_reboot_clicked);
-    (void)create_action_btn(row, LV_SYMBOL_POWER, "关机",
-                            UI_COL_ROSE, UI_COL_TEXT, on_poweroff_clicked);
+    (void)create_action_tile(row, LV_SYMBOL_LOOP, "切回原厂系统",
+                             UI_COL_BLUE, on_switch_stock_clicked);
 
-    s_lock_b_btn = create_action_btn(row, LV_SYMBOL_OK, "锁定 B 槽",
-                                     UI_COL_GREEN, UI_COL_BG,
-                                     on_lock_slot_b_clicked);
+    s_lock_b_btn = create_action_tile(row, LV_SYMBOL_OK, "锁定 B 槽",
+                                      UI_COL_GREEN, on_lock_slot_b_clicked);
     lv_obj_add_flag(s_lock_b_btn, LV_OBJ_FLAG_HIDDEN);
+
+    (void)create_action_tile(row, LV_SYMBOL_REFRESH, "重启设备",
+                             UI_COL_SURFACE_HI, on_reboot_clicked);
+    (void)create_action_tile(row, LV_SYMBOL_POWER, "关机",
+                             UI_COL_RED, on_poweroff_clicked);
 
     return page;
 }
@@ -157,7 +157,7 @@ void ui_system_update(const a7_hw_state_t *hw, const a7_wifi_snapshot_t *wifi) {
         lv_obj_set_style_text_color(s_mode_lbl, UI_COLOR(UI_COL_GREEN), 0);
     } else {
         lv_label_set_text(s_mode_lbl, "当前: A槽 试用模式 (安全)");
-        lv_obj_set_style_text_color(s_mode_lbl, UI_COLOR(UI_COL_CYAN), 0);
+        lv_obj_set_style_text_color(s_mode_lbl, UI_COLOR(UI_COL_BLUE), 0);
     }
 
     if (hw->slot.valid) {
@@ -170,13 +170,13 @@ void ui_system_update(const a7_hw_state_t *hw, const a7_wifi_snapshot_t *wifi) {
                 lv_label_set_text_fmt(s_slot_lbl, "B槽试用: 剩余 %d 次",
                                       hw->slot.slot_b_tries);
                 lv_obj_set_style_text_color(s_slot_lbl,
-                                            UI_COLOR(UI_COL_AMBER), 0);
+                                            UI_COLOR(UI_COL_ORANGE), 0);
             }
         } else {
             lv_label_set_text_fmt(s_slot_lbl, "A槽: 正常 · B槽重试 %d",
                                   hw->slot.slot_b_tries);
             lv_obj_set_style_text_color(s_slot_lbl,
-                                        UI_COLOR(UI_COL_TEXT_DIM), 0);
+                                        UI_COLOR(UI_COL_MUTED), 0);
         }
     } else {
         lv_label_set_text(s_slot_lbl, "");

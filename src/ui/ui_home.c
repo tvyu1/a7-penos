@@ -7,6 +7,7 @@
 static a7_ui_ctx_t *s_ctx = NULL;
 static lv_obj_t *s_sub_sysmon = NULL;
 static lv_obj_t *s_sub_wifi = NULL;
+static lv_obj_t *s_sub_ctrl = NULL;
 static lv_obj_t *s_sub_system = NULL;
 
 static a7_app_manifest_t s_ext_apps[A7_MAX_EXTERNAL_APPS];
@@ -25,59 +26,59 @@ static void on_ext_app_clicked(lv_event_t *e) {
 }
 
 static lv_obj_t *create_home_card(lv_obj_t *parent,
-                                  uint32_t accent_hex,
+                                  uint32_t badge_hex,
                                   const char *icon,
                                   const char *title,
                                   const char *subtitle,
                                   lv_obj_t **out_sub_lbl) {
     lv_obj_t *card = lv_obj_create(parent);
-    ui_style_card(card, 12);
+    ui_style_card(card, 22);
     lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(card, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_set_size(card, 146, 126);
-    lv_obj_set_style_pad_all(card, 0, 0);
-    lv_obj_set_style_clip_corner(card, true, 0);
+    lv_obj_set_style_pad_all(card, 12, 0);
     lv_obj_set_flex_flow(card, LV_FLEX_FLOW_COLUMN);
-    lv_obj_set_flex_align(card, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START,
-                          LV_FLEX_ALIGN_START);
-
-    /* Top 3px colored accent bar */
-    lv_obj_t *accent = lv_obj_create(card);
-    ui_style_clear_container(accent);
-    lv_obj_set_size(accent, 146, 3);
-    lv_obj_set_style_bg_color(accent, UI_COLOR(accent_hex), 0);
-    lv_obj_set_style_bg_opa(accent, LV_OPA_COVER, 0);
-    lv_obj_remove_flag(accent, LV_OBJ_FLAG_CLICKABLE);
-
-    /* Inner body */
-    lv_obj_t *body = lv_obj_create(card);
-    ui_style_clear_container(body);
-    lv_obj_set_size(body, 144, 121);
-    lv_obj_set_style_pad_hor(body, 12, 0);
-    lv_obj_set_style_pad_ver(body, 10, 0);
-    lv_obj_set_flex_flow(body, LV_FLEX_FLOW_COLUMN);
-    lv_obj_set_flex_align(body, LV_FLEX_ALIGN_SPACE_BETWEEN,
+    lv_obj_set_flex_align(card, LV_FLEX_ALIGN_SPACE_BETWEEN,
                           LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
-    lv_obj_remove_flag(body, LV_OBJ_FLAG_CLICKABLE);
 
-    lv_obj_t *icon_lbl = lv_label_create(body);
+    /* Top-left: 42x42 rounded-squircle icon badge (radius=14, solid Mi accent) */
+    lv_obj_t *badge = lv_obj_create(card);
+    ui_style_clear_container(badge);
+    lv_obj_remove_flag(badge, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_size(badge, 42, 42);
+    lv_obj_set_style_bg_color(badge, UI_COLOR(badge_hex), 0);
+    lv_obj_set_style_bg_opa(badge, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(badge, 14, 0);
+
+    lv_obj_t *icon_lbl = lv_label_create(badge);
     lv_label_set_text(icon_lbl, icon);
     lv_obj_set_style_text_font(icon_lbl, UI_FONT_18, 0);
-    lv_obj_set_style_text_color(icon_lbl, UI_COLOR(accent_hex), 0);
+    lv_obj_set_style_text_color(icon_lbl, UI_COLOR(UI_COL_TEXT), 0);
+    lv_obj_center(icon_lbl);
 
-    lv_obj_t *title_lbl = lv_label_create(body);
+    /* Bottom text stack: crisp title + muted subtitle */
+    lv_obj_t *txt_col = lv_obj_create(card);
+    ui_style_clear_container(txt_col);
+    lv_obj_remove_flag(txt_col, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_size(txt_col, 122, LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(txt_col, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(txt_col, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START,
+                          LV_FLEX_ALIGN_START);
+    lv_obj_set_style_pad_row(txt_col, 3, 0);
+
+    lv_obj_t *title_lbl = lv_label_create(txt_col);
     lv_label_set_text(title_lbl, title);
     lv_label_set_long_mode(title_lbl, LV_LABEL_LONG_DOT);
-    lv_obj_set_width(title_lbl, 120);
+    lv_obj_set_width(title_lbl, 122);
     lv_obj_set_style_text_font(title_lbl, UI_FONT_18, 0);
     lv_obj_set_style_text_color(title_lbl, UI_COLOR(UI_COL_TEXT), 0);
 
-    lv_obj_t *sub_lbl = lv_label_create(body);
+    lv_obj_t *sub_lbl = lv_label_create(txt_col);
     lv_label_set_text(sub_lbl, subtitle);
     lv_label_set_long_mode(sub_lbl, LV_LABEL_LONG_DOT);
-    lv_obj_set_width(sub_lbl, 120);
+    lv_obj_set_width(sub_lbl, 122);
     lv_obj_set_style_text_font(sub_lbl, UI_FONT_14, 0);
-    lv_obj_set_style_text_color(sub_lbl, UI_COLOR(UI_COL_TEXT_DIM), 0);
+    lv_obj_set_style_text_color(sub_lbl, UI_COLOR(UI_COL_MUTED), 0);
 
     if (out_sub_lbl) {
         *out_sub_lbl = sub_lbl;
@@ -89,6 +90,7 @@ lv_obj_t *ui_home_create(lv_obj_t *parent, a7_ui_ctx_t *ctx) {
     s_ctx = ctx;
     s_sub_sysmon = NULL;
     s_sub_wifi = NULL;
+    s_sub_ctrl = NULL;
     s_sub_system = NULL;
 
     lv_obj_t *page = lv_obj_create(parent);
@@ -98,14 +100,15 @@ lv_obj_t *ui_home_create(lv_obj_t *parent, a7_ui_ctx_t *ctx) {
     lv_obj_add_flag(page, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_scroll_dir(page, LV_DIR_HOR);
     lv_obj_set_scrollbar_mode(page, LV_SCROLLBAR_MODE_OFF);
-    lv_obj_set_style_pad_all(page, 8, 0);
+    lv_obj_set_style_pad_hor(page, 12, 0);
+    lv_obj_set_style_pad_ver(page, 8, 0);
     lv_obj_set_style_pad_column(page, 10, 0);
     lv_obj_set_flex_flow(page, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(page, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER,
                           LV_FLEX_ALIGN_CENTER);
 
     /* 1. System Monitor */
-    lv_obj_t *c_sysmon = create_home_card(page, UI_COL_CYAN, LV_SYMBOL_EYE_OPEN,
+    lv_obj_t *c_sysmon = create_home_card(page, UI_COL_BLUE, LV_SYMBOL_EYE_OPEN,
                                           "系统监控", "CPU --% · --M",
                                           &s_sub_sysmon);
     lv_obj_add_event_cb(c_sysmon, on_builtin_card_clicked, LV_EVENT_CLICKED,
@@ -118,13 +121,14 @@ lv_obj_t *ui_home_create(lv_obj_t *parent, a7_ui_ctx_t *ctx) {
                         (void *)(uintptr_t)UI_PAGE_WIFI);
 
     /* 3. Quick Controls */
-    lv_obj_t *c_ctrl = create_home_card(page, UI_COL_AMBER, LV_SYMBOL_SETTINGS,
-                                        "快捷控制", "亮度 · 音量 · 调试", NULL);
+    lv_obj_t *c_ctrl = create_home_card(page, UI_COL_ORANGE, LV_SYMBOL_SETTINGS,
+                                        "快捷控制", "亮度 · 音量 · 调试",
+                                        &s_sub_ctrl);
     lv_obj_add_event_cb(c_ctrl, on_builtin_card_clicked, LV_EVENT_CLICKED,
                         (void *)(uintptr_t)UI_PAGE_CONTROLS);
 
     /* 4. System / Dual-Boot Switch */
-    lv_obj_t *c_sys = create_home_card(page, UI_COL_ROSE, LV_SYMBOL_POWER,
+    lv_obj_t *c_sys = create_home_card(page, UI_COL_RED, LV_SYMBOL_POWER,
                                        "系统切换", "返回原厂", &s_sub_system);
     lv_obj_add_event_cb(c_sys, on_builtin_card_clicked, LV_EVENT_CLICKED,
                         (void *)(uintptr_t)UI_PAGE_SYSTEM);
@@ -167,6 +171,11 @@ void ui_home_update(const a7_hw_state_t *hw, const a7_wifi_snapshot_t *wifi) {
         } else {
             lv_label_set_text(s_sub_wifi, "未连接");
         }
+    }
+
+    if (s_sub_ctrl) {
+        lv_label_set_text_fmt(s_sub_ctrl, "亮度 %d · 音量 %d",
+                              hw->brightness, hw->volume);
     }
 
     if (s_sub_system) {
