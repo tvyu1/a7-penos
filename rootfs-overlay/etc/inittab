@@ -1,0 +1,11 @@
+# A7-PenOS Stage 2 minimal BusyBox inittab (writable ext4 B-slot)
+
+::sysinit:/bin/mount -t proc proc /proc
+::sysinit:/bin/mount -o remount,rw /
+::sysinit:/bin/mkdir -p /dev/pts /dev/shm /tmp /var/run /run
+::sysinit:/bin/mount -a 2>/dev/null
+::sysinit:/bin/hostname -F /etc/hostname
+::sysinit:/etc/init.d/rcS
+
+::shutdown:/etc/init.d/rcK
+::shutdown:/bin/umount -a -r

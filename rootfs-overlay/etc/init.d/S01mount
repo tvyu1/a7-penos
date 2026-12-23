@@ -1,0 +1,59 @@
+#!/bin/sh
+# S01mount: create /dev/block/by-name/* symlinks, ensure /userdata & /userdisk
+# are mounted, bring up loopback, and prepare runtime directories.
+
+create_by_name_links() {
+    mkdir -p /dev/block/by-name
+    ln -sf /dev/mmcblk0p1  /dev/block/by-name/env
+    ln -sf /dev/mmcblk0p2  /dev/block/by-name/idblock
+    ln -sf /dev/mmcblk0p3  /dev/block/by-name/uboot
+    ln -sf /dev/mmcblk0p4  /dev/block/by-name/misc
+    ln -sf /dev/mmcblk0p5  /dev/block/by-name/meta
+    ln -sf /dev/mmcblk0p6  /dev/block/by-name/boot_a
+    ln -sf /dev/mmcblk0p7  /dev/block/by-name/boot_b
+    ln -sf /dev/mmcblk0p8  /dev/block/by-name/recovery
+    ln -sf /dev/mmcblk0p9  /dev/block/by-name/rootfs_a
+    ln -sf /dev/mmcblk0p10 /dev/block/by-name/rootfs_b
+    ln -sf /dev/mmcblk0p11 /dev/block/by-name/userdata
+    ln -sf /dev/mmcblk0p12 /dev/block/by-name/userdisk
+}
+
+ensure_mount() {
+    dev="$1"
+    mp="$2"
+    mkdir -p "$mp"
+    if mountpoint -q "$mp"; then
+        return 0
+    fi
+    i=0
+    while [ ! -b "$dev" ] && [ "$i" -lt 30 ]; do
+        sleep 0.1
+        i=$((i + 1))
+    done
+    if [ -b "$dev" ]; then
+        mount -t ext4 -o rw,relatime "$dev" "$mp" 2>/dev/null || true
+    fi
+}
+
+case "$1" in
+    start)
+        create_by_name_links
+        ensure_mount /dev/mmcblk0p11 /userdata
+        ensure_mount /dev/mmcblk0p12 /userdisk
+
+        ifconfig lo 127.0.0.1 up 2>/dev/null || ip link set lo up 2>/dev/null || true
+
+        mkdir -p /userdata/a7os/dropbear /userdata/cfg /userdisk/a7os/apps /var/run/wpa_supplicant /var/db /tmp
+        chmod 0700 /userdata/a7os/dropbear 2>/dev/null || true
+        [ -e /tmp/resolv.conf ] || touch /tmp/resolv.conf
+        ;;
+    stop)
+        sync
+        ;;
+    *)
+        echo "Usage: $0 {start|stop}"
+        exit 1
+        ;;
+esac
+
+exit 0

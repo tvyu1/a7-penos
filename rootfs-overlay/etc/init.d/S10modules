@@ -1,0 +1,75 @@
+#!/bin/sh
+# S10modules: load minimal verified kernel modules for touch, SeekWave Wi-Fi,
+# ALSA sound, and USB DWC3/Type-C/FunctionFS gadget (ADB).
+# Excludes camera, Bluetooth (skwbt/rfcomm), MTP, and unused Wi-Fi chipsets.
+
+MODDIR="/lib/modules"
+MODLOG="/tmp/modules.log"
+
+load_mod() {
+    ko="$1"
+    modname=$(echo "$ko" | sed 's/\.ko$//; s/-/_/g')
+    if grep -q "^${modname} " /proc/modules 2>/dev/null; then
+        return 0
+    fi
+    if [ ! -f "$MODDIR/$ko" ]; then
+        echo "SKIP missing: $ko" >> "$MODLOG"
+        return 0
+    fi
+    if ! insmod "$MODDIR/$ko" >> "$MODLOG" 2>&1; then
+        echo "WARN insmod failed: $ko" >> "$MODLOG"
+    fi
+}
+
+case "$1" in
+    start)
+        : > "$MODLOG"
+
+        # 1. Capacitive touchscreen (AXS)
+        load_mod axs_ts.ko
+
+        # 2. SDIO + crypto + cfg80211/mac80211 + SeekWave Wi-Fi (Y09P_RV1106_V0)
+        load_mod dw_mmc-rockchip1.ko
+        load_mod ctr.ko
+        load_mod ccm.ko
+        load_mod libarc4.ko
+        load_mod gcm.ko
+        load_mod gf128mul.ko
+        load_mod ghash-generic.ko
+        load_mod cfg80211.ko
+        load_mod mac80211.ko
+        load_mod skw_sdio.ko
+        load_mod skw_bootcoms.ko
+        load_mod skw.ko
+
+        # 3. ALSA audio (core sound/pcm/rv1106 codec are built-in to 5.10.160)
+        load_mod snd-hwdep.ko
+        load_mod snd-rawmidi.ko
+        load_mod snd-soc-rockchip-multicodecs.ko
+        load_mod snd-soc-rockchip-sai.ko
+
+        # 4. USB core, configfs, FunctionFS gadget, Type-C CC, and DWC3 UDC
+        load_mod nls_base.ko
+        load_mod usb-common.ko
+        load_mod usbcore.ko
+        load_mod configfs.ko
+        load_mod udc-core.ko
+        load_mod libcomposite.ko
+        load_mod usb_f_fs.ko
+        load_mod typec.ko
+        load_mod tcpci_core_cc.ko
+        load_mod tcpc_husb320_cc.ko
+        load_mod roles.ko
+        load_mod dwc3.ko
+        load_mod dwc3-of-simple.ko
+        load_mod usb_device_notify.ko
+        ;;
+    stop)
+        ;;
+    *)
+        echo "Usage: $0 {start|stop}"
+        exit 1
+        ;;
+esac
+
+exit 0

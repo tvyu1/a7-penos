@@ -1,0 +1,12 @@
+export PATH="/usr/sbin:/usr/bin:/sbin:/bin"
+export LD_LIBRARY_PATH="/lib:/usr/lib"
+export TZ="CST-8"
+export EDITOR="/bin/vi"
+
+if [ -n "$PS1" ]; then
+    if [ "$(id -u 2>/dev/null || echo 0)" -eq 0 ]; then
+        export PS1='[\u@\h:\w]# '
+    else
+        export PS1='[\u@\h:\w]$ '
+    fi
+fi

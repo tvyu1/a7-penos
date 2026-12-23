@@ -1,0 +1,54 @@
+#!/bin/sh
+# S20wifi: non-blocking background Wi-Fi bring-up (wlan0 + wpa_supplicant + dhcpcd)
+
+WPA_CONF="/userdata/cfg/wpa_supplicant.conf"
+FALLBACK_CONF="/etc/wpa_supplicant.conf"
+
+start_wifi_bg() {
+    # Wait up to 8s for SeekWave skw.ko to register wlan0
+    i=0
+    while [ ! -d /sys/class/net/wlan0 ] && [ "$i" -lt 40 ]; do
+        sleep 0.2
+        i=$((i + 1))
+    done
+    [ -d /sys/class/net/wlan0 ] || return 0
+
+    ifconfig wlan0 up 2>/dev/null || ip link set wlan0 up 2>/dev/null || true
+
+    mkdir -p /var/run/wpa_supplicant /var/run /var/db /userdata/cfg
+    if [ ! -s "$WPA_CONF" ] && [ -f "$FALLBACK_CONF" ]; then
+        cp "$FALLBACK_CONF" "$WPA_CONF" 2>/dev/null || true
+    fi
+
+    CONF="$WPA_CONF"
+    [ -f "$CONF" ] || CONF="$FALLBACK_CONF"
+
+    if [ -x /usr/sbin/wpa_supplicant ] && [ -f "$CONF" ]; then
+        /usr/sbin/wpa_supplicant -Dnl80211 -iwlan0 -c"$CONF" -B >/tmp/wpa_supplicant.log 2>&1 || true
+    fi
+
+    if [ -x /sbin/dhcpcd ]; then
+        /sbin/dhcpcd -b wlan0 >/tmp/dhcpcd.log 2>&1 || true
+    fi
+}
+
+case "$1" in
+    start)
+        start_wifi_bg </dev/null >/dev/null 2>&1 &
+        ;;
+    stop)
+        /sbin/dhcpcd -x wlan0 2>/dev/null || killall dhcpcd 2>/dev/null || true
+        killall wpa_supplicant 2>/dev/null || true
+        ;;
+    restart)
+        "$0" stop
+        sleep 0.5
+        "$0" start
+        ;;
+    *)
+        echo "Usage: $0 {start|stop|restart}"
+        exit 1
+        ;;
+esac
+
+exit 0

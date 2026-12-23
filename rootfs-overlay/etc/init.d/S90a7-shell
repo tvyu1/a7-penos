@@ -1,0 +1,106 @@
+#!/bin/sh
+# S90a7-shell: launch A7-PenOS LVGL desktop shell under lightweight background
+# watchdog. Pauses cleanly if /tmp/a7os.pause exists; sleeps 1s on non-zero crash.
+# CRITICAL SAFETY: never marks B-slot permanent here; confirmation is manual only.
+
+BIN="/usr/bin/a7-shell"
+LOG="/tmp/a7-shell.log"
+PAUSE_FILE="/tmp/a7os.pause"
+WD_PID_FILE="/var/run/a7-shell-watchdog.pid"
+SH_PID_FILE="/var/run/a7-shell.pid"
+BL_DIR="/sys/class/backlight/backlight"
+
+run_watchdog() {
+    echo "$$" > "$WD_PID_FILE"
+    child_pid=""
+
+    cleanup() {
+        if [ -n "$child_pid" ]; then
+            kill "$child_pid" 2>/dev/null || true
+        fi
+        rm -f "$WD_PID_FILE" "$SH_PID_FILE"
+        exit 0
+    }
+    trap cleanup TERM INT
+
+    # Ensure backlight is visible on boot
+    if [ -w "$BL_DIR/bl_power" ]; then
+        echo 0 > "$BL_DIR/bl_power" 2>/dev/null || true
+    fi
+    if [ -r "$BL_DIR/brightness" ] && [ -w "$BL_DIR/brightness" ]; then
+        br=$(cat "$BL_DIR/brightness" 2>/dev/null || echo 128)
+        if [ "$br" -lt 20 ] 2>/dev/null; then
+            echo 160 > "$BL_DIR/brightness" 2>/dev/null || true
+        fi
+    fi
+
+    while [ -f "$WD_PID_FILE" ]; do
+        if [ -f "$PAUSE_FILE" ]; then
+            sleep 1
+            continue
+        fi
+
+        if [ ! -x "$BIN" ]; then
+            printf '=== [S90a7-shell] %s missing %s ===\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$BIN" >> "$LOG"
+            sleep 2
+            continue
+        fi
+
+        printf '\n=== [S90a7-shell] %s starting %s ===\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$BIN" >> "$LOG"
+        "$BIN" </dev/null >> "$LOG" 2>&1 &
+        child_pid=$!
+        echo "$child_pid" > "$SH_PID_FILE"
+        wait "$child_pid"
+        rc=$?
+        child_pid=""
+        rm -f "$SH_PID_FILE"
+
+        printf '=== [S90a7-shell] %s exited rc=%d ===\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$rc" >> "$LOG"
+
+        if [ "$rc" -eq 0 ] || [ ! -f "$WD_PID_FILE" ]; then
+            break
+        fi
+        sleep 1
+    done
+
+    rm -f "$WD_PID_FILE" "$SH_PID_FILE"
+}
+
+case "$1" in
+    start)
+        if [ -f "$WD_PID_FILE" ]; then
+            old=$(cat "$WD_PID_FILE" 2>/dev/null || true)
+            if [ -n "$old" ] && kill -0 "$old" 2>/dev/null; then
+                exit 0
+            fi
+        fi
+        setsid "$0" _watchdog </dev/null >/dev/null 2>&1 &
+        ;;
+    stop)
+        if [ -f "$WD_PID_FILE" ]; then
+            wpid=$(cat "$WD_PID_FILE" 2>/dev/null || true)
+            rm -f "$WD_PID_FILE"
+            [ -n "$wpid" ] && kill "$wpid" 2>/dev/null || true
+        fi
+        if [ -f "$SH_PID_FILE" ]; then
+            spid=$(cat "$SH_PID_FILE" 2>/dev/null || true)
+            [ -n "$spid" ] && kill "$spid" 2>/dev/null || true
+        fi
+        killall a7-shell 2>/dev/null || true
+        rm -f "$SH_PID_FILE"
+        ;;
+    restart)
+        "$0" stop
+        sleep 0.5
+        "$0" start
+        ;;
+    _watchdog)
+        run_watchdog
+        ;;
+    *)
+        echo "Usage: $0 {start|stop|restart}"
+        exit 1
+        ;;
+esac
+
+exit 0

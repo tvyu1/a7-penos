@@ -1,0 +1,37 @@
+#!/bin/sh
+# S30dropbear (Lifeline #2): persistent host key on /userdata + Dropbear SSH on :22
+
+KEY_DIR="/userdata/a7os/dropbear"
+HOST_KEY="$KEY_DIR/dropbear_ed25519_host_key"
+DAEMON="/usr/sbin/dropbear"
+KEYGEN="/usr/bin/dropbearkey"
+
+case "$1" in
+    start)
+        mkdir -p "$KEY_DIR"
+        chmod 0700 "$KEY_DIR" 2>/dev/null || true
+
+        if [ ! -s "$HOST_KEY" ] && [ -x "$KEYGEN" ]; then
+            "$KEYGEN" -t ed25519 -f "$HOST_KEY" </dev/null >/dev/null 2>&1 || true
+            chmod 0600 "$HOST_KEY" 2>/dev/null || true
+        fi
+
+        if [ -x "$DAEMON" ] && [ -s "$HOST_KEY" ]; then
+            "$DAEMON" -r "$HOST_KEY" -B -p 22 </dev/null >/dev/null 2>&1 || true
+        fi
+        ;;
+    stop)
+        killall dropbear 2>/dev/null || true
+        ;;
+    restart)
+        "$0" stop
+        sleep 0.2
+        "$0" start
+        ;;
+    *)
+        echo "Usage: $0 {start|stop|restart}"
+        exit 1
+        ;;
+esac
+
+exit 0
