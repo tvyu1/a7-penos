@@ -543,7 +543,7 @@ static void refresh_slot_info(void) {
     parsed.valid = false;
 
     if (ue && access(ue, X_OK) == 0 &&
-        run_cmd_capture(argv, out, sizeof(out), 3000, &rc) && rc == 0) {
+        run_cmd_capture(argv, out, sizeof(out), 3000, &rc)) {
         if (a7_parse_update_engine_display(out, &parsed)) {
             parsed.active_slot = g_active_slot;
             g_cached_slot = parsed;
