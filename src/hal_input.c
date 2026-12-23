@@ -1,7 +1,6 @@
 #include "hal_input.h"
 #include "hal_rotate.h"
 
-#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/input.h>
@@ -66,6 +65,10 @@ static uint64_t now_ms(void) {
     return (uint64_t)ts.tv_sec * 1000u + (uint64_t)(ts.tv_nsec / 1000000L);
 }
 
+static unsigned char ascii_lower(unsigned char c) {
+    return (c >= 'A' && c <= 'Z') ? (unsigned char)(c + ('a' - 'A')) : c;
+}
+
 static bool str_contains_icase(const char *haystack, const char *needle) {
     if (!haystack || !needle || needle[0] == '\0') {
         return false;
@@ -74,7 +77,7 @@ static bool str_contains_icase(const char *haystack, const char *needle) {
     for (const char *p = haystack; *p != '\0'; p++) {
         size_t i = 0;
         while (i < nlen && p[i] != '\0' &&
-               tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i])) {
+               ascii_lower((unsigned char)p[i]) == ascii_lower((unsigned char)needle[i])) {
             i++;
         }
         if (i == nlen) {

@@ -1,6 +1,5 @@
 #include "sys_wifi.h"
 
-#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -303,7 +302,7 @@ static bool parse_network_id(const char *out, int *out_id) {
     buf[last_len] = '\0';
 
     for (size_t i = 0; i < last_len; i++) {
-        if (!isdigit((unsigned char)buf[i])) {
+        if (buf[i] < '0' || buf[i] > '9') {
             return false;
         }
     }
@@ -448,7 +447,7 @@ static void handle_connect(a7_wifi_t *w, const char *ssid, const char *psk) {
         (has_psk && !format_wpa_quoted(psk, quoted_psk, sizeof(quoted_psk)))) {
         pthread_mutex_lock(&w->lock);
         w->snap.connecting = false;
-        wifi_set_msg_locked(w, "参数无效");
+        wifi_set_msg_locked(w, "参数错误");
         pthread_mutex_unlock(&w->lock);
         return;
     }

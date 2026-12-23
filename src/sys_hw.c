@@ -1,6 +1,5 @@
 #include "sys_hw.h"
 
-#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -367,12 +366,16 @@ static bool mkdir_p(const char *path, mode_t mode) {
     return true;
 }
 
+static bool ascii_isdigit(unsigned char c) {
+    return c >= '0' && c <= '9';
+}
+
 static bool is_all_digits(const char *s) {
     if (!s || s[0] == '\0') {
         return false;
     }
     for (const char *p = s; *p != '\0'; p++) {
-        if (!isdigit((unsigned char)*p)) {
+        if (!ascii_isdigit((unsigned char)*p)) {
             return false;
         }
     }
@@ -689,7 +692,7 @@ int sys_hw_get_volume(void) {
 
     const char *p = strchr(out, ':');
     p = p ? (p + 1) : out;
-    while (*p != '\0' && !isdigit((unsigned char)*p) && *p != '-') {
+    while (*p != '\0' && !ascii_isdigit((unsigned char)*p) && *p != '-') {
         p++;
     }
     if (*p == '\0') {

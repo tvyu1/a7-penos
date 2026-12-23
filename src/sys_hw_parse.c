@@ -1,10 +1,17 @@
 #include "sys_hw_parse.h"
 
-#include <ctype.h>
 #include <limits.h>
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
+
+static bool ascii_isdigit(unsigned char c) {
+    return c >= '0' && c <= '9';
+}
+
+static bool ascii_isspace(unsigned char c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
+}
 
 static void copy_str_bounded(char *dst, size_t dst_sz, const char *src, size_t src_len) {
     if (!dst || dst_sz == 0) {
@@ -40,7 +47,7 @@ bool a7_parse_proc_stat(const char *text, a7_cpu_sample_t *out) {
                 while (cur < end && (*cur == ' ' || *cur == '\t')) {
                     cur++;
                 }
-                if (cur >= end || !isdigit((unsigned char)*cur)) {
+                if (cur >= end || !ascii_isdigit((unsigned char)*cur)) {
                     break;
                 }
                 char *next = NULL;
@@ -105,7 +112,7 @@ static bool parse_meminfo_field(const char *line, size_t line_len,
     while (p < end && (*p == ' ' || *p == '\t')) {
         p++;
     }
-    if (p >= end || !isdigit((unsigned char)*p)) {
+    if (p >= end || !ascii_isdigit((unsigned char)*p)) {
         return false;
     }
 
@@ -239,7 +246,7 @@ bool a7_parse_cmdline_slot(const char *cmdline, char *out_slot) {
     const char *p = cmdline;
 
     while (*p != '\0') {
-        while (*p != '\0' && isspace((unsigned char)*p)) {
+        while (*p != '\0' && ascii_isspace((unsigned char)*p)) {
             p++;
         }
         if (*p == '\0') {
@@ -247,7 +254,7 @@ bool a7_parse_cmdline_slot(const char *cmdline, char *out_slot) {
         }
 
         const char *tok_start = p;
-        while (*p != '\0' && !isspace((unsigned char)*p)) {
+        while (*p != '\0' && !ascii_isspace((unsigned char)*p)) {
             p++;
         }
         size_t tok_len = (size_t)(p - tok_start);
@@ -585,7 +592,7 @@ static bool json_skip_value(const char **pp, int depth) {
         *pp = p + 4;
         return true;
     }
-    if (*p == '-' || isdigit((unsigned char)*p)) {
+    if (*p == '-' || ascii_isdigit((unsigned char)*p)) {
         char *endp = NULL;
         (void)strtod(p, &endp);
         if (!endp || endp == p) {
