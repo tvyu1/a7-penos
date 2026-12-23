@@ -1,0 +1,456 @@
+#!/bin/sh
+# A7-PenOS Stage 1 non-destructive control script.
+# Manages safe transition between stock Youdao miniapp and a7-shell on /userdisk/a7os.
+# NEVER writes to any flash/eMMC partition.
+
+set -u
+
+A7OS_DIR="/userdisk/a7os"
+BIN_DIR="$A7OS_DIR/bin"
+BIN="$BIN_DIR/a7-shell"
+KEY_DIR="$A7OS_DIR/etc/dropbear"
+HOST_KEY="$KEY_DIR/dropbear_ed25519_host_key"
+APPS_DIR="$A7OS_DIR/apps"
+LOG_DIR="$A7OS_DIR/logs"
+LOG_FILE="$LOG_DIR/a7-shell.log"
+
+WATCHDOG_PID_FILE="/tmp/a7os-watchdog.pid"
+SHELL_PID_FILE="/tmp/a7-shell.pid"
+CAPTURE_TMP="/tmp/a7_capture.ppm"
+
+BL_DIR="/sys/class/backlight/backlight"
+DRM_DPMS="/sys/class/drm/card0-DPI-1/dpms"
+INPUT_DAEMON_INIT="/etc/init.d/S99input-event-daemon"
+
+log_msg() {
+    printf '[a7os-ctl] %s\n' "$*"
+}
+
+get_a7_shell_pids() {
+    ps | awk '$5 == "/userdisk/a7os/bin/a7-shell" || $5 == "a7-shell" {print $1}'
+}
+
+get_watchdog_pids() {
+    ps | awk -v self="$$" '$1 != self && $0 ~ /a7os-ctl[[:space:]]+_watchdog/ {print $1}'
+}
+
+get_dropbear_pids() {
+    ps | awk '$5 == "/usr/sbin/dropbear" || $5 == "dropbear" {print $1}'
+}
+
+get_miniapp_pids() {
+    ps | awk '$5 == "/usr/bin/miniapp" {print $1}'
+}
+
+get_guardian_dictpen_pids() {
+    ps | awk '$5 == "/usr/bin/guardian_run" && $6 == "/usr/bin/runDictPen" {print $1}'
+}
+
+get_rundictpen_pids() {
+    ps | awk '$5 == "{runDictPen}" || $5 == "/usr/bin/runDictPen" || ($5 == "/bin/sh" && $6 == "/usr/bin/runDictPen") {print $1}'
+}
+
+get_input_daemon_pids() {
+    ps | awk '$5 == "input-event-daemon" || $5 == "/usr/bin/input-event-daemon" {print $1}'
+}
+
+get_wifi_ip() {
+    ip -4 addr show wlan0 2>/dev/null | awk '/inet / {sub(/\/.*/, "", $2); print $2; exit}'
+}
+
+stop_stock_desktop() {
+    log_msg "Stopping stock Youdao desktop safely..."
+
+    # 1. Stop supervisor & runDictPen FIRST so /tmp/app_crash_count is never incremented
+    for pid in $(get_guardian_dictpen_pids); do
+        kill "$pid" 2>/dev/null || true
+    done
+    for pid in $(get_rundictpen_pids); do
+        kill "$pid" 2>/dev/null || true
+    done
+    sleep 0.3
+    for pid in $(get_guardian_dictpen_pids); do
+        kill -9 "$pid" 2>/dev/null || true
+    done
+    for pid in $(get_rundictpen_pids); do
+        kill -9 "$pid" 2>/dev/null || true
+    done
+
+    # 2. Stop miniapp (TERM, wait up to 3s, then KILL) so it never fights for /dev/dri/card0
+    for pid in $(get_miniapp_pids); do
+        kill "$pid" 2>/dev/null || true
+    done
+    i=0
+    while [ "$i" -lt 30 ]; do
+        if [ -z "$(get_miniapp_pids)" ]; then
+            break
+        fi
+        sleep 0.1
+        i=$((i + 1))
+    done
+    for pid in $(get_miniapp_pids); do
+        kill -9 "$pid" 2>/dev/null || true
+    done
+
+    # 3. Stop input-event-daemon so stock idle hal-screen down/off never fights a7-shell
+    if [ -n "$(get_input_daemon_pids)" ]; then
+        if [ -x "$INPUT_DAEMON_INIT" ]; then
+            "$INPUT_DAEMON_INIT" stop </dev/null >/dev/null 2>&1 || true
+        fi
+        sleep 0.2
+        for pid in $(get_input_daemon_pids); do
+            kill "$pid" 2>/dev/null || true
+        done
+        sleep 0.2
+        for pid in $(get_input_daemon_pids); do
+            kill -9 "$pid" 2>/dev/null || true
+        done
+    fi
+
+    # 4. Clear crash counter to guarantee update_engine --misc=clear is never triggered
+    rm -f /tmp/app_crash_count /tmp/app_crash_time
+}
+
+start_ssh() {
+    mkdir -p "$KEY_DIR"
+    chmod 700 "$KEY_DIR" 2>/dev/null || true
+
+    if [ ! -s "$HOST_KEY" ]; then
+        if [ -x /usr/bin/dropbearkey ]; then
+            log_msg "Generating Dropbear ed25519 host key..."
+            /usr/bin/dropbearkey -t ed25519 -f "$HOST_KEY" </dev/null >/dev/null 2>&1
+            chmod 600 "$HOST_KEY" 2>/dev/null || true
+        else
+            log_msg "WARN: /usr/bin/dropbearkey not found"
+            return 1
+        fi
+    fi
+
+    if [ -n "$(get_dropbear_pids)" ]; then
+        return 0
+    fi
+
+    if [ -x /usr/sbin/dropbear ]; then
+        log_msg "Starting Dropbear SSH on TCP port 22..."
+        /usr/sbin/dropbear -r "$HOST_KEY" -B -p 22 </dev/null >/dev/null 2>&1
+        sleep 0.2
+        if [ -n "$(get_dropbear_pids)" ]; then
+            return 0
+        fi
+        log_msg "WARN: dropbear failed to stay running"
+        return 1
+    else
+        log_msg "WARN: /usr/sbin/dropbear not found"
+        return 1
+    fi
+}
+
+stop_a7_shell() {
+    # Stop watchdog first so it does not respawn a7-shell
+    if [ -f "$WATCHDOG_PID_FILE" ]; then
+        wpid=$(cat "$WATCHDOG_PID_FILE" 2>/dev/null || true)
+        rm -f "$WATCHDOG_PID_FILE"
+        if [ -n "$wpid" ] && [ "$wpid" != "$$" ]; then
+            kill "$wpid" 2>/dev/null || true
+        fi
+    fi
+    for pid in $(get_watchdog_pids); do
+        kill "$pid" 2>/dev/null || true
+    done
+    sleep 0.2
+    for pid in $(get_watchdog_pids); do
+        kill -9 "$pid" 2>/dev/null || true
+    done
+
+    # Stop a7-shell cleanly so it releases DRM master
+    for pid in $(get_a7_shell_pids); do
+        kill "$pid" 2>/dev/null || true
+    done
+    i=0
+    while [ "$i" -lt 25 ]; do
+        if [ -z "$(get_a7_shell_pids)" ]; then
+            break
+        fi
+        sleep 0.1
+        i=$((i + 1))
+    done
+    for pid in $(get_a7_shell_pids); do
+        kill -9 "$pid" 2>/dev/null || true
+    done
+    rm -f "$SHELL_PID_FILE"
+}
+
+run_watchdog() {
+    mkdir -p "$LOG_DIR"
+    echo "$$" > "$WATCHDOG_PID_FILE"
+
+    child_pid=""
+    cleanup_watchdog() {
+        if [ -n "$child_pid" ]; then
+            kill "$child_pid" 2>/dev/null || true
+        fi
+        rm -f "$WATCHDOG_PID_FILE" "$SHELL_PID_FILE"
+        exit 0
+    }
+    trap cleanup_watchdog TERM INT
+
+    while [ -f "$WATCHDOG_PID_FILE" ]; do
+        printf '\n=== [a7os-watchdog] %s starting %s ===\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$BIN" >> "$LOG_FILE"
+        "$BIN" </dev/null >> "$LOG_FILE" 2>&1 &
+        child_pid=$!
+        echo "$child_pid" > "$SHELL_PID_FILE"
+        wait "$child_pid"
+        rc=$?
+        child_pid=""
+        rm -f "$SHELL_PID_FILE"
+
+        printf '=== [a7os-watchdog] %s a7-shell exited rc=%d ===\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$rc" >> "$LOG_FILE"
+
+        # Clean exit (rc=0) or watchdog stop file removed: do not respawn
+        if [ "$rc" -eq 0 ] || [ ! -f "$WATCHDOG_PID_FILE" ]; then
+            break
+        fi
+        sleep 1
+    done
+
+    rm -f "$WATCHDOG_PID_FILE" "$SHELL_PID_FILE"
+}
+
+cmd_start() {
+    if [ ! -x "$BIN" ]; then
+        log_msg "ERROR: $BIN not found or not executable"
+        exit 1
+    fi
+
+    mkdir -p "$BIN_DIR" "$KEY_DIR" "$APPS_DIR" "$LOG_DIR"
+
+    stop_stock_desktop
+    start_ssh || true
+
+    # If a7-shell is already running with an active watchdog, keep it running
+    if [ -n "$(get_a7_shell_pids)" ] && [ -n "$(get_watchdog_pids)" ]; then
+        log_msg "a7-shell is already running (PID: $(get_a7_shell_pids | tr '\n' ' '))"
+        return 0
+    fi
+
+    # Clean up any partial previous instance
+    stop_a7_shell
+
+    # Ensure backlight brightness is visible if stock dimmed it before sleep
+    if [ -r "$BL_DIR/brightness" ] && [ -w "$BL_DIR/brightness" ]; then
+        cur_br=$(cat "$BL_DIR/brightness" 2>/dev/null || echo 128)
+        if [ "$cur_br" -lt 20 ] 2>/dev/null; then
+            echo 160 > "$BL_DIR/brightness" 2>/dev/null || true
+        fi
+    fi
+
+    log_msg "Launching a7-shell watchdog..."
+    setsid "$0" _watchdog </dev/null >/dev/null 2>&1 &
+
+    i=0
+    shell_pid=""
+    while [ "$i" -lt 30 ]; do
+        shell_pid=$(get_a7_shell_pids | head -n 1)
+        if [ -n "$shell_pid" ]; then
+            break
+        fi
+        sleep 0.1
+        i=$((i + 1))
+    done
+
+    if [ -z "$shell_pid" ]; then
+        log_msg "ERROR: a7-shell did not start; tail of $LOG_FILE:"
+        tail -n 20 "$LOG_FILE" 2>/dev/null || true
+        exit 1
+    fi
+
+    # Allow first DRM frame to paint, then unblank backlight if it was off
+    sleep 0.3
+    if [ -r "$BL_DIR/bl_power" ] && [ -w "$BL_DIR/bl_power" ]; then
+        cur_bp=$(cat "$BL_DIR/bl_power" 2>/dev/null || echo 0)
+        if [ "$cur_bp" != "0" ]; then
+            echo 0 > "$BL_DIR/bl_power" 2>/dev/null || true
+        fi
+    fi
+
+    ip=$(get_wifi_ip)
+    log_msg "Stage 1 started: a7-shell PID=$shell_pid, dropbear PID=$(get_dropbear_pids | tr '\n' ' '), wlan0=${ip:-none}"
+}
+
+cmd_stop() {
+    log_msg "Stopping Stage 1 a7-shell and watchdog..."
+    stop_a7_shell
+    log_msg "Stopped."
+}
+
+cmd_restore() {
+    log_msg "Restoring stock Youdao desktop..."
+    stop_a7_shell
+    rm -f /tmp/app_crash_count /tmp/app_crash_time
+
+    # Restart input-event-daemon if not running
+    if [ -z "$(get_input_daemon_pids)" ]; then
+        if [ -x "$INPUT_DAEMON_INIT" ]; then
+            "$INPUT_DAEMON_INIT" start </dev/null >/dev/null 2>&1 || true
+        fi
+    fi
+
+    # Relaunch stock guardian_run /usr/bin/runDictPen if not already running
+    if [ -z "$(get_guardian_dictpen_pids)" ] && [ -z "$(get_miniapp_pids)" ]; then
+        setsid /usr/bin/guardian_run /usr/bin/runDictPen </dev/null >/dev/null 2>&1 &
+    fi
+
+    sleep 2
+    i=0
+    mpid=""
+    while [ "$i" -lt 30 ]; do
+        mpid=$(get_miniapp_pids | head -n 1)
+        if [ -n "$mpid" ]; then
+            break
+        fi
+        sleep 0.1
+        i=$((i + 1))
+    done
+
+    if [ -n "$mpid" ]; then
+        log_msg "Stock desktop restored: miniapp PID=$mpid, input-event-daemon PID=$(get_input_daemon_pids | tr '\n' ' ')"
+        return 0
+    else
+        log_msg "ERROR: miniapp did not come back within timeout"
+        return 1
+    fi
+}
+
+cmd_status() {
+    spid=$(get_a7_shell_pids | head -n 1)
+    wpid=$(get_watchdog_pids | head -n 1)
+    dpid=$(get_dropbear_pids | head -n 1)
+    mpid=$(get_miniapp_pids | head -n 1)
+    rpid=$(get_rundictpen_pids | head -n 1)
+    ipid=$(get_input_daemon_pids | head -n 1)
+
+    if [ -n "$spid" ]; then
+        rss=$(awk '/^VmRSS:/ {print $2 " " $3}' "/proc/$spid/status" 2>/dev/null || echo "unknown")
+        printf 'a7-shell:           RUNNING (PID=%s, VmRSS=%s)\n' "$spid" "$rss"
+    else
+        printf 'a7-shell:           STOPPED\n'
+    fi
+
+    if [ -n "$wpid" ]; then
+        printf 'watchdog:           RUNNING (PID=%s)\n' "$wpid"
+    else
+        printf 'watchdog:           STOPPED\n'
+    fi
+
+    if [ -n "$dpid" ]; then
+        port22=$(netstat -lnt 2>/dev/null | awk '$4 ~ /:22$/ {print "LISTEN"; exit}')
+        printf 'dropbear:           RUNNING (PID=%s, port22=%s)\n' "$dpid" "${port22:-unknown}"
+    else
+        printf 'dropbear:           STOPPED\n'
+    fi
+
+    if [ -n "$mpid" ]; then
+        printf 'stock miniapp:      RUNNING (PID=%s)\n' "$mpid"
+    else
+        printf 'stock miniapp:      STOPPED\n'
+    fi
+
+    if [ -n "$rpid" ]; then
+        printf 'stock runDictPen:   RUNNING (PID=%s)\n' "$rpid"
+    else
+        printf 'stock runDictPen:   STOPPED\n'
+    fi
+
+    if [ -n "$ipid" ]; then
+        printf 'input-event-daemon: RUNNING (PID=%s)\n' "$ipid"
+    else
+        printf 'input-event-daemon: STOPPED\n'
+    fi
+
+    bp=$(cat "$BL_DIR/bl_power" 2>/dev/null || echo "?")
+    br=$(cat "$BL_DIR/brightness" 2>/dev/null || echo "?")
+    dpms=$(cat "$DRM_DPMS" 2>/dev/null || echo "?")
+    printf 'display:            bl_power=%s brightness=%s dpms=%s\n' "$bp" "$br" "$dpms"
+
+    ip=$(get_wifi_ip)
+    printf 'wlan0 IP:           %s\n' "${ip:-none}"
+
+    if [ -f /tmp/app_crash_count ]; then
+        printf 'app_crash_count:    %s\n' "$(cat /tmp/app_crash_count 2>/dev/null)"
+    else
+        printf 'app_crash_count:    (absent/clean)\n'
+    fi
+
+    printf '\n--- free -m ---\n'
+    free -m
+}
+
+cmd_capture() {
+    out_ppm="${1:-$CAPTURE_TMP}"
+    spid=$(get_a7_shell_pids | head -n 1)
+    if [ -z "$spid" ]; then
+        log_msg "ERROR: a7-shell is not running"
+        exit 1
+    fi
+
+    rm -f "$CAPTURE_TMP" "${CAPTURE_TMP}.tmp"
+    kill -USR1 "$spid"
+
+    i=0
+    while [ "$i" -lt 20 ]; do
+        if [ -s "$CAPTURE_TMP" ] && [ ! -e "${CAPTURE_TMP}.tmp" ]; then
+            break
+        fi
+        sleep 0.1
+        i=$((i + 1))
+    done
+
+    if [ ! -s "$CAPTURE_TMP" ]; then
+        log_msg "ERROR: timed out waiting for $CAPTURE_TMP"
+        exit 1
+    fi
+
+    if [ "$out_ppm" != "$CAPTURE_TMP" ]; then
+        mv -f "$CAPTURE_TMP" "$out_ppm"
+    fi
+
+    sz=$(wc -c < "$out_ppm" 2>/dev/null || echo 0)
+    log_msg "Captured $out_ppm ($sz bytes)"
+}
+
+cmd_logs() {
+    lines="${1:-50}"
+    if [ -f "$LOG_FILE" ]; then
+        tail -n "$lines" "$LOG_FILE"
+    else
+        log_msg "No log file at $LOG_FILE"
+    fi
+}
+
+case "${1:-}" in
+    start)
+        cmd_start
+        ;;
+    stop)
+        cmd_stop
+        ;;
+    restore)
+        cmd_restore
+        ;;
+    status)
+        cmd_status
+        ;;
+    capture)
+        cmd_capture "${2:-}"
+        ;;
+    logs)
+        cmd_logs "${2:-50}"
+        ;;
+    _watchdog)
+        run_watchdog
+        ;;
+    *)
+        printf 'Usage: %s {start|stop|restore|status|capture [out_ppm]|logs [lines]}\n' "$0"
+        exit 1
+        ;;
+esac
