@@ -1,0 +1,23 @@
+# Build outputs
+build/
+out/
+*.o
+*.a
+*.elf
+*.bin
+*.ppm
+*.png
+*.ext4
+*.img
+*.tar.gz
+
+# Third-party fetched sources (pinned by script)
+third_party/lvgl/
+third_party/fonts/
+
+# Local caches & backups (never commit device dumps or keys)
+.cache/
+backups/
+dropbear_*_host_key
+*.key
+wpa_supplicant.conf
