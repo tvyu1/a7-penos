@@ -277,7 +277,7 @@ static void create_topbar(lv_obj_t *scr) {
     /* Right group: Wi-Fi, ADB, SSH, RAM, Battery */
     lv_obj_t *right_grp = lv_obj_create(s_topbar);
     ui_style_clear_container(right_grp);
-    lv_obj_set_size(right_grp, LV_SIZE_CONTENT, UI_TOPBAR_H);
+    lv_obj_set_size(right_grp, 250, UI_TOPBAR_H);
     lv_obj_align(right_grp, LV_ALIGN_RIGHT_MID, -6, 0);
     lv_obj_set_flex_flow(right_grp, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(right_grp, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_CENTER,

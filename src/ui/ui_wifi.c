@@ -224,7 +224,7 @@ static void ensure_ap_rows(size_t needed) {
 
         lv_obj_t *right = lv_obj_create(row);
         ui_style_clear_container(right);
-        lv_obj_set_size(right, LV_SIZE_CONTENT, 28);
+        lv_obj_set_size(right, 130, 28);
         lv_obj_remove_flag(right, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_set_flex_flow(right, LV_FLEX_FLOW_ROW);
         lv_obj_set_flex_align(right, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_CENTER,
