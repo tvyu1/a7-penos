@@ -1,4 +1,5 @@
 #include "ui/ui_manager.h"
+#include "ui/ui_anim.h"
 #include "ui/ui_theme.h"
 
 #include <stdio.h>
@@ -7,7 +8,7 @@
 static a7_ui_ctx_t *s_ctx = NULL;
 static lv_obj_t *s_sub_sysmon = NULL;
 static lv_obj_t *s_sub_wifi = NULL;
-static lv_obj_t *s_sub_ctrl = NULL;
+static lv_obj_t *s_sub_lab = NULL;
 static lv_obj_t *s_sub_system = NULL;
 
 static a7_app_manifest_t s_ext_apps[A7_MAX_EXTERNAL_APPS];
@@ -33,6 +34,7 @@ static lv_obj_t *create_home_card(lv_obj_t *parent,
                                   lv_obj_t **out_sub_lbl) {
     lv_obj_t *card = lv_obj_create(parent);
     ui_style_card(card, 22);
+    ui_anim_bind_press_feedback(card);
     lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(card, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_set_size(card, 146, 126);
@@ -41,7 +43,6 @@ static lv_obj_t *create_home_card(lv_obj_t *parent,
     lv_obj_set_flex_align(card, LV_FLEX_ALIGN_SPACE_BETWEEN,
                           LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
 
-    /* Top-left: 42x42 rounded-squircle icon badge (radius=14, solid Mi accent) */
     lv_obj_t *badge = lv_obj_create(card);
     ui_style_clear_container(badge);
     lv_obj_remove_flag(badge, LV_OBJ_FLAG_CLICKABLE);
@@ -56,7 +57,6 @@ static lv_obj_t *create_home_card(lv_obj_t *parent,
     lv_obj_set_style_text_color(icon_lbl, UI_COLOR(UI_COL_TEXT), 0);
     lv_obj_center(icon_lbl);
 
-    /* Bottom text stack: crisp title + muted subtitle */
     lv_obj_t *txt_col = lv_obj_create(card);
     ui_style_clear_container(txt_col);
     lv_obj_remove_flag(txt_col, LV_OBJ_FLAG_CLICKABLE);
@@ -90,7 +90,7 @@ lv_obj_t *ui_home_create(lv_obj_t *parent, a7_ui_ctx_t *ctx) {
     s_ctx = ctx;
     s_sub_sysmon = NULL;
     s_sub_wifi = NULL;
-    s_sub_ctrl = NULL;
+    s_sub_lab = NULL;
     s_sub_system = NULL;
 
     lv_obj_t *page = lv_obj_create(parent);
@@ -120,12 +120,12 @@ lv_obj_t *ui_home_create(lv_obj_t *parent, a7_ui_ctx_t *ctx) {
     lv_obj_add_event_cb(c_wifi, on_builtin_card_clicked, LV_EVENT_CLICKED,
                         (void *)(uintptr_t)UI_PAGE_WIFI);
 
-    /* 3. Quick Controls */
-    lv_obj_t *c_ctrl = create_home_card(page, UI_COL_ORANGE, LV_SYMBOL_SETTINGS,
-                                        "快捷控制", "亮度 · 音量 · 调试",
-                                        &s_sub_ctrl);
-    lv_obj_add_event_cb(c_ctrl, on_builtin_card_clicked, LV_EVENT_CLICKED,
-                        (void *)(uintptr_t)UI_PAGE_CONTROLS);
+    /* 3. Hardware & Scanner Lab (quick controls live in global pull-down shade) */
+    lv_obj_t *c_lab = create_home_card(page, UI_COL_ORANGE, LV_SYMBOL_IMAGE,
+                                       "硬件实验", "扫描 · 音频 · 接口",
+                                       &s_sub_lab);
+    lv_obj_add_event_cb(c_lab, on_builtin_card_clicked, LV_EVENT_CLICKED,
+                        (void *)(uintptr_t)UI_PAGE_LAB);
 
     /* 4. System / Dual-Boot Switch */
     lv_obj_t *c_sys = create_home_card(page, UI_COL_RED, LV_SYMBOL_POWER,
@@ -173,9 +173,8 @@ void ui_home_update(const a7_hw_state_t *hw, const a7_wifi_snapshot_t *wifi) {
         }
     }
 
-    if (s_sub_ctrl) {
-        lv_label_set_text_fmt(s_sub_ctrl, "亮度 %d · 音量 %d",
-                              hw->brightness, hw->volume);
+    if (s_sub_lab) {
+        lv_label_set_text(s_sub_lab, "扫描 · 音频 · 接口");
     }
 
     if (s_sub_system) {

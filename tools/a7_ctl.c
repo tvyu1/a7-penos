@@ -1,0 +1,195 @@
+/*
+ * a7-ctl: Lightweight CLI client for A7-PenOS Unix socket IPC (/run/a7os/ipc.sock).
+ * Zero dependencies beyond libc.so.0.
+ */
+#include <errno.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+#include "a7os/system.h"
+
+static void escape_json(const char *src, char *dst, size_t dst_sz) {
+    size_t out = 0;
+    for (const char *p = src; p && *p != '\0' && out + 2 < dst_sz; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c == '"' || c == '\\') {
+            if (out + 3 >= dst_sz) break;
+            dst[out++] = '\\';
+            dst[out++] = (char)c;
+        } else if (c >= 0x20u) {
+            dst[out++] = (char)c;
+        }
+    }
+    dst[out] = '\0';
+}
+
+static int connect_ipc(const char *sock_path, bool streaming) {
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) {
+        perror("socket");
+        return -1;
+    }
+    if (!streaming) {
+        struct timeval tv;
+        tv.tv_sec = 5;
+        tv.tv_usec = 0;
+        (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    }
+
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock_path);
+
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        fprintf(stderr, "a7-ctl: cannot connect to %s (%s)\n", sock_path, strerror(errno));
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static int send_and_print(const char *sock_path, const char *json_line, bool watch) {
+    int fd = connect_ipc(sock_path, watch);
+    if (fd < 0) {
+        return 1;
+    }
+
+    char out[768];
+    int n = snprintf(out, sizeof(out), "%s\n", json_line);
+    if (n <= 0 || (size_t)n >= sizeof(out)) {
+        close(fd);
+        return 1;
+    }
+    if (write(fd, out, (size_t)n) != (ssize_t)n) {
+        perror("write");
+        close(fd);
+        return 1;
+    }
+
+    FILE *fp = fdopen(fd, "r");
+    if (!fp) {
+        close(fd);
+        return 1;
+    }
+
+    char line[1024];
+    int rc = 1;
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        fputs(line, stdout);
+        fflush(stdout);
+        rc = (strstr(line, "\"ok\":false") != NULL) ? 1 : 0;
+        if (!watch) {
+            break;
+        }
+    }
+    fclose(fp);
+    return rc;
+}
+
+static void print_usage(void) {
+    fprintf(stderr,
+        "Usage: a7-ctl <command> [args...]\n"
+        "  ping                          Check IPC service\n"
+        "  info                          System telemetry & UI state\n"
+        "  caps                          Probe hardware capabilities (V4L2/RGA/NPU/Audio)\n"
+        "  led [0..255]                  Get or set scanner white fill LED\n"
+        "  brightness <10..255>          Set backlight brightness\n"
+        "  power <0|1>                   Turn display off (0) or on (1)\n"
+        "  volume <0..30>                Set speaker volume\n"
+        "  beep [freq_hz] [ms]           Play ALSA PCM confirmation beep\n"
+        "  toast <text> [ms]             Show MIUIX toast notification\n"
+        "  screenshot [path]             Save screen PPM (default /tmp/a7_capture.ppm)\n"
+        "  scan-status                   Query scanner calibration & active state\n"
+        "  scan-capture [path] [led]     Grab one PGM frame (default /tmp/a7_scan.pgm)\n"
+        "  page <home|sysmon|wifi|lab|system>\n"
+        "  shade <open|close>            Open or close pull-down control shade\n"
+        "  watch-events                  Stream real-time scan/key/headphone events\n"
+        "  raw <json>                    Send raw JSON request\n");
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2) {
+        print_usage();
+        return 2;
+    }
+
+    const char *sock = getenv("A7OS_IPC_SOCK");
+    if (!sock || sock[0] == '\0') {
+        sock = A7OS_IPC_SOCK_PATH;
+    }
+
+    const char *cmd = argv[1];
+    char req[640];
+    bool watch = false;
+
+    if (strcmp(cmd, "ping") == 0) {
+        snprintf(req, sizeof(req), "{\"cmd\":\"ping\"}");
+    } else if (strcmp(cmd, "info") == 0) {
+        snprintf(req, sizeof(req), "{\"cmd\":\"sys.info\"}");
+    } else if (strcmp(cmd, "caps") == 0) {
+        snprintf(req, sizeof(req), "{\"cmd\":\"sys.caps\"}");
+    } else if (strcmp(cmd, "led") == 0) {
+        if (argc >= 3) {
+            snprintf(req, sizeof(req), "{\"cmd\":\"led.set\",\"val\":%d}", (int)strtol(argv[2], NULL, 10));
+        } else {
+            snprintf(req, sizeof(req), "{\"cmd\":\"led.get\"}");
+        }
+    } else if (strcmp(cmd, "brightness") == 0 && argc >= 3) {
+        snprintf(req, sizeof(req), "{\"cmd\":\"display.brightness\",\"val\":%d}", (int)strtol(argv[2], NULL, 10));
+    } else if (strcmp(cmd, "power") == 0 && argc >= 3) {
+        snprintf(req, sizeof(req), "{\"cmd\":\"display.power\",\"val\":%d}", (int)strtol(argv[2], NULL, 10));
+    } else if (strcmp(cmd, "volume") == 0 && argc >= 3) {
+        snprintf(req, sizeof(req), "{\"cmd\":\"audio.volume\",\"val\":%d}", (int)strtol(argv[2], NULL, 10));
+    } else if (strcmp(cmd, "beep") == 0) {
+        int freq = (argc >= 3) ? (int)strtol(argv[2], NULL, 10) : 880;
+        int ms   = (argc >= 4) ? (int)strtol(argv[3], NULL, 10) : 120;
+        snprintf(req, sizeof(req), "{\"cmd\":\"audio.beep\",\"freq\":%d,\"ms\":%d}", freq, ms);
+    } else if (strcmp(cmd, "toast") == 0 && argc >= 3) {
+        char esc[256];
+        escape_json(argv[2], esc, sizeof(esc));
+        int ms = (argc >= 4) ? (int)strtol(argv[3], NULL, 10) : 2200;
+        snprintf(req, sizeof(req), "{\"cmd\":\"ui.toast\",\"text\":\"%s\",\"ms\":%d}", esc, ms);
+    } else if (strcmp(cmd, "screenshot") == 0) {
+        const char *p = (argc >= 3) ? argv[2] : "/tmp/a7_capture.ppm";
+        char esc[256];
+        escape_json(p, esc, sizeof(esc));
+        snprintf(req, sizeof(req), "{\"cmd\":\"display.screenshot\",\"path\":\"%s\"}", esc);
+    } else if (strcmp(cmd, "scan-status") == 0) {
+        snprintf(req, sizeof(req), "{\"cmd\":\"scanner.status\"}");
+    } else if (strcmp(cmd, "scan-capture") == 0) {
+        const char *p = (argc >= 3) ? argv[2] : "/tmp/a7_scan.pgm";
+        int led = (argc >= 4) ? (int)strtol(argv[3], NULL, 10) : -1;
+        char esc[256];
+        escape_json(p, esc, sizeof(esc));
+        if (led >= 0) {
+            snprintf(req, sizeof(req), "{\"cmd\":\"scanner.capture\",\"path\":\"%s\",\"led\":%d}", esc, led);
+        } else {
+            snprintf(req, sizeof(req), "{\"cmd\":\"scanner.capture\",\"path\":\"%s\"}", esc);
+        }
+    } else if (strcmp(cmd, "page") == 0 && argc >= 3) {
+        char esc[64];
+        escape_json(argv[2], esc, sizeof(esc));
+        snprintf(req, sizeof(req), "{\"cmd\":\"ui.page\",\"page\":\"%s\"}", esc);
+    } else if (strcmp(cmd, "shade") == 0 && argc >= 3) {
+        int op = (strcmp(argv[2], "open") == 0 || strcmp(argv[2], "1") == 0) ? 1 : 0;
+        snprintf(req, sizeof(req), "{\"cmd\":\"ui.shade\",\"open\":%d}", op);
+    } else if (strcmp(cmd, "watch-events") == 0) {
+        snprintf(req, sizeof(req), "{\"cmd\":\"events.subscribe\"}");
+        watch = true;
+    } else if (strcmp(cmd, "raw") == 0 && argc >= 3) {
+        snprintf(req, sizeof(req), "%s", argv[2]);
+    } else {
+        print_usage();
+        return 2;
+    }
+
+    return send_and_print(sock, req, watch);
+}

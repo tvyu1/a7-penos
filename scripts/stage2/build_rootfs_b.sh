@@ -294,9 +294,13 @@ for rel in \
 done
 ln -snf ../tmp/resolv.conf "$STAGING/etc/resolv.conf"
 
-# 3f. Install freshly stripped a7-shell
+# 3f. Install freshly stripped a7-shell and a7-ctl
 cp -f "$A7_SHELL_BIN" "$STAGING/usr/bin/a7-shell"
 chmod 0755 "$STAGING/usr/bin/a7-shell"
+if [ -f "$REPO_ROOT/build/arm/a7-ctl" ]; then
+    cp -f "$REPO_ROOT/build/arm/a7-ctl" "$STAGING/usr/bin/a7-ctl"
+    chmod 0755 "$STAGING/usr/bin/a7-ctl"
+fi
 
 # ---------------------------------------------------------------------------
 # Step 4: Transitive DT_NEEDED ELF shared-library closure resolver

@@ -43,9 +43,21 @@ case "$1" in
 
         ifconfig lo 127.0.0.1 up 2>/dev/null || ip link set lo up 2>/dev/null || true
 
-        mkdir -p /userdata/a7os/dropbear /userdata/cfg /userdisk/a7os/apps /var/run/wpa_supplicant /var/db /tmp
+        mkdir -p /userdata/a7os/dropbear /userdata/cfg /userdisk/a7os/apps /userdisk/a7os/captures /run/a7os /var/run/wpa_supplicant /var/db /tmp
         chmod 0700 /userdata/a7os/dropbear 2>/dev/null || true
         [ -e /tmp/resolv.conf ] || touch /tmp/resolv.conf
+
+        # Create friendly V4L2 scanner/camera symlinks matching stock convention
+        for d in /sys/class/video4linux/video*; do
+            [ -f "$d/name" ] || continue
+            vdev="$(basename "$d")"
+            vname="$(cat "$d/name" 2>/dev/null || true)"
+            if [ "$vname" = "rkisp_mainpath" ]; then
+                ln -sf "/dev/$vdev" /dev/video-camera0
+            elif [ "$vname" = "stream_cif_mipi_id0" ]; then
+                ln -sf "/dev/$vdev" /dev/video-scanner0
+            fi
+        done
         ;;
     stop)
         sync

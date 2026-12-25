@@ -1,4 +1,5 @@
 #include "app_runner.h"
+#include "a7os/system.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -164,6 +165,10 @@ int app_runner_launch(const a7_app_manifest_t *app, a7_display_t *disp, a7_input
 
     if (pid == 0) {
         (void)setsid();
+        (void)setenv("A7OS_IPC_SOCK", A7OS_IPC_SOCK_PATH, 1);
+        if (app->id[0] != '\0') {
+            (void)setenv("A7OS_APP_ID", app->id, 1);
+        }
         if (app->cwd[0] == '\0' || chdir(app->cwd) != 0) {
             (void)chdir("/");
         }

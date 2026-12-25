@@ -2,10 +2,16 @@
 #include "hal_display.h"
 #include "hal_input.h"
 #include "sys_hw.h"
+#include "sys_ipc.h"
 #include "sys_log.h"
 #include "sys_wifi.h"
 #include "app_runner.h"
+#include "a7os/audio.h"
+#include "a7os/scanner.h"
+#include "a7os/system.h"
+#include "ui/ui_anim.h"
 #include "ui/ui_manager.h"
+#include "ui/ui_shade.h"
 
 #include <errno.h>
 #include <signal.h>
@@ -20,6 +26,18 @@ typedef struct {
     bool active;
     a7_app_manifest_t app;
 } pending_app_t;
+
+typedef struct {
+    a7_display_t       *disp;
+    a7_input_t         *input;
+    a7_wifi_t          *wifi;
+    a7_ui_ctx_t        *ui_ctx;
+    a7_hw_state_t      *hw;
+    a7_wifi_snapshot_t *wifi_snap;
+    int                *saved_brightness;
+    uint64_t           *last_activity_ms;
+    uint64_t           *last_refresh_ms;
+} ipc_ctx_t;
 
 static volatile sig_atomic_t g_running = 1;
 static volatile sig_atomic_t g_capture_flag = 0;
@@ -69,6 +87,11 @@ static void on_request_launch_app(const a7_app_manifest_t *app, void *ud) {
     pa->active = true;
 }
 
+static void on_gesture_event(a7_gesture_event_t ev, int32_t offset_y, void *ud) {
+    (void)ud;
+    ui_manager_on_gesture(ev, offset_y);
+}
+
 static void wake_screen(a7_display_t *disp, int saved_brightness) {
     if (!disp) {
         return;
@@ -88,6 +111,7 @@ static void sleep_screen(a7_display_t *disp, int *saved_brightness) {
     if (!disp) {
         return;
     }
+    ui_manager_on_sleep_prepare();
     if (saved_brightness) {
         int cur = sys_hw_get_brightness();
         if (cur >= 10) {
@@ -95,6 +119,262 @@ static void sleep_screen(a7_display_t *disp, int *saved_brightness) {
         }
     }
     (void)hal_display_set_power(disp, false);
+}
+
+static void on_ipc_request(const a7_ipc_req_t *req,
+                           char *resp, size_t resp_sz,
+                           bool *out_subscribe, void *ud) {
+    ipc_ctx_t *ic = (ipc_ctx_t *)ud;
+    if (!req || !ic) {
+        snprintf(resp, resp_sz, "{\"ok\":false,\"error\":\"internal\"}");
+        return;
+    }
+
+    if (strcmp(req->cmd, "ping") == 0) {
+        snprintf(resp, resp_sz, "{\"ok\":true,\"pong\":true}");
+        return;
+    }
+
+    if (strcmp(req->cmd, "events.subscribe") == 0) {
+        if (out_subscribe) {
+            *out_subscribe = true;
+        }
+        snprintf(resp, resp_sz, "{\"ok\":true,\"subscribed\":true}");
+        return;
+    }
+
+    if (strcmp(req->cmd, "sys.info") == 0) {
+        sys_hw_snapshot(ic->hw);
+        if (ic->wifi) {
+            sys_wifi_get_snapshot(ic->wifi, ic->wifi_snap);
+        }
+        char esc_ssid[128], esc_ip[64];
+        a7_json_escape(ic->wifi_snap->status.ssid, esc_ssid, sizeof(esc_ssid));
+        a7_json_escape(ic->wifi_snap->status.ip, esc_ip, sizeof(esc_ip));
+        snprintf(resp, resp_sz,
+                 "{\"ok\":true,\"slot\":\"%c\",\"stage2\":%s,"
+                 "\"cpu_pct\":%d,\"ram_avail_kb\":%u,\"ram_total_kb\":%u,"
+                 "\"bat_pct\":%d,\"charging\":%s,\"temp_deci_c\":%d,"
+                 "\"brightness\":%d,\"volume\":%d,\"led\":%d,"
+                 "\"adb\":%s,\"ssh\":%s,\"log\":%s,"
+                 "\"wifi_connected\":%s,\"wifi_ssid\":\"%s\",\"wifi_ip\":\"%s\","
+                 "\"page\":\"%s\",\"shade_open\":%s,\"anim\":%s,\"screen_on\":%s}",
+                 ic->hw->slot.active_slot,
+                 ic->hw->is_stage2 ? "true" : "false",
+                 ic->hw->cpu_pct,
+                 ic->hw->mem.mem_avail_kb,
+                 ic->hw->mem.mem_total_kb,
+                 ic->hw->bat.capacity_pct,
+                 ic->hw->bat.charging ? "true" : "false",
+                 ic->hw->soc_temp_deci_c,
+                 ic->hw->brightness,
+                 ic->hw->volume,
+                 a7_scanner_get_led(),
+                 ic->hw->adb_running ? "true" : "false",
+                 ic->hw->ssh_running ? "true" : "false",
+                 a7_log_is_enabled() ? "true" : "false",
+                 ic->wifi_snap->status.connected ? "true" : "false",
+                 esc_ssid, esc_ip,
+                 ui_manager_page_name(ui_manager_current_page()),
+                 ui_shade_is_open() ? "true" : "false",
+                 ui_anim_is_enabled() ? "true" : "false",
+                 hal_display_is_on(ic->disp) ? "true" : "false");
+        return;
+    }
+
+    if (strcmp(req->cmd, "sys.caps") == 0) {
+        a7_hw_caps_t caps;
+        a7_sys_probe_caps(&caps);
+        char esc_dev[64], esc_sn[96];
+        a7_json_escape(caps.scanner_dev, esc_dev, sizeof(esc_dev));
+        a7_json_escape(caps.device_sn, esc_sn, sizeof(esc_sn));
+        snprintf(resp, resp_sz,
+                 "{\"ok\":true,\"scanner\":%s,\"scanner_dev\":\"%s\","
+                 "\"white_led\":%s,\"rga\":%s,\"npu\":%s,"
+                 "\"audio_out\":%s,\"audio_in\":%s,\"rtc\":%s,"
+                 "\"headphone\":%s,\"scan_tip_pressed\":%s,\"sn\":\"%s\"}",
+                 caps.has_scanner ? "true" : "false", esc_dev,
+                 caps.has_white_led ? "true" : "false",
+                 caps.has_rga ? "true" : "false",
+                 caps.has_npu ? "true" : "false",
+                 caps.has_audio_out ? "true" : "false",
+                 caps.has_audio_in ? "true" : "false",
+                 caps.has_rtc ? "true" : "false",
+                 (ic->input && hal_input_is_headphone_inserted(ic->input)) ? "true" : "false",
+                 (ic->input && hal_input_is_scan_pressed(ic->input)) ? "true" : "false",
+                 esc_sn);
+        return;
+    }
+
+    if (strcmp(req->cmd, "led.get") == 0) {
+        snprintf(resp, resp_sz, "{\"ok\":true,\"val\":%d}", a7_scanner_get_led());
+        return;
+    }
+
+    if (strcmp(req->cmd, "led.set") == 0) {
+        if (!req->has_val) {
+            snprintf(resp, resp_sz, "{\"ok\":false,\"error\":\"missing_val\"}");
+            return;
+        }
+        bool ok = a7_scanner_set_led(req->val);
+        snprintf(resp, resp_sz, "{\"ok\":%s,\"val\":%d}",
+                 ok ? "true" : "false", a7_scanner_get_led());
+        return;
+    }
+
+    if (strcmp(req->cmd, "display.brightness") == 0) {
+        if (!req->has_val) {
+            snprintf(resp, resp_sz, "{\"ok\":false,\"error\":\"missing_val\"}");
+            return;
+        }
+        bool ok = sys_hw_set_brightness(req->val);
+        if (ok && ic->last_refresh_ms) *ic->last_refresh_ms = 0;
+        snprintf(resp, resp_sz, "{\"ok\":%s,\"val\":%d}",
+                 ok ? "true" : "false", sys_hw_get_brightness());
+        return;
+    }
+
+    if (strcmp(req->cmd, "display.power") == 0) {
+        if (!req->has_val) {
+            snprintf(resp, resp_sz, "{\"ok\":false,\"error\":\"missing_val\"}");
+            return;
+        }
+        if (req->val != 0) {
+            wake_screen(ic->disp, *ic->saved_brightness);
+            *ic->last_activity_ms = monotonic_ms_u64();
+        } else {
+            sleep_screen(ic->disp, ic->saved_brightness);
+        }
+        snprintf(resp, resp_sz, "{\"ok\":true,\"screen_on\":%s}",
+                 hal_display_is_on(ic->disp) ? "true" : "false");
+        return;
+    }
+
+    if (strcmp(req->cmd, "display.screenshot") == 0) {
+        const char *p = (req->path[0] != '\0') ? req->path : "/tmp/a7_capture.ppm";
+        if (!a7_ipc_is_safe_output_path(p)) {
+            snprintf(resp, resp_sz, "{\"ok\":false,\"error\":\"unsafe_path\"}");
+            return;
+        }
+        bool ok = hal_display_capture_ppm(ic->disp, p);
+        char esc_p[256];
+        a7_json_escape(p, esc_p, sizeof(esc_p));
+        snprintf(resp, resp_sz, "{\"ok\":%s,\"path\":\"%s\"}",
+                 ok ? "true" : "false", esc_p);
+        return;
+    }
+
+    if (strcmp(req->cmd, "audio.volume") == 0) {
+        if (!req->has_val) {
+            snprintf(resp, resp_sz, "{\"ok\":false,\"error\":\"missing_val\"}");
+            return;
+        }
+        bool ok = sys_hw_set_volume(req->val);
+        if (ok && ic->last_refresh_ms) *ic->last_refresh_ms = 0;
+        snprintf(resp, resp_sz, "{\"ok\":%s,\"val\":%d}",
+                 ok ? "true" : "false", sys_hw_get_volume());
+        return;
+    }
+
+    if (strcmp(req->cmd, "audio.beep") == 0) {
+        int freq = req->has_freq ? req->freq : 880;
+        int ms   = req->has_ms   ? req->ms   : 120;
+        bool ok = a7_audio_play_beep(freq, ms);
+        snprintf(resp, resp_sz, "{\"ok\":%s,\"freq\":%d,\"ms\":%d}",
+                 ok ? "true" : "false", freq, ms);
+        return;
+    }
+
+    if (strcmp(req->cmd, "scanner.status") == 0) {
+        a7_scanner_calib_t c;
+        bool avail = a7_scanner_probe_calib(&c);
+        char esc_dev[64], esc_sub[64];
+        a7_json_escape(c.video_dev, esc_dev, sizeof(esc_dev));
+        a7_json_escape(c.subdev, esc_sub, sizeof(esc_sub));
+        snprintf(resp, resp_sz,
+                 "{\"ok\":true,\"available\":%s,\"streaming\":%s,"
+                 "\"dev\":\"%s\",\"subdev\":\"%s\","
+                 "\"width\":%u,\"height\":%u,\"fps\":%u,\"led\":%d,\"tip_pressed\":%s}",
+                 avail ? "true" : "false",
+                 ui_lab_is_scanner_active() ? "true" : "false",
+                 esc_dev, esc_sub,
+                 c.width, c.height, c.fps, a7_scanner_get_led(),
+                 (ic->input && hal_input_is_scan_pressed(ic->input)) ? "true" : "false");
+        return;
+    }
+
+    if (strcmp(req->cmd, "scanner.capture") == 0) {
+        const char *p = (req->path[0] != '\0') ? req->path : "/tmp/a7_scan.pgm";
+        if (!a7_ipc_is_safe_output_path(p)) {
+            snprintf(resp, resp_sz, "{\"ok\":false,\"error\":\"unsafe_path\"}");
+            return;
+        }
+        bool was_lab = ui_lab_is_scanner_active();
+        if (was_lab) {
+            ui_lab_on_hide();
+        }
+        int led = req->has_led ? req->led : -1;
+        int to  = req->has_ms  ? req->ms  : 1500;
+        uint32_t w = 0, h = 0;
+        uint64_t t0 = monotonic_ms_u64();
+        bool ok = a7_scanner_capture_once(p, led, to, &w, &h);
+        uint64_t dt = monotonic_ms_u64() - t0;
+        if (was_lab) {
+            ui_lab_on_show();
+        }
+        char esc_p[256];
+        a7_json_escape(p, esc_p, sizeof(esc_p));
+        snprintf(resp, resp_sz,
+                 "{\"ok\":%s,\"path\":\"%s\",\"width\":%u,\"height\":%u,\"elapsed_ms\":%llu}",
+                 ok ? "true" : "false", esc_p, w, h, (unsigned long long)dt);
+        return;
+    }
+
+    if (strcmp(req->cmd, "ui.toast") == 0) {
+        if (req->text[0] == '\0') {
+            snprintf(resp, resp_sz, "{\"ok\":false,\"error\":\"missing_text\"}");
+            return;
+        }
+        uint32_t ms = (req->has_ms && req->ms > 0) ? (uint32_t)req->ms : 2200u;
+        ui_manager_toast(req->text, ms);
+        snprintf(resp, resp_sz, "{\"ok\":true}");
+        return;
+    }
+
+    if (strcmp(req->cmd, "ui.page") == 0) {
+        if (!hal_display_is_on(ic->disp)) {
+            wake_screen(ic->disp, *ic->saved_brightness);
+        }
+        bool ok = ui_manager_show_page_by_name(req->page);
+        if (ok) {
+            *ic->last_activity_ms = monotonic_ms_u64();
+        }
+        snprintf(resp, resp_sz, "{\"ok\":%s,\"page\":\"%s\"}",
+                 ok ? "true" : "false",
+                 ui_manager_page_name(ui_manager_current_page()));
+        return;
+    }
+
+    if (strcmp(req->cmd, "ui.shade") == 0) {
+        if (!req->has_open) {
+            snprintf(resp, resp_sz, "{\"ok\":false,\"error\":\"missing_open\"}");
+            return;
+        }
+        if (req->open_flag && !hal_display_is_on(ic->disp)) {
+            wake_screen(ic->disp, *ic->saved_brightness);
+        }
+        if (req->open_flag) {
+            ui_shade_open(true);
+        } else {
+            ui_shade_close(true);
+        }
+        *ic->last_activity_ms = monotonic_ms_u64();
+        snprintf(resp, resp_sz, "{\"ok\":true,\"shade_open\":%s}",
+                 ui_shade_is_open() ? "true" : "false");
+        return;
+    }
+
+    snprintf(resp, resp_sz, "{\"ok\":false,\"error\":\"unknown_cmd\"}");
 }
 
 int main(int argc, char **argv) {
@@ -122,6 +402,11 @@ int main(int argc, char **argv) {
     a7_log_init(sys_hw_is_stage2());
     a7_logf("MAIN", "startup mode=%s", sys_hw_is_stage2() ? "Stage2(B)" : "Stage1(trial)");
 
+    a7_prefs_t prefs;
+    (void)a7_prefs_load(sys_hw_is_stage2(), &prefs);
+    ui_anim_set_enabled(prefs.anim_enabled);
+    (void)sys_hw_set_brightness(prefs.last_brightness);
+
     lv_init();
     lv_tick_set_cb(monotonic_ms_u32);
 
@@ -143,6 +428,7 @@ int main(int argc, char **argv) {
     a7_input_t *input = hal_input_init();
     if (input) {
         (void)hal_input_create_lvgl_pointer(input, lv_disp);
+        hal_input_set_gesture_cb(input, on_gesture_event, NULL);
     }
 
     a7_wifi_t *wifi = sys_wifi_init();
@@ -151,6 +437,9 @@ int main(int argc, char **argv) {
     memset(&pending_app, 0, sizeof(pending_app));
 
     a7_ui_ctx_t ui_ctx;
+    memset(&ui_ctx, 0, sizeof(ui_ctx));
+    ui_ctx.idle_timeout_sec = prefs.idle_timeout_sec;
+    ui_ctx.scan_led_default = prefs.scan_led_default;
     ui_manager_init(&ui_ctx, disp, input, wifi, on_request_launch_app,
                     &pending_app);
 
@@ -172,12 +461,26 @@ int main(int argc, char **argv) {
     uint64_t last_refresh_ms = start_ms;
     bool capture_done = false;
 
+    ipc_ctx_t ipc_ctx = {
+        .disp = disp,
+        .input = input,
+        .wifi = wifi,
+        .ui_ctx = &ui_ctx,
+        .hw = &hw,
+        .wifi_snap = &wifi_snap,
+        .saved_brightness = &saved_brightness,
+        .last_activity_ms = &last_activity_ms,
+        .last_refresh_ms = &last_refresh_ms,
+    };
+    a7_ipc_t *ipc = sys_ipc_init(A7OS_IPC_SOCK_PATH, on_ipc_request, &ipc_ctx);
+
     while (g_running && !ui_ctx.request_exit) {
         /* Execute external apps safely from top of main loop */
         if (pending_app.active) {
             a7_app_manifest_t app_copy = pending_app.app;
             pending_app.active = false;
 
+            ui_manager_on_sleep_prepare();
             a7_logf("APP", "launch id=%s exec=%s", app_copy.id, app_copy.exec_path);
             int app_rc = app_runner_launch(&app_copy, disp, input);
             a7_logf("APP", "exit id=%s rc=%d", app_copy.id, app_rc);
@@ -194,15 +497,19 @@ int main(int argc, char **argv) {
             continue;
         }
 
+        if (ipc) {
+            sys_ipc_poll(ipc);
+        }
+
         bool screen_on = hal_display_is_on(disp);
         bool had_activity = false;
         a7_key_event_t key_ev = A7_KEY_EVENT_NONE;
 
         if (input) {
-            key_ev = hal_input_poll(input, screen_on ? 10 : 250,
+            key_ev = hal_input_poll(input, screen_on ? 10 : 120,
                                     screen_on, &had_activity);
         } else {
-            sleep_ms(screen_on ? 10 : 250);
+            sleep_ms(screen_on ? 10 : 120);
         }
 
         uint64_t now = monotonic_ms_u64();
@@ -229,18 +536,53 @@ int main(int argc, char **argv) {
                 screen_on = true;
             }
             last_activity_ms = now;
+            ui_shade_close(false);
             ui_manager_show_power_menu();
         } else if (key_ev == A7_KEY_HOME_SHORT) {
+            if (ipc) {
+                sys_ipc_broadcast_event(ipc, "home");
+            }
             if (!screen_on) {
                 a7_logf("MAIN", "home key -> wake");
                 wake_screen(disp, saved_brightness);
                 screen_on = true;
+            } else if (ui_manager_has_modal()) {
+                ui_manager_close_modal();
+            } else if (ui_shade_is_open()) {
+                ui_shade_close(true);
             } else {
                 a7_logf("MAIN", "home key -> home");
-                ui_manager_close_modal();
                 ui_manager_show_page(UI_PAGE_HOME);
             }
             last_activity_ms = now;
+        } else if (key_ev == A7_KEY_SCAN_DOWN) {
+            if (ipc) {
+                sys_ipc_broadcast_event(ipc, "scan_down");
+            }
+            if (screen_on) {
+                ui_manager_on_scan_key(true);
+            }
+        } else if (key_ev == A7_KEY_SCAN_UP) {
+            if (ipc) {
+                sys_ipc_broadcast_event(ipc, "scan_up");
+            }
+            if (screen_on) {
+                ui_manager_on_scan_key(false);
+            }
+        } else if (key_ev == A7_KEY_HEADPHONE_IN) {
+            if (ipc) {
+                sys_ipc_broadcast_event(ipc, "headphone_in");
+            }
+            if (screen_on) {
+                ui_manager_toast("Type-C 耳机已插入", 1800);
+            }
+        } else if (key_ev == A7_KEY_HEADPHONE_OUT) {
+            if (ipc) {
+                sys_ipc_broadcast_event(ipc, "headphone_out");
+            }
+            if (screen_on) {
+                ui_manager_toast("Type-C 耳机已拔出", 1800);
+            }
         }
 
         if (screen_on) {
@@ -279,6 +621,7 @@ int main(int argc, char **argv) {
         }
     }
 
+    sys_ipc_deinit(ipc);
     ui_manager_deinit();
     sys_wifi_deinit(wifi);
     hal_input_deinit(input);

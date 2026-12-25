@@ -3,19 +3,31 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include "lvgl/lvgl.h"
+#include "hal_gesture.h"
 
 typedef enum {
     A7_KEY_EVENT_NONE = 0,
     A7_KEY_POWER_SHORT,
     A7_KEY_POWER_LONG,
     A7_KEY_HOME_SHORT,
+    A7_KEY_SCAN_DOWN,
+    A7_KEY_SCAN_UP,
+    A7_KEY_HEADPHONE_IN,
+    A7_KEY_HEADPHONE_OUT,
 } a7_key_event_t;
+
+typedef void (*a7_gesture_cb_t)(a7_gesture_event_t ev, int32_t offset_y, void *ud);
 
 typedef struct a7_input a7_input_t;
 
 a7_input_t    *hal_input_init(void);
 void           hal_input_deinit(a7_input_t *in);
 lv_indev_t    *hal_input_create_lvgl_pointer(a7_input_t *in, lv_display_t *disp);
+
+void           hal_input_set_gesture_cb(a7_input_t *in, a7_gesture_cb_t cb, void *ud);
+void           hal_input_set_shade_state(a7_input_t *in, bool shade_open, bool modal_active);
+bool           hal_input_is_scan_pressed(const a7_input_t *in);
+bool           hal_input_is_headphone_inserted(const a7_input_t *in);
 
 a7_key_event_t hal_input_poll(a7_input_t *in, int timeout_ms, bool screen_on, bool *had_activity);
 

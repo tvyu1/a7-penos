@@ -145,7 +145,7 @@ def read_ttf_cmap(ttf_path: Path) -> Set[int]:
     return cps
 
 
-def build_charset(ttf_cps: Set[int], gb2312_hi_end: int = 0xBC) -> List[int]:
+def build_charset(ttf_cps: Set[int], gb2312_hi_end: int = 0xBC, repo_root: Path | None = None) -> List[int]:
     """Build sorted, deduplicated list of Unicode codepoints to include."""
     chars: Set[int] = set()
 
@@ -164,6 +164,24 @@ def build_charset(ttf_cps: Set[int], gb2312_hi_end: int = 0xBC) -> List[int]:
         cp = ord(ch)
         if cp in ttf_cps:
             chars.add(cp)
+
+    # 3b. Auto-scan all C/H source files in src/ and tools/ so zero UI glyphs are ever missing
+    if repo_root is not None:
+        for sub in ("src", "tools"):
+            base = repo_root / sub
+            if not base.is_dir():
+                continue
+            for p in base.rglob("*"):
+                if p.suffix not in (".c", ".h") or "fonts" in p.parts:
+                    continue
+                try:
+                    txt = p.read_text(encoding="utf-8", errors="ignore")
+                except OSError:
+                    continue
+                for ch in txt:
+                    cp = ord(ch)
+                    if cp > 0x7E and (cp in ttf_cps or cp in SYNTHESIZED_CODEPOINTS):
+                        chars.add(cp)
 
     # 4. GB2312 Level-1 rows 0xB0..gb2312_hi_end
     for hi in range(0xB0, gb2312_hi_end + 1):
@@ -656,7 +674,7 @@ def main() -> int:
         return 1
 
     ttf_cps = read_ttf_cmap(args.ttf)
-    codepoints = build_charset(ttf_cps, gb2312_hi_end=args.gb2312_hi_end)
+    codepoints = build_charset(ttf_cps, gb2312_hi_end=args.gb2312_hi_end, repo_root=repo_root)
     print(f"Charset built: {len(codepoints)} unique codepoints (TTF has {len(ttf_cps)} total)")
 
     specs = [

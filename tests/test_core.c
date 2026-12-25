@@ -5,7 +5,11 @@
 #include <string.h>
 
 #include "hal_rotate.h"
+#include "hal_gesture.h"
+#include "a7os/scanner.h"
+#include "a7os/system.h"
 #include "sys_hw_parse.h"
+#include "sys_ipc_parse.h"
 #include "sys_wifi_parse.h"
 
 static uint16_t read_phys_px(const uint8_t *fb, uint32_t pitch, int px, int py) {
@@ -394,6 +398,110 @@ static void test_avb_ab_metadata(void) {
     assert(!a7_avb_ab_set_active(raw, 'c'));
 }
 
+static void test_pull_down_gesture(void) {
+    a7_gesture_t g;
+    a7_gesture_init(&g);
+    int32_t off = 0;
+    bool consume = false;
+
+    /* Touch starting in middle of screen must NOT arm shade */
+    assert(a7_gesture_feed(&g, true, 300, 80, &off, &consume) == A7_GESTURE_NONE);
+    assert(!consume);
+    assert(a7_gesture_feed(&g, true, 300, 140, &off, &consume) == A7_GESTURE_NONE);
+    assert(!consume);
+    assert(a7_gesture_feed(&g, false, 300, 140, &off, &consume) == A7_GESTURE_NONE);
+
+    /* Horizontal drag in topbar must disarm shade */
+    assert(a7_gesture_feed(&g, true, 100, 12, &off, &consume) == A7_GESTURE_NONE);
+    assert(a7_gesture_feed(&g, true, 180, 18, &off, &consume) == A7_GESTURE_NONE);
+    assert(a7_gesture_feed(&g, true, 180, 90, &off, &consume) == A7_GESTURE_NONE);
+    assert(a7_gesture_feed(&g, false, 180, 90, &off, &consume) == A7_GESTURE_NONE);
+
+    /* Pull down from topbar past threshold -> DRAG then SNAP_OPEN */
+    assert(a7_gesture_feed(&g, true, 320, 10, &off, &consume) == A7_GESTURE_NONE);
+    assert(a7_gesture_feed(&g, true, 322, 40, &off, &consume) == A7_GESTURE_SHADE_DRAG);
+    assert(consume && off == 40);
+    assert(a7_gesture_feed(&g, true, 322, 95, &off, &consume) == A7_GESTURE_SHADE_DRAG);
+    assert(consume && off == 95);
+    assert(a7_gesture_feed(&g, false, 322, 95, &off, &consume) == A7_GESTURE_SHADE_OPEN);
+    assert(consume && g.shade_open && off == A7_SHADE_FULL_H);
+
+    /* Swipe up from bottom handle -> SNAP_CLOSE */
+    assert(a7_gesture_feed(&g, true, 320, 165, &off, &consume) == A7_GESTURE_NONE);
+    assert(a7_gesture_feed(&g, true, 320, 100, &off, &consume) == A7_GESTURE_SHADE_DRAG);
+    assert(consume && off == A7_SHADE_FULL_H - 65);
+    assert(a7_gesture_feed(&g, false, 320, 100, &off, &consume) == A7_GESTURE_SHADE_CLOSE);
+    assert(!g.shade_open && off == 0);
+
+    /* Modal active blocks gesture */
+    a7_gesture_set_state(&g, false, true);
+    assert(a7_gesture_feed(&g, true, 320, 10, &off, &consume) == A7_GESTURE_NONE);
+    assert(a7_gesture_feed(&g, true, 320, 100, &off, &consume) == A7_GESTURE_NONE);
+    assert(!consume);
+}
+
+static void test_scanner_calib_and_thumb(void) {
+    const char *cmd =
+        "root=/dev/mmcblk0p10 rk_cam_fps=100 rk_led_value=20 "
+        "rk_cam_h=360 rk_cam_w=288 rk_cam_win_top=120 rk_cam_win_left=312";
+    a7_scanner_calib_t c;
+    assert(a7_scanner_parse_cmdline_calib(cmd, &c));
+    assert(c.width == 288 && c.height == 360);
+    assert(c.win_top == 120 && c.win_left == 312);
+    assert(c.fps == 100 && c.led_default == 20);
+
+    uint8_t y8[4 * 4] = {
+        0, 0, 255, 255,
+        0, 0, 255, 255,
+        128, 128, 64, 64,
+        128, 128, 64, 64
+    };
+    uint16_t rgb[2 * 2];
+    a7_scanner_y8_to_rgb565_thumb(y8, 4, 4, 4, rgb, 2, 2);
+    assert(rgb[0] == 0x0000);
+    assert(rgb[1] == 0xFFFF);
+    assert(rgb[2] != 0x0000 && rgb[2] != 0xFFFF);
+}
+
+static void test_prefs_and_ipc_parser(void) {
+    a7_prefs_t p;
+    a7_prefs_defaults(&p);
+    p.idle_timeout_sec = 180;
+    p.anim_enabled = false;
+    p.scan_led_default = 75;
+    p.last_brightness = 200;
+
+    char buf[256];
+    assert(a7_prefs_format(&p, buf, sizeof(buf)) > 0);
+    a7_prefs_t p2;
+    assert(a7_prefs_parse(buf, &p2));
+    assert(p2.idle_timeout_sec == 180);
+    assert(p2.anim_enabled == false);
+    assert(p2.scan_led_default == 75);
+    assert(p2.last_brightness == 200);
+
+    a7_ipc_req_t req;
+    assert(a7_ipc_parse_request("{\"cmd\":\"ui.toast\",\"text\":\"Hello \\\"A7\\\"\",\"ms\":1500}", &req));
+    assert(strcmp(req.cmd, "ui.toast") == 0);
+    assert(strcmp(req.text, "Hello \"A7\"") == 0);
+    assert(req.has_ms && req.ms == 1500);
+
+    assert(a7_ipc_parse_request("{\"cmd\":\"ui.shade\",\"open\":true}", &req));
+    assert(req.has_open && req.open_flag == true);
+
+    assert(!a7_ipc_parse_request("not json", &req));
+    assert(!a7_ipc_parse_request("{}", &req));
+
+    assert(a7_ipc_is_safe_output_path("/tmp/a7_scan.pgm"));
+    assert(a7_ipc_is_safe_output_path("/userdisk/a7os/captures/s.pgm"));
+    assert(!a7_ipc_is_safe_output_path("/etc/passwd"));
+    assert(!a7_ipc_is_safe_output_path("/tmp/../etc/shadow"));
+
+    char esc[64];
+    a7_json_escape("a\"b\\c\nd", esc, sizeof(esc));
+    assert(strcmp(esc, "a\\\"b\\\\c\\nd") == 0);
+}
+
 int main(void) {
     test_hal_rotate_corners_and_pitch();
     test_proc_stat_and_cpu_percent();
@@ -403,6 +511,9 @@ int main(void) {
     test_wifi_parsers();
     test_app_manifest();
     test_avb_ab_metadata();
+    test_pull_down_gesture();
+    test_scanner_calib_and_thumb();
+    test_prefs_and_ipc_parser();
     printf("ALL CORE UNIT TESTS PASSED\n");
     return 0;
 }

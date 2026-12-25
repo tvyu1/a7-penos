@@ -24,6 +24,7 @@ struct a7_input {
     int touch_fd;
     int pwr_fd;
     int gpio_fd;
+    int hp_fd;
     char touch_path[64];
 
     bool has_abs_x;
@@ -44,12 +45,19 @@ struct a7_input {
     bool touch_pressed;
     int32_t touch_x;
     int32_t touch_y;
+    bool gesture_consuming;
+
+    a7_gesture_t gesture;
+    a7_gesture_cb_t gesture_cb;
+    void *gesture_ud;
 
     bool pwr_down;
     uint64_t pwr_down_ms;
     bool pwr_long_fired;
 
     bool gpio_down;
+    bool scan_down;
+    bool hp_inserted;
 
     bool combo_active;
     uint64_t combo_start_ms;
@@ -227,8 +235,9 @@ static void lvgl_pointer_read_cb(lv_indev_t *indev, lv_indev_data_t *data) {
 
     data->point.x = in->touch_x;
     data->point.y = in->touch_y;
-    data->state = in->touch_pressed ? LV_INDEV_STATE_PRESSED
-                                    : LV_INDEV_STATE_RELEASED;
+    data->state = (in->touch_pressed && !in->gesture_consuming)
+                      ? LV_INDEV_STATE_PRESSED
+                      : LV_INDEV_STATE_RELEASED;
 }
 
 static void process_touch_fd(a7_input_t *in, bool screen_on, bool *had_activity) {
@@ -322,6 +331,16 @@ static void process_touch_fd(a7_input_t *in, bool screen_on, bool *had_activity)
                 in->touch_y = in->pending_y;
                 in->touch_pressed = in->pending_down;
                 in->pending_dirty = false;
+
+                int32_t shade_y = 0;
+                bool consume = false;
+                a7_gesture_event_t gev = a7_gesture_feed(
+                    &in->gesture, in->touch_pressed, in->touch_x, in->touch_y,
+                    &shade_y, &consume);
+                in->gesture_consuming = consume;
+                if (gev != A7_GESTURE_NONE && in->gesture_cb) {
+                    in->gesture_cb(gev, shade_y, in->gesture_ud);
+                }
             }
         }
     }
@@ -381,20 +400,59 @@ static a7_key_event_t process_gpio_fd(a7_input_t *in, bool *had_activity) {
         }
 
         if (ev.type == EV_KEY) {
-            if (ev.value == 1) {
-                in->gpio_down = true;
-                if (had_activity) {
-                    *had_activity = true;
+            if (ev.code == KEY_CAMERA) {
+                if (ev.value == 1) {
+                    in->scan_down = true;
+                    key_ev = A7_KEY_SCAN_DOWN;
+                    if (had_activity) {
+                        *had_activity = true;
+                    }
+                } else if (ev.value == 0) {
+                    in->scan_down = false;
+                    key_ev = A7_KEY_SCAN_UP;
                 }
-            } else if (ev.value == 0) {
-                if (in->gpio_down) {
-                    in->gpio_down = false;
-                    key_ev = A7_KEY_HOME_SHORT;
+            } else {
+                if (ev.value == 1) {
+                    in->gpio_down = true;
+                    if (had_activity) {
+                        *had_activity = true;
+                    }
+                } else if (ev.value == 0) {
+                    if (in->gpio_down) {
+                        in->gpio_down = false;
+                        key_ev = A7_KEY_HOME_SHORT;
+                    }
                 }
             }
         }
     }
 
+    return key_ev;
+}
+
+static a7_key_event_t process_hp_fd(a7_input_t *in, bool *had_activity) {
+    a7_key_event_t key_ev = A7_KEY_EVENT_NONE;
+    if (in->hp_fd < 0) {
+        return key_ev;
+    }
+
+    struct input_event ev;
+    for (;;) {
+        ssize_t n = read(in->hp_fd, &ev, sizeof(ev));
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n != (ssize_t)sizeof(ev)) {
+            break;
+        }
+        if (ev.type == EV_SW && ev.code == SW_HEADPHONE_INSERT) {
+            in->hp_inserted = (ev.value != 0);
+            key_ev = in->hp_inserted ? A7_KEY_HEADPHONE_IN : A7_KEY_HEADPHONE_OUT;
+            if (had_activity) {
+                *had_activity = true;
+            }
+        }
+    }
     return key_ev;
 }
 
@@ -422,6 +480,8 @@ a7_input_t *hal_input_init(void) {
     in->touch_fd = -1;
     in->pwr_fd = -1;
     in->gpio_fd = -1;
+    in->hp_fd = -1;
+    a7_gesture_init(&in->gesture);
 
     int claimed[A7_INPUT_SCAN_MAX];
     memset(claimed, 0, sizeof(claimed));
@@ -450,6 +510,10 @@ a7_input_t *hal_input_init(void) {
             } else if (in->gpio_fd < 0 &&
                        str_contains_icase(name, "gpio-keys")) {
                 in->gpio_fd = fd;
+                matched = true;
+            } else if (in->hp_fd < 0 &&
+                       str_contains_icase(name, "headphone")) {
+                in->hp_fd = fd;
                 matched = true;
             }
         }
@@ -496,6 +560,16 @@ a7_input_t *hal_input_init(void) {
     drain_fd(in->touch_fd);
     drain_fd(in->pwr_fd);
     drain_fd(in->gpio_fd);
+    if (in->hp_fd >= 0) {
+        uint8_t sw_bits[(SW_MAX + 7) / 8];
+        memset(sw_bits, 0, sizeof(sw_bits));
+        if (ioctl(in->hp_fd, EVIOCGSW(sizeof(sw_bits)), sw_bits) >= 0) {
+            in->hp_inserted =
+                (sw_bits[SW_HEADPHONE_INSERT / 8] &
+                 (1u << (SW_HEADPHONE_INSERT % 8))) != 0;
+        }
+        drain_fd(in->hp_fd);
+    }
 
     return in;
 }
@@ -522,8 +596,38 @@ void hal_input_deinit(a7_input_t *in) {
         close(in->gpio_fd);
         in->gpio_fd = -1;
     }
+    if (in->hp_fd >= 0) {
+        close(in->hp_fd);
+        in->hp_fd = -1;
+    }
 
     free(in);
+}
+
+void hal_input_set_gesture_cb(a7_input_t *in, a7_gesture_cb_t cb, void *ud) {
+    if (!in) {
+        return;
+    }
+    in->gesture_cb = cb;
+    in->gesture_ud = ud;
+}
+
+void hal_input_set_shade_state(a7_input_t *in, bool shade_open, bool modal_active) {
+    if (!in) {
+        return;
+    }
+    a7_gesture_set_state(&in->gesture, shade_open, modal_active);
+    if (modal_active) {
+        in->gesture_consuming = false;
+    }
+}
+
+bool hal_input_is_scan_pressed(const a7_input_t *in) {
+    return in ? in->scan_down : false;
+}
+
+bool hal_input_is_headphone_inserted(const a7_input_t *in) {
+    return in ? in->hp_inserted : false;
 }
 
 lv_indev_t *hal_input_create_lvgl_pointer(a7_input_t *in, lv_display_t *disp) {
@@ -574,11 +678,12 @@ a7_key_event_t hal_input_poll(a7_input_t *in, int timeout_ms, bool screen_on,
         }
     }
 
-    struct pollfd pfds[3];
+    struct pollfd pfds[4];
     nfds_t nfds = 0;
     int idx_touch = -1;
     int idx_pwr = -1;
     int idx_gpio = -1;
+    int idx_hp = -1;
 
     if (in->touch_fd >= 0) {
         idx_touch = (int)nfds;
@@ -597,6 +702,13 @@ a7_key_event_t hal_input_poll(a7_input_t *in, int timeout_ms, bool screen_on,
     if (in->gpio_fd >= 0) {
         idx_gpio = (int)nfds;
         pfds[nfds].fd = in->gpio_fd;
+        pfds[nfds].events = POLLIN;
+        pfds[nfds].revents = 0;
+        nfds++;
+    }
+    if (in->hp_fd >= 0) {
+        idx_hp = (int)nfds;
+        pfds[nfds].fd = in->hp_fd;
         pfds[nfds].events = POLLIN;
         pfds[nfds].revents = 0;
         nfds++;
@@ -626,6 +738,12 @@ a7_key_event_t hal_input_poll(a7_input_t *in, int timeout_ms, bool screen_on,
             a7_key_event_t gpio_ev = process_gpio_fd(in, had_activity);
             if (key_ev == A7_KEY_EVENT_NONE && gpio_ev != A7_KEY_EVENT_NONE) {
                 key_ev = gpio_ev;
+            }
+        }
+        if (idx_hp >= 0 && (pfds[idx_hp].revents & POLLIN) != 0) {
+            a7_key_event_t hp_ev = process_hp_fd(in, had_activity);
+            if (key_ev == A7_KEY_EVENT_NONE && hp_ev != A7_KEY_EVENT_NONE) {
+                key_ev = hp_ev;
             }
         }
     }
