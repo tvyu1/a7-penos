@@ -49,6 +49,9 @@ static void update_page_active(const a7_hw_state_t *hw,
     case UI_PAGE_WIFI:
         ui_wifi_update(hw, wifi);
         break;
+    case UI_PAGE_FILES:
+        ui_files_update(hw, wifi);
+        break;
     case UI_PAGE_LAB:
         ui_lab_update(hw, wifi);
         break;
@@ -402,6 +405,7 @@ void ui_manager_init(a7_ui_ctx_t *ctx,
     s_pages[UI_PAGE_HOME] = ui_home_create(s_content, ctx);
     s_pages[UI_PAGE_SYSMON] = ui_sysmon_create(s_content, ctx);
     s_pages[UI_PAGE_WIFI] = ui_wifi_create(s_content, ctx);
+    s_pages[UI_PAGE_FILES] = ui_files_create(s_content, ctx);
     s_pages[UI_PAGE_LAB] = ui_lab_create(s_content, ctx);
     s_pages[UI_PAGE_SYSTEM] = ui_system_create(s_content, ctx);
 
@@ -420,6 +424,7 @@ void ui_manager_init(a7_ui_ctx_t *ctx,
 }
 
 void ui_manager_deinit(void) {
+    ui_files_on_hide();
     ui_lab_on_hide();
     ui_manager_close_modal();
     ui_shade_deinit();
@@ -461,6 +466,7 @@ const char *ui_manager_page_name(ui_page_id_t page) {
     case UI_PAGE_HOME:   return "home";
     case UI_PAGE_SYSMON: return "sysmon";
     case UI_PAGE_WIFI:   return "wifi";
+    case UI_PAGE_FILES:  return "files";
     case UI_PAGE_LAB:    return "lab";
     case UI_PAGE_SYSTEM: return "system";
     default:             return "unknown";
@@ -472,6 +478,7 @@ bool ui_manager_show_page_by_name(const char *name) {
     if (strcmp(name, "home") == 0)   { ui_manager_show_page(UI_PAGE_HOME);   return true; }
     if (strcmp(name, "sysmon") == 0) { ui_manager_show_page(UI_PAGE_SYSMON); return true; }
     if (strcmp(name, "wifi") == 0)   { ui_manager_show_page(UI_PAGE_WIFI);   return true; }
+    if (strcmp(name, "files") == 0)  { ui_manager_show_page(UI_PAGE_FILES);  return true; }
     if (strcmp(name, "lab") == 0 || strcmp(name, "scanner") == 0) {
         ui_manager_show_page(UI_PAGE_LAB);
         return true;
@@ -489,6 +496,9 @@ void ui_manager_show_page(ui_page_id_t page) {
     if (prev == UI_PAGE_WIFI && page != UI_PAGE_WIFI) {
         ui_wifi_on_hide();
     }
+    if (prev == UI_PAGE_FILES && page != UI_PAGE_FILES) {
+        ui_files_on_hide();
+    }
     if (prev == UI_PAGE_LAB && page != UI_PAGE_LAB) {
         ui_lab_on_hide();
     }
@@ -500,8 +510,8 @@ void ui_manager_show_page(ui_page_id_t page) {
         if (i == (int)page) {
             lv_obj_remove_flag(s_pages[i], LV_OBJ_FLAG_HIDDEN);
             if (prev != page) {
-                int32_t start_x = (page == UI_PAGE_HOME) ? -24 : 24;
-                ui_anim_slide_x(s_pages[i], start_x, 0, 170, NULL, NULL);
+                int32_t start_x = (page == UI_PAGE_HOME) ? -32 : 32;
+                ui_anim_slide_x(s_pages[i], start_x, 0, 155, NULL, NULL);
             } else {
                 lv_obj_set_x(s_pages[i], 0);
             }
@@ -523,6 +533,8 @@ void ui_manager_show_page(ui_page_id_t page) {
 
     if (page == UI_PAGE_WIFI) {
         ui_wifi_on_show();
+    } else if (page == UI_PAGE_FILES) {
+        ui_files_on_show();
     } else if (page == UI_PAGE_LAB) {
         ui_lab_on_show();
     }

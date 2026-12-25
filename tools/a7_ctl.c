@@ -100,7 +100,7 @@ static void print_usage(void) {
         "  ping                          Check IPC service\n"
         "  info                          System telemetry & UI state\n"
         "  caps                          Probe hardware capabilities (V4L2/RGA/NPU/Audio)\n"
-        "  led [0..255]                  Get or set scanner white fill LED\n"
+        "  led [on|off|0|1]              Get or toggle scanner white fill LED\n"
         "  brightness <10..255>          Set backlight brightness\n"
         "  power <0|1>                   Turn display off (0) or on (1)\n"
         "  volume <0..30>                Set speaker volume\n"
@@ -109,7 +109,7 @@ static void print_usage(void) {
         "  screenshot [path]             Save screen PPM (default /tmp/a7_capture.ppm)\n"
         "  scan-status                   Query scanner calibration & active state\n"
         "  scan-capture [path] [led]     Grab one PGM frame (default /tmp/a7_scan.pgm)\n"
-        "  page <home|sysmon|wifi|lab|system>\n"
+        "  page <home|sysmon|wifi|files|lab|system>\n"
         "  shade <open|close>            Open or close pull-down control shade\n"
         "  watch-events                  Stream real-time scan/key/headphone events\n"
         "  raw <json>                    Send raw JSON request\n");
@@ -138,7 +138,11 @@ int main(int argc, char **argv) {
         snprintf(req, sizeof(req), "{\"cmd\":\"sys.caps\"}");
     } else if (strcmp(cmd, "led") == 0) {
         if (argc >= 3) {
-            snprintf(req, sizeof(req), "{\"cmd\":\"led.set\",\"val\":%d}", (int)strtol(argv[2], NULL, 10));
+            int v;
+            if (strcmp(argv[2], "on") == 0) v = 255;
+            else if (strcmp(argv[2], "off") == 0) v = 0;
+            else v = (int)strtol(argv[2], NULL, 10);
+            snprintf(req, sizeof(req), "{\"cmd\":\"led.set\",\"val\":%d}", v);
         } else {
             snprintf(req, sizeof(req), "{\"cmd\":\"led.get\"}");
         }

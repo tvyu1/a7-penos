@@ -8,6 +8,7 @@
 #include "hal_gesture.h"
 #include "a7os/scanner.h"
 #include "a7os/system.h"
+#include "sys_files.h"
 #include "sys_hw_parse.h"
 #include "sys_ipc_parse.h"
 #include "sys_wifi_parse.h"
@@ -437,7 +438,16 @@ static void test_pull_down_gesture(void) {
     a7_gesture_set_state(&g, false, true);
     assert(a7_gesture_feed(&g, true, 320, 10, &off, &consume) == A7_GESTURE_NONE);
     assert(a7_gesture_feed(&g, true, 320, 100, &off, &consume) == A7_GESTURE_NONE);
+    assert(a7_gesture_feed(&g, false, 320, 100, &off, &consume) == A7_GESTURE_NONE);
     assert(!consume);
+
+    /* Quick downward flick snaps open even if released above 52px */
+    a7_gesture_set_state(&g, false, false);
+    assert(a7_gesture_feed(&g, true, 300, 10, &off, &consume) == A7_GESTURE_NONE);
+    assert(a7_gesture_feed(&g, true, 300, 24, &off, &consume) == A7_GESTURE_SHADE_DRAG);
+    assert(a7_gesture_feed(&g, true, 300, 38, &off, &consume) == A7_GESTURE_SHADE_DRAG);
+    assert(a7_gesture_feed(&g, false, 300, 38, &off, &consume) == A7_GESTURE_SHADE_OPEN);
+    assert(g.shade_open);
 }
 
 static void test_scanner_calib_and_thumb(void) {
@@ -502,6 +512,62 @@ static void test_prefs_and_ipc_parser(void) {
     assert(strcmp(esc, "a\\\"b\\\\c\\nd") == 0);
 }
 
+static void test_files_module(void) {
+    char buf[128];
+    a7_files_parent_dir("/userdisk/a7os/logs", buf, sizeof(buf));
+    assert(strcmp(buf, "/userdisk/a7os") == 0);
+    a7_files_parent_dir("/userdisk/", buf, sizeof(buf));
+    assert(strcmp(buf, "/") == 0);
+    a7_files_parent_dir("/", buf, sizeof(buf));
+    assert(strcmp(buf, "/") == 0);
+
+    a7_files_join_path("/", "userdisk", buf, sizeof(buf));
+    assert(strcmp(buf, "/userdisk") == 0);
+    a7_files_join_path("/userdisk/", "test.pgm", buf, sizeof(buf));
+    assert(strcmp(buf, "/userdisk/test.pgm") == 0);
+
+    a7_files_format_size(512, buf, sizeof(buf));
+    assert(strcmp(buf, "512B") == 0);
+    a7_files_format_size(2048, buf, sizeof(buf));
+    assert(strcmp(buf, "2.0K") == 0);
+    a7_files_format_size(3u * 1024u * 1024u, buf, sizeof(buf));
+    assert(strcmp(buf, "3.0M") == 0);
+
+    assert(a7_files_is_deletable_path("/userdisk/a7os/captures/a.pgm"));
+    assert(a7_files_is_deletable_path("/userdata/a7os/prefs.conf"));
+    assert(a7_files_is_deletable_path("/tmp/demo.txt"));
+    assert(!a7_files_is_deletable_path("/etc/passwd"));
+    assert(!a7_files_is_deletable_path("/userdisk/../etc/passwd"));
+    assert(!a7_files_is_deletable_path("/userdisk/"));
+
+    assert(a7_files_is_pnm_name("scan_01.PGM"));
+    assert(a7_files_is_pnm_name("shot.ppm"));
+    assert(!a7_files_is_pnm_name("notes.txt"));
+    assert(a7_files_is_text_name("a7-shell.log"));
+
+    /* Synthetic PGM thumbnail load test */
+    const char *pgm_path = "/tmp/a7_test_unit.pgm";
+    FILE *fp = fopen(pgm_path, "wb");
+    assert(fp != NULL);
+    fprintf(fp, "P5\n4 4\n255\n");
+    uint8_t px[16] = {
+        0, 0, 255, 255,
+        0, 0, 255, 255,
+        255, 255, 0, 0,
+        255, 255, 0, 0
+    };
+    assert(fwrite(px, 1, sizeof(px), fp) == sizeof(px));
+    fclose(fp);
+
+    uint16_t thumb[4 * 4];
+    int sw = 0, sh = 0;
+    assert(a7_files_load_pnm_thumb(pgm_path, thumb, 4, 4, &sw, &sh));
+    assert(sw == 4 && sh == 4);
+    assert(thumb[0] == 0x0000);
+    assert(thumb[3] == 0xFFFF);
+    (void)remove(pgm_path);
+}
+
 int main(void) {
     test_hal_rotate_corners_and_pitch();
     test_proc_stat_and_cpu_percent();
@@ -514,6 +580,7 @@ int main(void) {
     test_pull_down_gesture();
     test_scanner_calib_and_thumb();
     test_prefs_and_ipc_parser();
+    test_files_module();
     printf("ALL CORE UNIT TESTS PASSED\n");
     return 0;
 }

@@ -21,7 +21,7 @@
 #define A7_DISPLAY_DEFAULT_DEV "/dev/dri/card0"
 #define A7_BL_POWER_PATH       "/sys/class/backlight/backlight/bl_power"
 #define A7_TP_SUSPEND_PATH     "/sys/kernel/touchscreen/tp_suspend"
-#define A7_LVGL_DRAW_LINES     86 /* 640 * 86 * 2 = 110,080 bytes (~107.5 KiB) */
+#define A7_LVGL_DRAW_LINES     172 /* Full 640x172 RGB565 single-pass buffer (~215 KiB) */
 
 struct a7_display {
     int fd;
@@ -52,6 +52,13 @@ struct a7_display {
     bool need_modeset;
     bool flip_pending;
     bool page_flip_unsupported;
+
+    bool cur_dirty_valid;
+    int  cur_dirty_y1;
+    int  cur_dirty_y2;
+    bool prev_dirty_valid;
+    int  prev_dirty_y1;
+    int  prev_dirty_y2;
 };
 
 static uint64_t display_now_ms(void) {
@@ -321,15 +328,30 @@ static void wait_pending_flip(a7_display_t *d, int timeout_ms) {
     }
 }
 
+static void copy_phys_rows(a7_display_t *d, int dst_slot, int y1, int y2) {
+    if (y1 < 0) y1 = 0;
+    if (y2 >= (int)d->height) y2 = (int)d->height - 1;
+    if (y2 < y1) {
+        return;
+    }
+    size_t off = (size_t)y1 * (size_t)d->pitch;
+    size_t bytes = (size_t)(y2 - y1 + 1) * (size_t)d->pitch;
+    if (off + bytes > (size_t)d->fb_size) {
+        bytes = (size_t)d->fb_size - off;
+    }
+    memcpy(d->buf_map[dst_slot] + off, d->phys_stage + off, bytes);
+}
+
 static void present_frame(a7_display_t *d) {
     if (!d || d->fd < 0 || d->released || !d->screen_on) {
         return;
     }
 
     if (d->need_modeset || !d->painted) {
-        wait_pending_flip(d, 50);
+        wait_pending_flip(d, 35);
         int target = d->front_buf;
         memcpy(d->buf_map[target], d->phys_stage, (size_t)d->fb_size);
+        memcpy(d->buf_map[1 - target], d->phys_stage, (size_t)d->fb_size);
         int rc = drmModeSetCrtc(d->fd, d->crtc_id, d->fb_id[target], 0, 0,
                                 &d->conn_id, 1, &d->mode);
         a7_logf("DRM", "SetCrtc fb=%u buf=%d rc=%d",
@@ -338,29 +360,51 @@ static void present_frame(a7_display_t *d) {
             d->painted = true;
             d->need_modeset = false;
             d->flip_pending = false;
+            d->cur_dirty_valid = false;
+            d->prev_dirty_valid = false;
         }
         return;
     }
 
     if (!d->page_flip_unsupported) {
-        wait_pending_flip(d, 50);
+        wait_pending_flip(d, 35);
         int back = 1 - d->front_buf;
-        memcpy(d->buf_map[back], d->phys_stage, (size_t)d->fb_size);
+
+        if (d->cur_dirty_valid || d->prev_dirty_valid) {
+            int cy1 = d->cur_dirty_valid ? d->cur_dirty_y1 : d->prev_dirty_y1;
+            int cy2 = d->cur_dirty_valid ? d->cur_dirty_y2 : d->prev_dirty_y2;
+            if (d->prev_dirty_valid) {
+                if (d->prev_dirty_y1 < cy1) cy1 = d->prev_dirty_y1;
+                if (d->prev_dirty_y2 > cy2) cy2 = d->prev_dirty_y2;
+            }
+            copy_phys_rows(d, back, cy1, cy2);
+        } else {
+            memcpy(d->buf_map[back], d->phys_stage, (size_t)d->fb_size);
+        }
+
         int rc = drmModePageFlip(d->fd, d->crtc_id, d->fb_id[back],
                                  DRM_MODE_PAGE_FLIP_EVENT, d);
         if (rc == 0) {
             d->front_buf = back;
             d->flip_pending = true;
+            d->prev_dirty_valid = d->cur_dirty_valid;
+            d->prev_dirty_y1 = d->cur_dirty_y1;
+            d->prev_dirty_y2 = d->cur_dirty_y2;
+            d->cur_dirty_valid = false;
             return;
         }
         if (rc == -EBUSY || errno == EBUSY) {
             d->flip_pending = true;
-            wait_pending_flip(d, 50);
+            wait_pending_flip(d, 35);
             rc = drmModePageFlip(d->fd, d->crtc_id, d->fb_id[back],
                                  DRM_MODE_PAGE_FLIP_EVENT, d);
             if (rc == 0) {
                 d->front_buf = back;
                 d->flip_pending = true;
+                d->prev_dirty_valid = d->cur_dirty_valid;
+                d->prev_dirty_y1 = d->cur_dirty_y1;
+                d->prev_dirty_y2 = d->cur_dirty_y2;
+                d->cur_dirty_valid = false;
                 return;
             }
         }
@@ -372,7 +416,12 @@ static void present_frame(a7_display_t *d) {
         d->flip_pending = false;
     }
 
-    memcpy(d->buf_map[d->front_buf], d->phys_stage, (size_t)d->fb_size);
+    if (d->cur_dirty_valid) {
+        copy_phys_rows(d, d->front_buf, d->cur_dirty_y1, d->cur_dirty_y2);
+        d->cur_dirty_valid = false;
+    } else {
+        memcpy(d->buf_map[d->front_buf], d->phys_stage, (size_t)d->fb_size);
+    }
     (void)drmModeDirtyFB(d->fd, d->fb_id[d->front_buf], NULL, 0);
 }
 
@@ -383,6 +432,21 @@ static void lvgl_flush_cb(lv_display_t *disp, const lv_area_t *area,
         hal_rotate_rgb565_270((const uint16_t *)px_map,
                               area->x1, area->y1, area->x2, area->y2,
                               d->phys_stage, d->pitch);
+
+        int cx1 = area->x1 < 0 ? 0 : area->x1;
+        int cx2 = area->x2 >= A7_LOGICAL_W ? (A7_LOGICAL_W - 1) : area->x2;
+        if (cx1 <= cx2) {
+            int py1 = (A7_LOGICAL_W - 1) - cx2;
+            int py2 = (A7_LOGICAL_W - 1) - cx1;
+            if (!d->cur_dirty_valid) {
+                d->cur_dirty_valid = true;
+                d->cur_dirty_y1 = py1;
+                d->cur_dirty_y2 = py2;
+            } else {
+                if (py1 < d->cur_dirty_y1) d->cur_dirty_y1 = py1;
+                if (py2 > d->cur_dirty_y2) d->cur_dirty_y2 = py2;
+            }
+        }
 
         if (d->screen_on && lv_display_flush_is_last(disp)) {
             present_frame(d);
@@ -619,6 +683,7 @@ bool hal_display_reacquire(a7_display_t *d) {
     d->released = false;
 
     memcpy(d->buf_map[d->front_buf], d->phys_stage, (size_t)d->fb_size);
+    memcpy(d->buf_map[1 - d->front_buf], d->phys_stage, (size_t)d->fb_size);
     int crtc_rc = drmModeSetCrtc(d->fd, d->crtc_id, d->fb_id[d->front_buf], 0, 0,
                                  &d->conn_id, 1, &d->mode);
     a7_logf("DRM", "reacquire master_rc=%d SetCrtc fb=%u rc=%d",
@@ -630,6 +695,8 @@ bool hal_display_reacquire(a7_display_t *d) {
 
     d->need_modeset = false;
     d->painted = true;
+    d->cur_dirty_valid = false;
+    d->prev_dirty_valid = false;
 
     if (d->screen_on) {
         if (d->has_dpms_prop) {

@@ -14,6 +14,7 @@ typedef enum {
     UI_PAGE_HOME = 0,
     UI_PAGE_SYSMON,
     UI_PAGE_WIFI,
+    UI_PAGE_FILES,
     UI_PAGE_LAB,
     UI_PAGE_SYSTEM,
     UI_PAGE_COUNT
@@ -84,6 +85,11 @@ lv_obj_t *ui_wifi_create(lv_obj_t *parent, a7_ui_ctx_t *ctx);
 void      ui_wifi_on_show(void);
 void      ui_wifi_on_hide(void);
 void      ui_wifi_update(const a7_hw_state_t *hw, const a7_wifi_snapshot_t *wifi);
+
+lv_obj_t *ui_files_create(lv_obj_t *parent, a7_ui_ctx_t *ctx);
+void      ui_files_on_show(void);
+void      ui_files_on_hide(void);
+void      ui_files_update(const a7_hw_state_t *hw, const a7_wifi_snapshot_t *wifi);
 
 lv_obj_t *ui_lab_create(lv_obj_t *parent, a7_ui_ctx_t *ctx);
 void      ui_lab_on_show(void);

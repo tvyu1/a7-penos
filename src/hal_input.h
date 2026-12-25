@@ -5,6 +5,21 @@
 #include "lvgl/lvgl.h"
 #include "hal_gesture.h"
 
+#define A7_MAX_TOUCH_SLOTS 5
+
+typedef struct {
+    bool    active;
+    int32_t tracking_id;
+    int32_t x;
+    int32_t y;
+} a7_mt_point_t;
+
+typedef struct {
+    int           max_slots;    /* Kernel-reported ABS_MT_SLOT max + 1 */
+    int           active_count; /* Currently pressed finger count */
+    a7_mt_point_t slots[A7_MAX_TOUCH_SLOTS];
+} a7_mt_state_t;
+
 typedef enum {
     A7_KEY_EVENT_NONE = 0,
     A7_KEY_POWER_SHORT,
@@ -28,6 +43,7 @@ void           hal_input_set_gesture_cb(a7_input_t *in, a7_gesture_cb_t cb, void
 void           hal_input_set_shade_state(a7_input_t *in, bool shade_open, bool modal_active);
 bool           hal_input_is_scan_pressed(const a7_input_t *in);
 bool           hal_input_is_headphone_inserted(const a7_input_t *in);
+void           hal_input_get_mt_state(const a7_input_t *in, a7_mt_state_t *out);
 
 a7_key_event_t hal_input_poll(a7_input_t *in, int timeout_ms, bool screen_on, bool *had_activity);
 

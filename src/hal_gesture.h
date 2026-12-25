@@ -5,11 +5,12 @@
 #include <stdint.h>
 
 #define A7_SHADE_FULL_H          172
-#define A7_SHADE_TOP_ZONE_Y      32
-#define A7_SHADE_BOTTOM_ZONE_Y   150
-#define A7_SHADE_DRAG_START_DY   14
-#define A7_SHADE_OPEN_THRESH_Y   56
+#define A7_SHADE_TOP_ZONE_Y      38
+#define A7_SHADE_BOTTOM_ZONE_Y   136
+#define A7_SHADE_DRAG_START_DY   8
+#define A7_SHADE_OPEN_THRESH_Y   52
 #define A7_SHADE_CLOSE_THRESH_Y  124
+#define A7_SHADE_FLICK_VEL_DY    6
 
 typedef enum {
     A7_GESTURE_NONE = 0,
@@ -29,6 +30,8 @@ typedef struct {
 
     int32_t start_x;
     int32_t start_y;
+    int32_t last_y;
+    int32_t vel_y;    /* smoothed per-event dy for flick detection */
     int32_t offset_y; /* 0 (hidden) .. A7_SHADE_FULL_H (open) */
 } a7_gesture_t;
 

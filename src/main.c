@@ -185,6 +185,8 @@ static void on_ipc_request(const a7_ipc_req_t *req,
     if (strcmp(req->cmd, "sys.caps") == 0) {
         a7_hw_caps_t caps;
         a7_sys_probe_caps(&caps);
+        a7_mt_state_t mt;
+        hal_input_get_mt_state(ic->input, &mt);
         char esc_dev[64], esc_sn[96];
         a7_json_escape(caps.scanner_dev, esc_dev, sizeof(esc_dev));
         a7_json_escape(caps.device_sn, esc_sn, sizeof(esc_sn));
@@ -192,7 +194,8 @@ static void on_ipc_request(const a7_ipc_req_t *req,
                  "{\"ok\":true,\"scanner\":%s,\"scanner_dev\":\"%s\","
                  "\"white_led\":%s,\"rga\":%s,\"npu\":%s,"
                  "\"audio_out\":%s,\"audio_in\":%s,\"rtc\":%s,"
-                 "\"headphone\":%s,\"scan_tip_pressed\":%s,\"sn\":\"%s\"}",
+                 "\"headphone\":%s,\"scan_tip_pressed\":%s,"
+                 "\"mt_max_slots\":%d,\"mt_active\":%d,\"sn\":\"%s\"}",
                  caps.has_scanner ? "true" : "false", esc_dev,
                  caps.has_white_led ? "true" : "false",
                  caps.has_rga ? "true" : "false",
@@ -202,6 +205,7 @@ static void on_ipc_request(const a7_ipc_req_t *req,
                  caps.has_rtc ? "true" : "false",
                  (ic->input && hal_input_is_headphone_inserted(ic->input)) ? "true" : "false",
                  (ic->input && hal_input_is_scan_pressed(ic->input)) ? "true" : "false",
+                 mt.max_slots, mt.active_count,
                  esc_sn);
         return;
     }
@@ -453,7 +457,7 @@ int main(int argc, char **argv) {
         sys_wifi_get_snapshot(wifi, &wifi_snap);
     }
     ui_manager_update(&hw, &wifi_snap);
-    (void)lv_timer_handler();
+    uint32_t next_lv_ms = lv_timer_handler();
 
     int saved_brightness = (hw.brightness >= 10) ? hw.brightness : 128;
     uint64_t start_ms = monotonic_ms_u64();
@@ -505,11 +509,21 @@ int main(int argc, char **argv) {
         bool had_activity = false;
         a7_key_event_t key_ev = A7_KEY_EVENT_NONE;
 
+        int poll_ms = 120;
+        if (screen_on) {
+            if (next_lv_ms == 0) {
+                poll_ms = 1;
+            } else if (next_lv_ms > 16u) {
+                poll_ms = 16;
+            } else {
+                poll_ms = (int)next_lv_ms;
+            }
+        }
+
         if (input) {
-            key_ev = hal_input_poll(input, screen_on ? 10 : 120,
-                                    screen_on, &had_activity);
+            key_ev = hal_input_poll(input, poll_ms, screen_on, &had_activity);
         } else {
-            sleep_ms(screen_on ? 10 : 120);
+            sleep_ms(poll_ms);
         }
 
         uint64_t now = monotonic_ms_u64();
@@ -606,7 +620,9 @@ int main(int argc, char **argv) {
                 ui_manager_update(&hw, &wifi_snap);
                 last_refresh_ms = now;
             }
-            (void)lv_timer_handler();
+            next_lv_ms = lv_timer_handler();
+        } else {
+            next_lv_ms = 120u;
         }
 
         if (capture_path && !capture_done &&

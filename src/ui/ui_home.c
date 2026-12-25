@@ -98,6 +98,7 @@ lv_obj_t *ui_home_create(lv_obj_t *parent, a7_ui_ctx_t *ctx) {
     lv_obj_set_pos(page, 0, 0);
     lv_obj_set_size(page, UI_W, UI_CONTENT_H);
     lv_obj_add_flag(page, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(page, LV_OBJ_FLAG_SCROLL_MOMENTUM);
     lv_obj_set_scroll_dir(page, LV_DIR_HOR);
     lv_obj_set_scrollbar_mode(page, LV_SCROLLBAR_MODE_OFF);
     lv_obj_set_style_pad_hor(page, 12, 0);
@@ -120,7 +121,13 @@ lv_obj_t *ui_home_create(lv_obj_t *parent, a7_ui_ctx_t *ctx) {
     lv_obj_add_event_cb(c_wifi, on_builtin_card_clicked, LV_EVENT_CLICKED,
                         (void *)(uintptr_t)UI_PAGE_WIFI);
 
-    /* 3. Hardware & Scanner Lab (quick controls live in global pull-down shade) */
+    /* 3. File Manager */
+    lv_obj_t *c_files = create_home_card(page, UI_COL_INDIGO, LV_SYMBOL_DIRECTORY,
+                                         "文件管理", "浏览 · 预览 · 清理", NULL);
+    lv_obj_add_event_cb(c_files, on_builtin_card_clicked, LV_EVENT_CLICKED,
+                        (void *)(uintptr_t)UI_PAGE_FILES);
+
+    /* 4. Hardware & Scanner Lab */
     lv_obj_t *c_lab = create_home_card(page, UI_COL_ORANGE, LV_SYMBOL_IMAGE,
                                        "硬件实验", "扫描 · 音频 · 接口",
                                        &s_sub_lab);

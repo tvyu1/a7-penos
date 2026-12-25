@@ -30,7 +30,8 @@ APP_SRCS  := $(wildcard src/*.c src/ui/*.c src/fonts/*.c)
 APP_OBJS  := $(patsubst src/%.c,$(BUILD_DIR)/app/%.o,$(APP_SRCS))
 
 TEST_SRCS := tests/test_core.c src/hal_rotate.c src/hal_gesture.c src/hal_scanner.c \
-             src/sys_hw_parse.c src/sys_wifi_parse.c src/sys_prefs.c src/sys_ipc_parse.c
+             src/sys_hw_parse.c src/sys_wifi_parse.c src/sys_prefs.c src/sys_ipc_parse.c \
+             src/sys_files.c
 
 .PHONY: all clean test strip
 

@@ -36,7 +36,10 @@ struct a7_input {
     int32_t abs_y_max;
 
     int32_t mt_slot;
+    int32_t mt_max_slots;
     bool mt_seen;
+    a7_mt_point_t mt_slots[A7_MAX_TOUCH_SLOTS];
+
     bool pending_down;
     int32_t pending_x;
     int32_t pending_y;
@@ -155,6 +158,18 @@ static void query_touch_abs_ranges(a7_input_t *in) {
         in->abs_y_min = abs_y.minimum;
         in->abs_y_max = abs_y.maximum;
     }
+
+    struct input_absinfo abs_slot;
+    memset(&abs_slot, 0, sizeof(abs_slot));
+    if (ioctl(in->touch_fd, EVIOCGABS(ABS_MT_SLOT), &abs_slot) == 0 &&
+        abs_slot.maximum >= 0) {
+        in->mt_max_slots = abs_slot.maximum + 1;
+        if (in->mt_max_slots > A7_MAX_TOUCH_SLOTS) {
+            in->mt_max_slots = A7_MAX_TOUCH_SLOTS;
+        }
+    } else {
+        in->mt_max_slots = 1;
+    }
 }
 
 static void drain_fd(int fd) {
@@ -267,29 +282,43 @@ static void process_touch_fd(a7_input_t *in, bool screen_on, bool *had_activity)
                 break;
             case ABS_MT_TRACKING_ID:
                 in->mt_seen = true;
+                if (in->mt_slot >= 0 && in->mt_slot < A7_MAX_TOUCH_SLOTS) {
+                    in->mt_slots[in->mt_slot].active = (ev.value >= 0);
+                    in->mt_slots[in->mt_slot].tracking_id = ev.value;
+                }
                 if (in->mt_slot == 0) {
                     in->pending_down = (ev.value >= 0);
                     in->pending_dirty = true;
                 }
                 break;
-            case ABS_MT_POSITION_X:
+            case ABS_MT_POSITION_X: {
                 in->mt_seen = true;
+                int32_t sx = scale_axis(ev.value, in->has_abs_x,
+                                        in->abs_x_min, in->abs_x_max,
+                                        A7_TOUCH_MAX_X);
+                if (in->mt_slot >= 0 && in->mt_slot < A7_MAX_TOUCH_SLOTS) {
+                    in->mt_slots[in->mt_slot].x = sx;
+                }
                 if (in->mt_slot == 0) {
-                    in->pending_x = scale_axis(ev.value, in->has_abs_x,
-                                               in->abs_x_min, in->abs_x_max,
-                                               A7_TOUCH_MAX_X);
+                    in->pending_x = sx;
                     in->pending_dirty = true;
                 }
                 break;
-            case ABS_MT_POSITION_Y:
+            }
+            case ABS_MT_POSITION_Y: {
                 in->mt_seen = true;
+                int32_t sy = scale_axis(ev.value, in->has_abs_y,
+                                        in->abs_y_min, in->abs_y_max,
+                                        A7_TOUCH_MAX_Y);
+                if (in->mt_slot >= 0 && in->mt_slot < A7_MAX_TOUCH_SLOTS) {
+                    in->mt_slots[in->mt_slot].y = sy;
+                }
                 if (in->mt_slot == 0) {
-                    in->pending_y = scale_axis(ev.value, in->has_abs_y,
-                                               in->abs_y_min, in->abs_y_max,
-                                               A7_TOUCH_MAX_Y);
+                    in->pending_y = sy;
                     in->pending_dirty = true;
                 }
                 break;
+            }
             case ABS_X:
                 if (!in->mt_seen) {
                     in->pending_x = scale_axis(ev.value, in->has_abs_x,
@@ -316,6 +345,10 @@ static void process_touch_fd(a7_input_t *in, bool screen_on, bool *had_activity)
             } else if (ev.value == 0) {
                 in->pending_down = false;
                 in->pending_dirty = true;
+                for (int s = 0; s < A7_MAX_TOUCH_SLOTS; s++) {
+                    in->mt_slots[s].active = false;
+                    in->mt_slots[s].tracking_id = -1;
+                }
             }
         } else if (ev.type == EV_SYN) {
             if (ev.code == SYN_DROPPED) {
@@ -323,6 +356,10 @@ static void process_touch_fd(a7_input_t *in, bool screen_on, bool *had_activity)
                 in->pending_down = false;
                 in->pending_dirty = false;
                 in->touch_pressed = false;
+                for (int s = 0; s < A7_MAX_TOUCH_SLOTS; s++) {
+                    in->mt_slots[s].active = false;
+                    in->mt_slots[s].tracking_id = -1;
+                }
             } else if (ev.code == SYN_REPORT && in->pending_dirty) {
                 if (in->pending_down && had_activity) {
                     *had_activity = true;
@@ -630,6 +667,32 @@ bool hal_input_is_headphone_inserted(const a7_input_t *in) {
     return in ? in->hp_inserted : false;
 }
 
+void hal_input_get_mt_state(const a7_input_t *in, a7_mt_state_t *out) {
+    if (!out) {
+        return;
+    }
+    memset(out, 0, sizeof(*out));
+    if (!in) {
+        out->max_slots = 1;
+        return;
+    }
+    out->max_slots = in->mt_max_slots > 0 ? in->mt_max_slots : 1;
+    int cnt = 0;
+    for (int i = 0; i < A7_MAX_TOUCH_SLOTS; i++) {
+        out->slots[i] = in->mt_slots[i];
+        if (out->slots[i].active) {
+            cnt++;
+        }
+    }
+    if (cnt == 0 && in->touch_pressed) {
+        out->slots[0].active = true;
+        out->slots[0].x = in->touch_x;
+        out->slots[0].y = in->touch_y;
+        cnt = 1;
+    }
+    out->active_count = cnt;
+}
+
 lv_indev_t *hal_input_create_lvgl_pointer(a7_input_t *in, lv_display_t *disp) {
     if (!in) {
         return NULL;
@@ -649,6 +712,12 @@ lv_indev_t *hal_input_create_lvgl_pointer(a7_input_t *in, lv_display_t *disp) {
     }
     lv_indev_set_user_data(indev, in);
     lv_indev_set_read_cb(indev, lvgl_pointer_read_cb);
+
+    /* Sample pointer at 125 Hz (8 ms) for crisp scrolling and drag response */
+    lv_timer_t *rd_timer = lv_indev_get_read_timer(indev);
+    if (rd_timer) {
+        lv_timer_set_period(rd_timer, 8);
+    }
 
     in->lv_indev = indev;
     return indev;

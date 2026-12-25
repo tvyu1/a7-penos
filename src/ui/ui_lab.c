@@ -28,12 +28,31 @@ static lv_obj_t *s_tip_pill = NULL;
 static lv_obj_t *s_tip_lbl = NULL;
 static lv_obj_t *s_info_lbl = NULL;
 static lv_obj_t *s_caps_lbl = NULL;
-static lv_obj_t *s_led_sl = NULL;
-static lv_obj_t *s_led_val = NULL;
+static lv_obj_t *s_led_btn = NULL;
+static lv_obj_t *s_led_dot = NULL;
+static lv_obj_t *s_led_state_lbl = NULL;
 
 static uint32_t s_frame_count = 0;
 static bool s_capture_req = false;
-static bool s_syncing = false;
+static bool s_led_on = false;
+
+static void sync_led_ui(bool on) {
+    s_led_on = on;
+    if (!s_led_btn || !s_led_state_lbl || !s_led_dot) {
+        return;
+    }
+    if (on) {
+        lv_obj_set_style_bg_color(s_led_btn, UI_COLOR(0xD48806u), 0);
+        lv_label_set_text(s_led_state_lbl, "已开启");
+        lv_obj_set_style_text_color(s_led_state_lbl, UI_COLOR(UI_COL_TEXT), 0);
+        lv_obj_set_style_bg_color(s_led_dot, UI_COLOR(UI_COL_TEXT), 0);
+    } else {
+        lv_obj_set_style_bg_color(s_led_btn, UI_COLOR(UI_COL_SURFACE_HI), 0);
+        lv_label_set_text(s_led_state_lbl, "已关闭");
+        lv_obj_set_style_text_color(s_led_state_lbl, UI_COLOR(UI_COL_MUTED), 0);
+        lv_obj_set_style_bg_color(s_led_dot, UI_COLOR(UI_COL_DIM), 0);
+    }
+}
 
 static void update_tip_badge(bool pressed) {
     if (!s_tip_pill || !s_tip_lbl) {
@@ -57,14 +76,16 @@ static void refresh_caps_line(void) {
     a7_hw_caps_t caps;
     a7_sys_probe_caps(&caps);
     bool hp = (s_ctx && s_ctx->input) ? hal_input_is_headphone_inserted(s_ctx->input) : false;
+    a7_mt_state_t mt;
+    hal_input_get_mt_state(s_ctx ? s_ctx->input : NULL, &mt);
     lv_label_set_text_fmt(s_caps_lbl,
-                          "V4L2:%s  RGA:%s  NPU:%s  音频:%s  耳机:%s  IPC:%s",
+                          "V4L2:%s RGA:%s NPU:%s 音频:%s 耳机:%s MT:%d槽",
                           caps.has_scanner ? "OK" : "-",
                           caps.has_rga ? "OK" : "-",
                           caps.has_npu ? "OK" : "-",
                           (caps.has_audio_out && caps.has_audio_in) ? "OK" : "-",
-                          hp ? "插入" : "无",
-                          caps.has_ipc ? "OK" : "-");
+                          hp ? "插" : "无",
+                          mt.max_slots);
 }
 
 static void on_preview_tick(lv_timer_t *t) {
@@ -118,15 +139,11 @@ static void on_preview_tick(lv_timer_t *t) {
     }
 }
 
-static void on_led_changed(lv_event_t *e) {
-    if (s_syncing) return;
-    lv_obj_t *sl = lv_event_get_target_obj(e);
-    int v = (int)lv_slider_get_value(sl);
-    lv_label_set_text_fmt(s_led_val, "%d", v);
-    (void)a7_scanner_set_led(v);
-    if (s_ctx && v > 0) {
-        s_ctx->scan_led_default = v;
-    }
+static void on_led_toggle_clicked(lv_event_t *e) {
+    (void)e;
+    bool next = !s_led_on;
+    (void)a7_scanner_set_led(next ? 255 : 0);
+    sync_led_ui(a7_scanner_get_led() > 0);
 }
 
 static void on_capture_clicked(lv_event_t *e) {
@@ -147,6 +164,7 @@ static void on_beep_clicked(lv_event_t *e) {
 static void on_refresh_clicked(lv_event_t *e) {
     (void)e;
     refresh_caps_line();
+    sync_led_ui(a7_scanner_get_led() > 0);
     ui_toast_show("硬件状态已刷新", 1200);
 }
 
@@ -250,39 +268,46 @@ lv_obj_t *ui_lab_create(lv_obj_t *parent, a7_ui_ctx_t *ctx) {
     s_caps_lbl = lv_label_create(ctrl_card);
     lv_obj_set_width(s_caps_lbl, 454);
     lv_label_set_long_mode(s_caps_lbl, LV_LABEL_LONG_DOT);
-    lv_label_set_text(s_caps_lbl, "V4L2:-  RGA:-  NPU:-  音频:-  耳机:-  IPC:-");
+    lv_label_set_text(s_caps_lbl, "V4L2:- RGA:- NPU:- 音频:- 耳机:- MT:1槽");
     lv_obj_set_style_text_font(s_caps_lbl, UI_FONT_14, 0);
     lv_obj_set_style_text_color(s_caps_lbl, UI_COLOR(UI_COL_BLUE), 0);
 
-    /* Row 2: White LED capsule slider (454x30) */
-    s_led_sl = lv_slider_create(ctrl_card);
-    lv_obj_set_size(s_led_sl, 454, 30);
-    lv_slider_set_range(s_led_sl, 0, 255);
-    lv_slider_set_value(s_led_sl, 40, LV_ANIM_OFF);
-    lv_obj_set_style_bg_color(s_led_sl, UI_COLOR(UI_COL_TRACK), LV_PART_MAIN);
-    lv_obj_set_style_bg_opa(s_led_sl, LV_OPA_COVER, LV_PART_MAIN);
-    lv_obj_set_style_radius(s_led_sl, 15, LV_PART_MAIN);
-    lv_obj_set_style_clip_corner(s_led_sl, true, LV_PART_MAIN);
-    lv_obj_set_style_bg_color(s_led_sl, UI_COLOR(0xD48806u), LV_PART_INDICATOR);
-    lv_obj_set_style_bg_opa(s_led_sl, LV_OPA_COVER, LV_PART_INDICATOR);
-    lv_obj_set_style_radius(s_led_sl, 15, LV_PART_INDICATOR);
-    lv_obj_set_style_bg_opa(s_led_sl, LV_OPA_TRANSP, LV_PART_KNOB);
-    lv_obj_set_style_pad_all(s_led_sl, 0, LV_PART_KNOB);
-    lv_obj_add_event_cb(s_led_sl, on_led_changed, LV_EVENT_VALUE_CHANGED, NULL);
+    /* Row 2: Binary white LED switch bar (454x30) */
+    s_led_btn = lv_button_create(ctrl_card);
+    lv_obj_set_size(s_led_btn, 454, 30);
+    ui_style_card(s_led_btn, 15);
+    ui_anim_bind_press_feedback(s_led_btn);
+    lv_obj_set_style_pad_hor(s_led_btn, 12, 0);
+    lv_obj_set_flex_flow(s_led_btn, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(s_led_btn, LV_FLEX_ALIGN_SPACE_BETWEEN,
+                          LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_add_event_cb(s_led_btn, on_led_toggle_clicked, LV_EVENT_CLICKED, NULL);
 
-    lv_obj_t *led_name = lv_label_create(s_led_sl);
-    lv_label_set_text(led_name, "扫描补光灯");
+    lv_obj_t *led_left = lv_obj_create(s_led_btn);
+    ui_style_clear_container(led_left);
+    lv_obj_remove_flag(led_left, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_size(led_left, LV_SIZE_CONTENT, 20);
+    lv_obj_set_flex_flow(led_left, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(led_left, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER,
+                          LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(led_left, 8, 0);
+
+    s_led_dot = lv_obj_create(led_left);
+    ui_style_clear_container(s_led_dot);
+    lv_obj_set_size(s_led_dot, 8, 8);
+    lv_obj_set_style_radius(s_led_dot, 4, 0);
+    lv_obj_set_style_bg_color(s_led_dot, UI_COLOR(UI_COL_DIM), 0);
+    lv_obj_set_style_bg_opa(s_led_dot, LV_OPA_COVER, 0);
+
+    lv_obj_t *led_name = lv_label_create(led_left);
+    lv_label_set_text(led_name, "扫描补光灯开关（GPIO）");
     lv_obj_set_style_text_font(led_name, UI_FONT_14, 0);
     lv_obj_set_style_text_color(led_name, UI_COLOR(UI_COL_TEXT), 0);
-    lv_obj_remove_flag(led_name, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_align(led_name, LV_ALIGN_LEFT_MID, 12, 0);
 
-    s_led_val = lv_label_create(s_led_sl);
-    lv_label_set_text(s_led_val, "40");
-    lv_obj_set_style_text_font(s_led_val, UI_FONT_14, 0);
-    lv_obj_set_style_text_color(s_led_val, UI_COLOR(UI_COL_TEXT), 0);
-    lv_obj_remove_flag(s_led_val, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_align(s_led_val, LV_ALIGN_RIGHT_MID, -12, 0);
+    s_led_state_lbl = lv_label_create(s_led_btn);
+    lv_label_set_text(s_led_state_lbl, "已关闭");
+    lv_obj_set_style_text_font(s_led_state_lbl, UI_FONT_14, 0);
+    lv_obj_set_style_text_color(s_led_state_lbl, UI_COLOR(UI_COL_MUTED), 0);
 
     /* Row 3: Action buttons */
     lv_obj_t *btn_row = lv_obj_create(ctrl_card);
@@ -306,12 +331,8 @@ void ui_lab_on_show(void) {
     refresh_caps_line();
     update_tip_badge(s_ctx && s_ctx->input ? hal_input_is_scan_pressed(s_ctx->input) : false);
 
-    int target_led = (s_ctx && s_ctx->scan_led_default > 0) ? s_ctx->scan_led_default : 40;
-    (void)a7_scanner_set_led(target_led);
-    s_syncing = true;
-    if (s_led_sl) lv_slider_set_value(s_led_sl, target_led, LV_ANIM_OFF);
-    if (s_led_val) lv_label_set_text_fmt(s_led_val, "%d", target_led);
-    s_syncing = false;
+    (void)a7_scanner_set_led(255);
+    sync_led_ui(a7_scanner_get_led() > 0);
 
     if (!s_scanner) {
         s_scanner = a7_scanner_open(NULL);
@@ -353,20 +374,14 @@ void ui_lab_on_hide(void) {
         a7_logf("LAB", "scanner stopped");
     }
     (void)a7_scanner_set_led(0);
+    sync_led_ui(false);
 }
 
 void ui_lab_on_scan_key(bool pressed) {
     update_tip_badge(pressed);
-    if (pressed && s_scanner) {
-        /* Boost LED slightly if currently off when pen tip touches paper */
-        if (a7_scanner_get_led() == 0) {
-            int def_led = (s_ctx && s_ctx->scan_led_default > 0) ? s_ctx->scan_led_default : 40;
-            (void)a7_scanner_set_led(def_led);
-            s_syncing = true;
-            if (s_led_sl) lv_slider_set_value(s_led_sl, def_led, LV_ANIM_OFF);
-            if (s_led_val) lv_label_set_text_fmt(s_led_val, "%d", def_led);
-            s_syncing = false;
-        }
+    if (pressed && s_scanner && a7_scanner_get_led() == 0) {
+        (void)a7_scanner_set_led(255);
+        sync_led_ui(a7_scanner_get_led() > 0);
     }
 }
 
@@ -378,4 +393,5 @@ void ui_lab_update(const a7_hw_state_t *hw, const a7_wifi_snapshot_t *wifi) {
     (void)hw;
     (void)wifi;
     refresh_caps_line();
+    sync_led_ui(a7_scanner_get_led() > 0);
 }

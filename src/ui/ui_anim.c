@@ -57,6 +57,18 @@ static void on_anim_deleted(lv_anim_t *a) {
     }
 }
 
+/* Quartic ease-out (HyperOS-style snappy start, silky deceleration) */
+static int32_t anim_path_hyper_out(const lv_anim_t *a) {
+    int32_t t = lv_map(a->act_time, 0, a->duration, 0, 1024);
+    int32_t inv = 1024 - t;
+    /* (inv^4) / 1024^3 -> 1 - (1 - u)^4 in fixed point [0..1024] */
+    int64_t inv2 = ((int64_t)inv * inv) >> 10;
+    int64_t inv4 = (inv2 * inv2) >> 10;
+    int32_t step = (int32_t)(1024 - inv4);
+    int64_t diff = (int64_t)(a->end_value - a->start_value);
+    return a->start_value + (int32_t)((diff * step) >> 10);
+}
+
 void ui_anim_slide_y(lv_obj_t *obj, int32_t from_y, int32_t to_y,
                      uint32_t ms, bool overshoot,
                      ui_anim_done_cb_t done_cb, void *ud) {
@@ -79,7 +91,7 @@ void ui_anim_slide_y(lv_obj_t *obj, int32_t from_y, int32_t to_y,
     lv_anim_set_values(&a, from_y, to_y);
     lv_anim_set_duration(&a, ms);
     lv_anim_set_exec_cb(&a, exec_set_y);
-    lv_anim_set_path_cb(&a, overshoot ? lv_anim_path_overshoot : lv_anim_path_ease_out);
+    lv_anim_set_path_cb(&a, overshoot ? lv_anim_path_overshoot : anim_path_hyper_out);
 
     if (done_cb) {
         anim_done_wrap_t *w = (anim_done_wrap_t *)malloc(sizeof(*w));
@@ -116,7 +128,7 @@ void ui_anim_slide_x(lv_obj_t *obj, int32_t from_x, int32_t to_x,
     lv_anim_set_values(&a, from_x, to_x);
     lv_anim_set_duration(&a, ms);
     lv_anim_set_exec_cb(&a, exec_set_x);
-    lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
+    lv_anim_set_path_cb(&a, anim_path_hyper_out);
 
     if (done_cb) {
         anim_done_wrap_t *w = (anim_done_wrap_t *)malloc(sizeof(*w));
@@ -157,14 +169,13 @@ void ui_anim_modal_in(lv_obj_t *backdrop, lv_obj_t *card) {
         return;
     }
     if (backdrop) {
-        lv_obj_set_style_bg_opa(backdrop, 0, 0);
-        ui_anim_opa(backdrop, 0, 166, 170);
+        lv_obj_set_style_bg_opa(backdrop, 160, 0);
     }
     if (card) {
         lv_obj_update_layout(card);
         int32_t target_y = lv_obj_get_y(card);
-        lv_obj_set_y(card, target_y + 20);
-        ui_anim_slide_y(card, target_y + 20, target_y, 210, true, NULL, NULL);
+        lv_obj_set_y(card, target_y + 18);
+        ui_anim_slide_y(card, target_y + 18, target_y, 175, true, NULL, NULL);
     }
 }
 

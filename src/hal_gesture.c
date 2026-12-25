@@ -67,6 +67,8 @@ a7_gesture_event_t a7_gesture_feed(a7_gesture_t *g,
         /* Finger just touched down */
         g->start_x = x;
         g->start_y = y;
+        g->last_y = y;
+        g->vel_y = 0;
         g->dragging = false;
         g->armed_open = (!g->shade_open && y <= A7_SHADE_TOP_ZONE_Y);
         g->armed_close = (g->shade_open && y >= A7_SHADE_BOTTOM_ZONE_Y);
@@ -74,10 +76,13 @@ a7_gesture_event_t a7_gesture_feed(a7_gesture_t *g,
         /* Finger moving */
         int32_t dx = x - g->start_x;
         int32_t dy = y - g->start_y;
+        int32_t step_dy = y - g->last_y;
+        g->vel_y = (g->vel_y + step_dy * 3) / 4;
+        g->last_y = y;
 
         if (!g->dragging) {
             if (g->armed_open) {
-                if (abs_i32(dx) > 36 && abs_i32(dx) > dy) {
+                if (abs_i32(dx) > 32 && abs_i32(dx) > dy) {
                     g->armed_open = false;
                 } else if (dy >= A7_SHADE_DRAG_START_DY && dy > abs_i32(dx)) {
                     g->dragging = true;
@@ -86,7 +91,7 @@ a7_gesture_event_t a7_gesture_feed(a7_gesture_t *g,
                 }
             } else if (g->armed_close) {
                 int32_t up_dy = -dy;
-                if (abs_i32(dx) > 36 && abs_i32(dx) > up_dy) {
+                if (abs_i32(dx) > 32 && abs_i32(dx) > up_dy) {
                     g->armed_close = false;
                 } else if (up_dy >= A7_SHADE_DRAG_START_DY && up_dy > abs_i32(dx)) {
                     g->dragging = true;
@@ -104,10 +109,13 @@ a7_gesture_event_t a7_gesture_feed(a7_gesture_t *g,
             ev = A7_GESTURE_SHADE_DRAG;
         }
     } else if (!down && g->prev_down) {
-        /* Finger lifted */
+        /* Finger lifted — use distance threshold OR flick velocity */
         if (g->dragging) {
             if (g->armed_open) {
-                if (g->offset_y >= A7_SHADE_OPEN_THRESH_Y) {
+                bool should_open = (g->vel_y >= A7_SHADE_FLICK_VEL_DY) ||
+                                   (g->vel_y > -A7_SHADE_FLICK_VEL_DY &&
+                                    g->offset_y >= A7_SHADE_OPEN_THRESH_Y);
+                if (should_open) {
                     g->shade_open = true;
                     g->offset_y = A7_SHADE_FULL_H;
                     ev = A7_GESTURE_SHADE_OPEN;
@@ -117,7 +125,10 @@ a7_gesture_event_t a7_gesture_feed(a7_gesture_t *g,
                     ev = A7_GESTURE_SHADE_CLOSE;
                 }
             } else if (g->armed_close) {
-                if (g->offset_y <= A7_SHADE_CLOSE_THRESH_Y) {
+                bool should_close = (g->vel_y <= -A7_SHADE_FLICK_VEL_DY) ||
+                                    (g->vel_y < A7_SHADE_FLICK_VEL_DY &&
+                                     g->offset_y <= A7_SHADE_CLOSE_THRESH_Y);
+                if (should_close) {
                     g->shade_open = false;
                     g->offset_y = 0;
                     ev = A7_GESTURE_SHADE_CLOSE;
@@ -134,6 +145,7 @@ a7_gesture_event_t a7_gesture_feed(a7_gesture_t *g,
         g->armed_open = false;
         g->armed_close = false;
         g->dragging = false;
+        g->vel_y = 0;
     }
 
     g->prev_down = down;
