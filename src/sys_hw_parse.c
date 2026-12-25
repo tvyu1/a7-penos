@@ -711,3 +711,76 @@ bool a7_parse_app_manifest(const char *json_text, a7_app_manifest_t *out) {
 
     return true;
 }
+
+uint32_t a7_avb_ab_crc32(const uint8_t *data, unsigned int len) {
+    uint32_t crc = 0xFFFFFFFFu;
+    if (!data) {
+        return 0;
+    }
+    for (unsigned int i = 0; i < len; i++) {
+        crc ^= (uint32_t)data[i];
+        for (int b = 0; b < 8; b++) {
+            uint32_t mask = (uint32_t)(-(int32_t)(crc & 1u));
+            crc = (crc >> 1) ^ (0xEDB88320u & mask);
+        }
+    }
+    return ~crc;
+}
+
+static uint32_t read_be32(const uint8_t p[4]) {
+    return ((uint32_t)p[0] << 24) |
+           ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8)  |
+           ((uint32_t)p[3]);
+}
+
+static void write_be32(uint8_t p[4], uint32_t v) {
+    p[0] = (uint8_t)((v >> 24) & 0xFFu);
+    p[1] = (uint8_t)((v >> 16) & 0xFFu);
+    p[2] = (uint8_t)((v >> 8)  & 0xFFu);
+    p[3] = (uint8_t)(v & 0xFFu);
+}
+
+bool a7_avb_ab_verify(const uint8_t buf[A7_AVB_AB_DATA_SIZE]) {
+    if (!buf) {
+        return false;
+    }
+    if (buf[0] != 0x00u || buf[1] != 'A' || buf[2] != 'B' || buf[3] != '0') {
+        return false;
+    }
+    if (buf[4] != 1u) {
+        return false;
+    }
+    uint32_t calc = a7_avb_ab_crc32(buf, 28u);
+    uint32_t stored = read_be32(buf + 28);
+    return calc == stored;
+}
+
+bool a7_avb_ab_set_active(uint8_t buf[A7_AVB_AB_DATA_SIZE], char slot) {
+    if (!buf || (slot != 'a' && slot != 'b')) {
+        return false;
+    }
+    if (!a7_avb_ab_verify(buf)) {
+        return false;
+    }
+
+    if (slot == 'a') {
+        buf[8]  = 15u; /* slot[0].priority */
+        buf[9]  = 3u;  /* slot[0].tries_remaining */
+        buf[10] = 0u;  /* slot[0].successful_boot */
+        buf[12] = 14u; /* slot[1].priority */
+        buf[13] = 3u;  /* slot[1].tries_remaining */
+        buf[14] = 0u;  /* slot[1].successful_boot */
+    } else {
+        buf[8]  = 14u; /* slot[0].priority (keep Stock A bootable fallback) */
+        buf[9]  = 3u;  /* slot[0].tries_remaining */
+        buf[10] = 0u;  /* slot[0].successful_boot */
+        buf[12] = 15u; /* slot[1].priority */
+        buf[13] = 3u;  /* slot[1].tries_remaining */
+        buf[14] = 0u;  /* slot[1].successful_boot */
+    }
+
+    uint32_t crc = a7_avb_ab_crc32(buf, 28u);
+    write_be32(buf + 28, crc);
+    return true;
+}

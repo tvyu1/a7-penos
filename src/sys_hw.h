@@ -38,8 +38,9 @@ bool sys_hw_set_ssh(bool enable);      /* starts/stops /usr/sbin/dropbear with p
 
 bool sys_hw_is_stage2(void);           /* true when active_slot == 'b' (rootfs_b) */
 bool sys_hw_confirm_slot_b(void);      /* runs /usr/bin/update_engine --misc=now */
-bool sys_hw_switch_to_stock(void);     /* Stage 1: runs /userdisk/a7os/bin/a7os-ctl restore &; Stage 2: sync + update_engine --misc=other + reboot */
-void sys_hw_reboot(void);              /* sync + /sbin/reboot */
-void sys_hw_poweroff(void);            /* sync + /sbin/poweroff */
+bool sys_hw_set_next_slot(char slot);  /* safely sets next boot slot ('a' or 'b') in misc AvbABData */
+bool sys_hw_switch_to_stock(void);     /* Stage 1: runs /userdisk/a7os/bin/a7os-ctl restore &; Stage 2: set next slot 'a' + reboot */
+void sys_hw_reboot(void);              /* Stage 2: keeps B slot for this reboot + /sbin/reboot */
+void sys_hw_poweroff(void);            /* sync + /sbin/poweroff (next normal boot returns to Stock A) */
 
 #endif

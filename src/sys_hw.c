@@ -917,46 +917,67 @@ bool sys_hw_confirm_slot_b(void) {
     return true;
 }
 
-bool sys_hw_switch_to_stock(void) {
-    a7_logf("HW", "switch_to_stock stage2=%d", sys_hw_is_stage2() ? 1 : 0);
-    if (sys_hw_is_stage2()) {
-        static const char *const ue_paths[] = {
-            "/usr/bin/update_engine",
-            "/sbin/update_engine",
-            NULL
-        };
-        const char *ue = find_exec_path(ue_paths);
-        if (!ue || access(ue, X_OK) != 0) {
-            a7_logf("HW", "switch_to_stock failed: update_engine not found");
-            return false;
-        }
-
-        sync();
-        char out[512];
-        int rc = -1;
-        char *argv[] = { (char *)ue, (char *)"--misc=other", NULL };
-        if (!run_cmd_capture(argv, out, sizeof(out), 10000, &rc) || rc != 0) {
-            a7_logf("HW", "switch_to_stock failed rc=%d", rc);
-            return false;
-        }
-
-        a7_logf("HW", "switch_to_stock slot switched, rebooting");
-        sys_hw_reboot();
-        return true;
-    }
-
-    if (access(A7_STAGE1_CTL_PATH, X_OK) != 0) {
-        a7_logf("HW", "switch_to_stock failed: a7os-ctl not found");
+bool sys_hw_set_next_slot(char slot) {
+    if (slot != 'a' && slot != 'b') {
         return false;
     }
-    char *ctl_argv[] = { (char *)A7_STAGE1_CTL_PATH, (char *)"restore", NULL };
-    bool ok = spawn_detached(ctl_argv);
-    a7_logf("HW", "switch_to_stock stage1 restore ok=%d", ok ? 1 : 0);
-    return ok;
+
+    static const char *const misc_paths[] = {
+        "/dev/block/by-name/misc",
+        "/dev/mmcblk0p4",
+        NULL
+    };
+    int fd = -1;
+    const char *used_path = NULL;
+    for (size_t i = 0; misc_paths[i] != NULL; i++) {
+        fd = open(misc_paths[i], O_RDWR | O_CLOEXEC);
+        if (fd >= 0) {
+            used_path = misc_paths[i];
+            break;
+        }
+    }
+    if (fd < 0) {
+        a7_logf("HW", "set_next_slot(%c) failed: open misc errno=%d", slot, errno);
+        return false;
+    }
+
+    uint8_t buf[A7_AVB_AB_DATA_SIZE];
+    ssize_t n = pread(fd, buf, sizeof(buf), (off_t)A7_AVB_AB_MISC_OFFSET);
+    if (n != (ssize_t)sizeof(buf)) {
+        a7_logf("HW", "set_next_slot(%c) failed: pread n=%zd errno=%d", slot, n, errno);
+        close(fd);
+        return false;
+    }
+
+    if (!a7_avb_ab_verify(buf)) {
+        a7_logf("HW", "set_next_slot(%c) refused: invalid AvbABData header/CRC", slot);
+        close(fd);
+        return false;
+    }
+
+    if (!a7_avb_ab_set_active(buf, slot)) {
+        close(fd);
+        return false;
+    }
+
+    n = pwrite(fd, buf, sizeof(buf), (off_t)A7_AVB_AB_MISC_OFFSET);
+    if (n != (ssize_t)sizeof(buf)) {
+        a7_logf("HW", "set_next_slot(%c) failed: pwrite n=%zd errno=%d", slot, n, errno);
+        close(fd);
+        return false;
+    }
+    (void)fsync(fd);
+    close(fd);
+
+    a7_logf("HW", "set_next_slot(%c) ok on %s a=(%u,%u) b=(%u,%u)",
+            slot, used_path ? used_path : "misc",
+            (unsigned)buf[8], (unsigned)buf[9],
+            (unsigned)buf[12], (unsigned)buf[13]);
+    refresh_slot_info();
+    return true;
 }
 
-void sys_hw_reboot(void) {
-    a7_logf("HW", "reboot requested");
+static void do_raw_reboot(void) {
     static const char *const reboot_paths[] = {
         "/sbin/reboot",
         "/usr/sbin/reboot",
@@ -973,6 +994,57 @@ void sys_hw_reboot(void) {
         }
     }
     (void)reboot(RB_AUTOBOOT);
+}
+
+bool sys_hw_switch_to_stock(void) {
+    a7_logf("HW", "switch_to_stock stage2=%d", sys_hw_is_stage2() ? 1 : 0);
+    if (sys_hw_is_stage2()) {
+        static const char *const ue_paths[] = {
+            "/usr/bin/update_engine",
+            "/sbin/update_engine",
+            NULL
+        };
+        const char *ue = find_exec_path(ue_paths);
+        bool switched = false;
+        sync();
+        if (ue && access(ue, X_OK) == 0) {
+            char out[512];
+            int rc = -1;
+            char *argv[] = { (char *)ue, (char *)"--misc=other", NULL };
+            if (run_cmd_capture(argv, out, sizeof(out), 10000, &rc) && rc == 0) {
+                switched = true;
+            }
+        }
+        if (!switched) {
+            switched = sys_hw_set_next_slot('a');
+        }
+        if (!switched) {
+            a7_logf("HW", "switch_to_stock failed: could not select slot a");
+            return false;
+        }
+
+        a7_logf("HW", "switch_to_stock slot switched to A, rebooting");
+        do_raw_reboot();
+        return true;
+    }
+
+    if (access(A7_STAGE1_CTL_PATH, X_OK) != 0) {
+        a7_logf("HW", "switch_to_stock failed: a7os-ctl not found");
+        return false;
+    }
+    char *ctl_argv[] = { (char *)A7_STAGE1_CTL_PATH, (char *)"restore", NULL };
+    bool ok = spawn_detached(ctl_argv);
+    a7_logf("HW", "switch_to_stock stage1 restore ok=%d", ok ? 1 : 0);
+    return ok;
+}
+
+void sys_hw_reboot(void) {
+    a7_logf("HW", "reboot requested stage2=%d", sys_hw_is_stage2() ? 1 : 0);
+    if (sys_hw_is_stage2()) {
+        /* Keep Slot B active for explicit reboot while normal power-on stays Stock A */
+        (void)sys_hw_set_next_slot('b');
+    }
+    do_raw_reboot();
 }
 
 void sys_hw_poweroff(void) {

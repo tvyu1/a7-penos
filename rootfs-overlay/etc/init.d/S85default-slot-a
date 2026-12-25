@@ -1,0 +1,17 @@
+#!/bin/sh
+# Reset next boot slot back to Stock A after Slot B boots cleanly.
+# Normal power-off / crash / battery drain returns to Stock A on next power-on;
+# explicit "重启 B 槽" in a7-shell sets Slot B active right before reboot.
+
+case "$1" in
+    start)
+        if grep -q 'androidboot\.slot_suffix=_b' /proc/cmdline 2>/dev/null; then
+            if [ -x /usr/bin/update_engine ]; then
+                /usr/bin/update_engine --misc=other >/dev/null 2>&1 || true
+            fi
+        fi
+        ;;
+    stop|restart)
+        ;;
+esac
+exit 0

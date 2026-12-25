@@ -9,6 +9,7 @@ HOST_CC   ?= gcc
 BUILD_DIR := build/arm
 HOST_DIR  := build/host
 OUT_BIN   := $(BUILD_DIR)/a7-shell
+BOOT_KEY_BIN := $(BUILD_DIR)/a7-boot-key
 LVGL_LIB  := $(BUILD_DIR)/liblvgl.a
 
 CFLAGS_COMMON := -std=c11 -O2 -Wall -Wextra -Wshadow -I. -Isrc -Ithird_party
@@ -27,7 +28,7 @@ TEST_SRCS := tests/test_core.c src/hal_rotate.c src/sys_hw_parse.c src/sys_wifi_
 
 .PHONY: all clean test strip
 
-all: $(OUT_BIN)
+all: $(OUT_BIN) $(BOOT_KEY_BIN)
 
 $(BUILD_DIR)/lvgl/%.o: third_party/lvgl/src/%.c lv_conf.h
 	@mkdir -p $(dir $@)
@@ -44,9 +45,13 @@ $(BUILD_DIR)/app/%.o: src/%.c lv_conf.h
 $(OUT_BIN): $(LVGL_LIB) $(APP_OBJS)
 	$(CC) $(APP_OBJS) $(LVGL_LIB) $(LDFLAGS_ARM) -o $@
 
-strip: $(OUT_BIN)
-	$(STRIP) --strip-unneeded $(OUT_BIN)
-	ls -lh $(OUT_BIN)
+$(BOOT_KEY_BIN): tools/a7_boot_key.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS_ARM) tools/a7_boot_key.c --sysroot=$(SYSROOT) -o $@
+
+strip: $(OUT_BIN) $(BOOT_KEY_BIN)
+	$(STRIP) --strip-unneeded $(OUT_BIN) $(BOOT_KEY_BIN)
+	ls -lh $(OUT_BIN) $(BOOT_KEY_BIN)
 
 test:
 	@mkdir -p $(HOST_DIR)

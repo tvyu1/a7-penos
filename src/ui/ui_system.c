@@ -6,7 +6,7 @@
 static a7_ui_ctx_t *s_ctx = NULL;
 static lv_obj_t *s_mode_lbl = NULL;
 static lv_obj_t *s_slot_lbl = NULL;
-static lv_obj_t *s_lock_b_btn = NULL;
+static lv_obj_t *s_reboot_lbl = NULL;
 
 static void do_switch_stock(void *ud) {
     (void)ud;
@@ -26,16 +26,10 @@ static void do_poweroff(void *ud) {
     sys_hw_poweroff();
 }
 
-static void do_confirm_slot_b(void *ud) {
-    (void)ud;
-    (void)sys_hw_confirm_slot_b();
-    ui_manager_refresh_now();
-}
-
 static void on_switch_stock_clicked(lv_event_t *e) {
     (void)e;
     const char *body = (s_ctx && s_ctx->hw.is_stage2)
-                           ? "准备切换启动槽位到 A 槽原厂系统并重启。"
+                           ? "准备切回 A 槽原厂系统并重启。"
                            : "准备退出 A7OS 试用桌面并恢复原厂词典笔桌面。";
     ui_manager_confirm("切回原厂系统", body, "确认切换", false,
                        do_switch_stock, NULL);
@@ -43,28 +37,28 @@ static void on_switch_stock_clicked(lv_event_t *e) {
 
 static void on_reboot_clicked(lv_event_t *e) {
     (void)e;
-    ui_manager_confirm("重启设备", "确定重启当前设备？", "确认重启", false,
+    const char *body = (s_ctx && s_ctx->hw.is_stage2)
+                           ? "重启后将继续进入 B 槽系统。"
+                           : "确定重启当前设备？";
+    ui_manager_confirm("重启设备", body, "确认重启", false,
                        do_reboot, NULL);
 }
 
 static void on_poweroff_clicked(lv_event_t *e) {
     (void)e;
-    ui_manager_confirm("关机", "确定关闭设备电源？", "确认关机", true,
+    const char *body = (s_ctx && s_ctx->hw.is_stage2)
+                           ? "关机后正常开机进原厂，按住语音键开机进 B 槽。"
+                           : "确定关闭设备电源？";
+    ui_manager_confirm("关机", body, "确认关机", true,
                        do_poweroff, NULL);
-}
-
-static void on_lock_slot_b_clicked(lv_event_t *e) {
-    (void)e;
-    ui_manager_confirm("确认锁定 B 槽",
-                       "确认锁定 B 槽 A7OS 为启动成功并设为默认系统？",
-                       "确认锁定", false, do_confirm_slot_b, NULL);
 }
 
 static lv_obj_t *create_action_tile(lv_obj_t *parent,
                                     const char *icon,
                                     const char *title,
                                     uint32_t bg_hex,
-                                    lv_event_cb_t cb) {
+                                    lv_event_cb_t cb,
+                                    lv_obj_t **out_lbl) {
     lv_obj_t *btn = lv_button_create(parent);
     lv_obj_set_height(btn, 92);
     lv_obj_set_flex_grow(btn, 1);
@@ -84,6 +78,9 @@ static lv_obj_t *create_action_tile(lv_obj_t *parent,
     lv_label_set_text(lbl, title);
     lv_obj_set_style_text_font(lbl, UI_FONT_18, 0);
     lv_obj_set_style_text_color(lbl, UI_COLOR(UI_COL_TEXT), 0);
+    if (out_lbl) {
+        *out_lbl = lbl;
+    }
 
     return btn;
 }
@@ -132,16 +129,11 @@ lv_obj_t *ui_system_create(lv_obj_t *parent, a7_ui_ctx_t *ctx) {
     lv_obj_set_style_pad_column(row, 10, 0);
 
     (void)create_action_tile(row, LV_SYMBOL_LOOP, "切回原厂系统",
-                             UI_COL_BLUE, on_switch_stock_clicked);
-
-    s_lock_b_btn = create_action_tile(row, LV_SYMBOL_OK, "锁定 B 槽",
-                                      UI_COL_GREEN, on_lock_slot_b_clicked);
-    lv_obj_add_flag(s_lock_b_btn, LV_OBJ_FLAG_HIDDEN);
-
+                             UI_COL_BLUE, on_switch_stock_clicked, NULL);
     (void)create_action_tile(row, LV_SYMBOL_REFRESH, "重启设备",
-                             UI_COL_SURFACE_HI, on_reboot_clicked);
+                             UI_COL_SURFACE_HI, on_reboot_clicked, &s_reboot_lbl);
     (void)create_action_tile(row, LV_SYMBOL_POWER, "关机",
-                             UI_COL_RED, on_poweroff_clicked);
+                             UI_COL_RED, on_poweroff_clicked, NULL);
 
     return page;
 }
@@ -155,19 +147,25 @@ void ui_system_update(const a7_hw_state_t *hw, const a7_wifi_snapshot_t *wifi) {
     if (hw->is_stage2) {
         lv_label_set_text(s_mode_lbl, "当前: B槽 双系统模式");
         lv_obj_set_style_text_color(s_mode_lbl, UI_COLOR(UI_COL_GREEN), 0);
+        if (s_reboot_lbl) {
+            lv_label_set_text(s_reboot_lbl, "重启 B 槽");
+        }
     } else {
         lv_label_set_text(s_mode_lbl, "当前: A槽 试用模式 (安全)");
         lv_obj_set_style_text_color(s_mode_lbl, UI_COLOR(UI_COL_BLUE), 0);
+        if (s_reboot_lbl) {
+            lv_label_set_text(s_reboot_lbl, "重启设备");
+        }
     }
 
     if (hw->slot.valid) {
         if (hw->is_stage2) {
-            if (hw->slot.slot_b_successful) {
-                lv_label_set_text(s_slot_lbl, "B槽状态: 已锁定正常");
+            if (hw->slot.slot_a_priority > hw->slot.slot_b_priority) {
+                lv_label_set_text(s_slot_lbl, "默认回原厂 · 语音键进B槽");
                 lv_obj_set_style_text_color(s_slot_lbl,
                                             UI_COLOR(UI_COL_GREEN), 0);
             } else {
-                lv_label_set_text_fmt(s_slot_lbl, "B槽试用: 剩余 %d 次",
+                lv_label_set_text_fmt(s_slot_lbl, "下次启动: B槽 (剩余 %d 次)",
                                       hw->slot.slot_b_tries);
                 lv_obj_set_style_text_color(s_slot_lbl,
                                             UI_COLOR(UI_COL_ORANGE), 0);
@@ -180,13 +178,5 @@ void ui_system_update(const a7_hw_state_t *hw, const a7_wifi_snapshot_t *wifi) {
         }
     } else {
         lv_label_set_text(s_slot_lbl, "");
-    }
-
-    bool show_lock_b = hw->is_stage2 && hw->slot.valid &&
-                       (hw->slot.slot_b_successful == 0);
-    if (show_lock_b) {
-        lv_obj_remove_flag(s_lock_b_btn, LV_OBJ_FLAG_HIDDEN);
-    } else {
-        lv_obj_add_flag(s_lock_b_btn, LV_OBJ_FLAG_HIDDEN);
     }
 }

@@ -50,4 +50,11 @@ bool a7_parse_battery_uevent(const char *text, a7_battery_info_t *out);
 bool a7_parse_cmdline_slot(const char *cmdline, char *out_slot);
 bool a7_parse_update_engine_display(const char *text, a7_slot_info_t *out);
 bool a7_parse_app_manifest(const char *json_text, a7_app_manifest_t *out);
+
+#define A7_AVB_AB_DATA_SIZE 32
+#define A7_AVB_AB_MISC_OFFSET 0x800u
+
+uint32_t a7_avb_ab_crc32(const uint8_t *data, unsigned int len);
+bool a7_avb_ab_verify(const uint8_t buf[A7_AVB_AB_DATA_SIZE]);
+bool a7_avb_ab_set_active(uint8_t buf[A7_AVB_AB_DATA_SIZE], char slot);
 #endif

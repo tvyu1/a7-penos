@@ -351,6 +351,49 @@ static void test_app_manifest(void) {
     assert(!a7_parse_app_manifest("{\"id\":\"a\",\"name\":\"\",\"exec\":\"/bin/true\"}", &m));
 }
 
+static void test_avb_ab_metadata(void) {
+    /* Exact 32-byte AvbABData captured from A7 misc.img @ 0x800 */
+    uint8_t raw[A7_AVB_AB_DATA_SIZE] = {
+        0x00, 0x41, 0x42, 0x30, 0x01, 0x00, 0x00, 0x00,
+        0x0f, 0x03, 0x00, 0x00, 0x0e, 0x03, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x1a, 0xe5, 0x8d, 0x3e
+    };
+
+    assert(a7_avb_ab_crc32(raw, 28u) == 0x1ae58d3eu);
+    assert(a7_avb_ab_verify(raw));
+
+    /* Switch active slot to B -> slot0=(14,3,0), slot1=(15,3,0), valid CRC */
+    assert(a7_avb_ab_set_active(raw, 'b'));
+    assert(a7_avb_ab_verify(raw));
+    assert(raw[8] == 14 && raw[9] == 3 && raw[10] == 0);
+    assert(raw[12] == 15 && raw[13] == 3 && raw[14] == 0);
+
+    /* Switch active slot back to A -> matches original backup bytes verbatim */
+    assert(a7_avb_ab_set_active(raw, 'a'));
+    assert(a7_avb_ab_verify(raw));
+    assert(raw[8] == 15 && raw[9] == 3 && raw[10] == 0);
+    assert(raw[12] == 14 && raw[13] == 3 && raw[14] == 0);
+    assert(a7_avb_ab_crc32(raw, 28u) == 0x1ae58d3eu);
+
+    /* Live device capture (slot0=(15,3,0), slot1=(15,3,0), last_boot=0) -> CRC 0xb48d1caf */
+    uint8_t live_sample[A7_AVB_AB_DATA_SIZE] = {
+        0x00, 0x41, 0x42, 0x30, 0x01, 0x00, 0x00, 0x00,
+        0x0f, 0x03, 0x00, 0x00, 0x0f, 0x03, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0xb4, 0x8d, 0x1c, 0xaf
+    };
+    assert(a7_avb_ab_verify(live_sample));
+
+    /* Corrupt byte -> verify & set_active must reject */
+    live_sample[12] = 0x00;
+    assert(!a7_avb_ab_verify(live_sample));
+    assert(!a7_avb_ab_set_active(live_sample, 'b'));
+
+    /* Invalid slot arg -> reject */
+    assert(!a7_avb_ab_set_active(raw, 'c'));
+}
+
 int main(void) {
     test_hal_rotate_corners_and_pitch();
     test_proc_stat_and_cpu_percent();
@@ -359,6 +402,7 @@ int main(void) {
     test_cmdline_and_update_engine_slots();
     test_wifi_parsers();
     test_app_manifest();
+    test_avb_ab_metadata();
     printf("ALL CORE UNIT TESTS PASSED\n");
     return 0;
 }
