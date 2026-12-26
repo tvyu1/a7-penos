@@ -85,20 +85,22 @@ extern "C" bool a7_npu_ocr_load(const char *lib_dir, const char *model_dir,
         return false;
     }
 
-    g_npu.rknn_handle = try_dlopen(lib_dir, "/userdisk/a7os/lib",
-                                   "librknnmrt.so", RTLD_NOW | RTLD_GLOBAL);
     if (!g_npu.rknn_handle) {
-        set_err(err_buf, err_sz, dlerror() ? dlerror() : "dlopen librknnmrt.so failed");
-        return false;
+        g_npu.rknn_handle = try_dlopen(lib_dir, "/userdisk/a7os/lib",
+                                       "librknnmrt.so", RTLD_NOW | RTLD_GLOBAL);
+        if (!g_npu.rknn_handle) {
+            set_err(err_buf, err_sz, dlerror() ? dlerror() : "dlopen librknnmrt.so failed");
+            return false;
+        }
     }
 
-    g_npu.stitch_handle = try_dlopen(lib_dir, "/userdisk/a7os/lib",
-                                     "libYoudaoStitch.so", RTLD_NOW | RTLD_LOCAL);
     if (!g_npu.stitch_handle) {
-        set_err(err_buf, err_sz, dlerror() ? dlerror() : "dlopen libYoudaoStitch.so failed");
-        dlclose(g_npu.rknn_handle);
-        g_npu.rknn_handle = nullptr;
-        return false;
+        g_npu.stitch_handle = try_dlopen(lib_dir, "/userdisk/a7os/lib",
+                                         "libYoudaoStitch.so", RTLD_NOW | RTLD_LOCAL);
+        if (!g_npu.stitch_handle) {
+            set_err(err_buf, err_sz, dlerror() ? dlerror() : "dlopen libYoudaoStitch.so failed");
+            return false;
+        }
     }
 
     g_npu.load_ocr = reinterpret_cast<fn_load_ocr_t>(dlsym(g_npu.stitch_handle, "ydstitch_load_ocr"));
@@ -140,14 +142,9 @@ extern "C" void a7_npu_ocr_unload(void) {
         (void)g_npu.release_ocr();
     }
     g_npu.loaded = false;
-    if (g_npu.stitch_handle) {
-        dlclose(g_npu.stitch_handle);
-        g_npu.stitch_handle = nullptr;
-    }
-    if (g_npu.rknn_handle) {
-        dlclose(g_npu.rknn_handle);
-        g_npu.rknn_handle = nullptr;
-    }
+    /* Intentionally do NOT dlclose() libYoudaoStitch.so / librknnmrt.so on uClibc:
+     * unmapping C++ shared libraries with registered __cxa_atexit destructors causes
+     * uClibc's exit handler to spin at 100% CPU when the process terminates. */
     g_npu.load_ocr = nullptr;
     g_npu.release_ocr = nullptr;
     g_npu.start = nullptr;

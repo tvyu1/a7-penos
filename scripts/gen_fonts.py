@@ -667,6 +667,11 @@ def main() -> int:
         default=0xBC,
         help="Last GB2312 high byte (0xB0..0xD7) for common CJK subset (default: 0xBC)",
     )
+    parser.add_argument(
+        "--with-full-ocr-18",
+        action="store_true",
+        help="Also generate src/fonts/font_cn_full_18.c with full GB2312 (6763 CJK) for App SDK OCR/ASR display",
+    )
     args = parser.parse_args()
 
     if not args.ttf.is_file():
@@ -699,6 +704,19 @@ def main() -> int:
     if total_est > 500 * 1024:
         print("ERROR: Estimated combined .rodata exceeds 500 KB budget!", file=sys.stderr)
         return 1
+
+    if args.with_full_ocr_18:
+        full_cps = build_charset(ttf_cps, gb2312_hi_end=0xF7, repo_root=repo_root)
+        full_path = args.out_dir / "font_cn_full_18.c"
+        n_g, bm_l, lh, bl = generate_font_c(
+            args.ttf, ttf_cps, full_cps, 18, "a7_font_cn_full_18", "lv_font_montserrat_18", full_path
+        )
+        est_full = bm_l + (n_g + 1) * 8 + n_g * 2 + 128
+        print(
+            f"Generated {full_path.relative_to(repo_root)}: "
+            f"{n_g} glyphs, bitmap={bm_l} B, est .rodata~={est_full / 1024:.1f} KiB, "
+            f"line_height={lh}, base_line={bl}"
+        )
 
     print("All glyph lookup and integrity checks PASSED.")
     return 0

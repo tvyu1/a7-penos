@@ -877,7 +877,7 @@ static void build_ui(demo_ctx_t *d) {
     lv_obj_set_width(d->scan_res_lbl, 440);
     lv_label_set_long_mode(d->scan_res_lbl, LV_LABEL_LONG_WRAP);
     lv_label_set_text(d->scan_res_lbl, "按压笔头匀速滑动纸面文字，或点下方「单帧识别」");
-    lv_obj_set_style_text_font(d->scan_res_lbl, UI_FONT_18, 0);
+    lv_obj_set_style_text_font(d->scan_res_lbl, &a7_font_cn_full_18, 0);
     lv_obj_set_style_text_color(d->scan_res_lbl, UI_COLOR(UI_COL_MUTED), 0);
 
     lv_obj_t *scan_btns = lv_obj_create(scan_right);
@@ -974,7 +974,7 @@ static void build_ui(demo_ctx_t *d) {
     lv_obj_set_width(d->voice_res_lbl, 378);
     lv_label_set_long_mode(d->voice_res_lbl, LV_LABEL_LONG_WRAP);
     lv_label_set_text(d->voice_res_lbl, "按住物理语音键或点左侧按钮说话");
-    lv_obj_set_style_text_font(d->voice_res_lbl, UI_FONT_18, 0);
+    lv_obj_set_style_text_font(d->voice_res_lbl, &a7_font_cn_full_18, 0);
     lv_obj_set_style_text_color(d->voice_res_lbl, UI_COLOR(UI_COL_MUTED), 0);
 
     lv_obj_t *voice_btns = lv_obj_create(voice_right);
@@ -1050,5 +1050,7 @@ int main(int argc, char **argv) {
     a7_app_deinit(g_demo.app);
     pthread_mutex_destroy(&g_demo.scan_mu);
     pthread_mutex_destroy(&g_demo.mu);
-    return rc;
+    /* Bypass uClibc __cxa_atexit destructors of dlopen'd proprietary C++ NPU libs */
+    fflush(NULL);
+    _exit(rc);
 }

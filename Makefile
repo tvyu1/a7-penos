@@ -44,12 +44,13 @@ HAL_OBJS     := $(patsubst src/%.c,$(BUILD_DIR)/app/%.o,$(HAL_C_SRCS)) \
 APP_SDK_SRCS := src/a7_app_runtime.c src/a7_app_shade.c src/hal_display.c src/hal_rotate.c \
                 src/hal_input.c src/hal_gesture.c src/sys_log.c \
                 src/ui/ui_anim.c src/ui/ui_toast.c \
-                src/fonts/font_cn_14.c src/fonts/font_cn_18.c
+                src/fonts/font_cn_14.c src/fonts/font_cn_18.c src/fonts/font_cn_full_18.c
 APP_SDK_OBJS := $(patsubst src/%.c,$(BUILD_DIR)/app/%.o,$(APP_SDK_SRCS))
 
 # Core Desktop Shell (a7-shell: pure C, lean RSS, zero libstdc++ dependency)
 SHELL_EXCLUDE := src/a7_app_runtime.c src/a7_app_shade.c src/a7_ipc_client.c \
-                 src/ocr_parse.c src/hal_ocr.c src/asr_parse.c src/hal_asr.c
+                 src/ocr_parse.c src/hal_ocr.c src/asr_parse.c src/hal_asr.c \
+                 src/fonts/font_cn_full_18.c
 SHELL_SRCS    := $(filter-out $(SHELL_EXCLUDE),$(wildcard src/*.c src/ui/*.c src/fonts/*.c))
 SHELL_OBJS    := $(patsubst src/%.c,$(BUILD_DIR)/app/%.o,$(SHELL_SRCS))
 

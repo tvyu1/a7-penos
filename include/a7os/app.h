@@ -41,6 +41,7 @@ void      a7_app_open_shade(a7_app_t *app, bool animate);
 void      a7_app_close_shade(a7_app_t *app, bool animate);
 
 /* Utilities */
+extern const lv_font_t a7_font_cn_full_18;       /* Full GB2312 (6763 CJK) 18px font for OCR/ASR text */
 uint64_t  a7_app_now_ms(void);
 bool      a7_app_is_scan_pressed(const a7_app_t *app);
 bool      a7_app_is_voice_pressed(const a7_app_t *app);
