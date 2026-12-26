@@ -6,13 +6,26 @@
 #include <string.h>
 
 static a7_ui_ctx_t *s_ctx = NULL;
+static lv_obj_t *s_page = NULL;
 static lv_obj_t *s_sub_sysmon = NULL;
 static lv_obj_t *s_sub_wifi = NULL;
 static lv_obj_t *s_sub_lab = NULL;
 static lv_obj_t *s_sub_system = NULL;
 
 static a7_app_manifest_t s_ext_apps[A7_MAX_EXTERNAL_APPS];
+static lv_obj_t *s_ext_cards[A7_MAX_EXTERNAL_APPS];
 static size_t s_ext_app_count = 0;
+
+static const char *resolve_app_icon(const char *icon) {
+    if (!icon || icon[0] == '\0') return LV_SYMBOL_PLAY;
+    if (strcmp(icon, "scan") == 0) return LV_SYMBOL_IMAGE;
+    if (strcmp(icon, "mic") == 0 || strcmp(icon, "voice") == 0) return LV_SYMBOL_AUDIO;
+    if (strcmp(icon, "file") == 0) return LV_SYMBOL_DIRECTORY;
+    if (strcmp(icon, "lab") == 0 || strcmp(icon, "gear") == 0) return LV_SYMBOL_SETTINGS;
+    if (strcmp(icon, "star") == 0) return LV_SYMBOL_OK;
+    if (strcmp(icon, "wifi") == 0) return LV_SYMBOL_WIFI;
+    return LV_SYMBOL_PLAY;
+}
 
 static void on_builtin_card_clicked(lv_event_t *e) {
     ui_page_id_t target = (ui_page_id_t)(uintptr_t)lv_event_get_user_data(e);
@@ -88,12 +101,16 @@ static lv_obj_t *create_home_card(lv_obj_t *parent,
 
 lv_obj_t *ui_home_create(lv_obj_t *parent, a7_ui_ctx_t *ctx) {
     s_ctx = ctx;
+    s_page = NULL;
     s_sub_sysmon = NULL;
     s_sub_wifi = NULL;
     s_sub_lab = NULL;
     s_sub_system = NULL;
+    memset(s_ext_cards, 0, sizeof(s_ext_cards));
+    s_ext_app_count = 0;
 
     lv_obj_t *page = lv_obj_create(parent);
+    s_page = page;
     ui_style_clear_container(page);
     lv_obj_set_pos(page, 0, 0);
     lv_obj_set_size(page, UI_W, UI_CONTENT_H);
@@ -140,23 +157,40 @@ lv_obj_t *ui_home_create(lv_obj_t *parent, a7_ui_ctx_t *ctx) {
     lv_obj_add_event_cb(c_sys, on_builtin_card_clicked, LV_EVENT_CLICKED,
                         (void *)(uintptr_t)UI_PAGE_SYSTEM);
 
-    /* Dynamic external apps from /userdisk/a7os/apps */
-    s_ext_app_count = app_runner_scan(A7_APPS_DEFAULT_DIR, s_ext_apps,
-                                      A7_MAX_EXTERNAL_APPS);
+    /* Dynamic apps from /usr/share/a7os/apps & /userdisk/a7os/apps */
+    (void)ui_home_reload_apps();
+
+    return page;
+}
+
+size_t ui_home_reload_apps(void) {
+    for (size_t i = 0; i < A7_MAX_EXTERNAL_APPS; i++) {
+        if (s_ext_cards[i]) {
+            lv_obj_delete(s_ext_cards[i]);
+            s_ext_cards[i] = NULL;
+        }
+    }
+    s_ext_app_count = 0;
+    if (!s_page) {
+        return 0;
+    }
+
+    s_ext_app_count = app_runner_scan_all(s_ext_apps, A7_MAX_EXTERNAL_APPS);
     for (size_t i = 0; i < s_ext_app_count; i++) {
         const char *name = (s_ext_apps[i].name[0] != '\0')
                                ? s_ext_apps[i].name
                                : s_ext_apps[i].id;
-        const char *sub = (s_ext_apps[i].id[0] != '\0')
-                              ? s_ext_apps[i].id
-                              : "外部应用";
-        lv_obj_t *c_app = create_home_card(page, UI_COL_PURPLE, LV_SYMBOL_PLAY,
+        const char *sub = (s_ext_apps[i].description[0] != '\0')
+                              ? s_ext_apps[i].description
+                              : ((s_ext_apps[i].id[0] != '\0') ? s_ext_apps[i].id : "外部应用");
+        uint32_t col = s_ext_apps[i].color_hex ? s_ext_apps[i].color_hex : UI_COL_PURPLE;
+        lv_obj_t *c_app = create_home_card(s_page, col, resolve_app_icon(s_ext_apps[i].icon),
                                            name, sub, NULL);
         lv_obj_add_event_cb(c_app, on_ext_app_clicked, LV_EVENT_CLICKED,
                             (void *)(uintptr_t)i);
+        s_ext_cards[i] = c_app;
     }
-
-    return page;
+    return s_ext_app_count;
 }
 
 void ui_home_update(const a7_hw_state_t *hw, const a7_wifi_snapshot_t *wifi) {

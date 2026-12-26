@@ -621,12 +621,70 @@ static bool path_has_dotdot(const char *path) {
     return false;
 }
 
+static bool parse_hex_color(const char *s, uint32_t *out) {
+    if (!s || !out) return false;
+    if (s[0] == '#') s++;
+    else if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) s += 2;
+    if (strlen(s) != 6) return false;
+    uint32_t v = 0;
+    for (int i = 0; i < 6; i++) {
+        char c = s[i];
+        uint32_t d;
+        if (c >= '0' && c <= '9') d = (uint32_t)(c - '0');
+        else if (c >= 'a' && c <= 'f') d = 10u + (uint32_t)(c - 'a');
+        else if (c >= 'A' && c <= 'F') d = 10u + (uint32_t)(c - 'A');
+        else return false;
+        v = (v << 4) | d;
+    }
+    *out = v;
+    return true;
+}
+
+static bool parse_permissions_array(const char **pp, uint32_t *out_perms) {
+    const char *p = *pp;
+    json_skip_ws(&p);
+    if (*p != '[') return false;
+    p++;
+    uint32_t perms = 0;
+    json_skip_ws(&p);
+    if (*p != ']') {
+        for (;;) {
+            char item[32];
+            json_skip_ws(&p);
+            if (!json_parse_string(&p, item, sizeof(item))) return false;
+            if (strcmp(item, "scanner") == 0) perms |= A7_APP_PERM_SCANNER;
+            else if (strcmp(item, "ocr") == 0) perms |= A7_APP_PERM_OCR;
+            else if (strcmp(item, "audio") == 0) perms |= A7_APP_PERM_AUDIO;
+            else if (strcmp(item, "asr") == 0) perms |= A7_APP_PERM_ASR;
+            else if (strcmp(item, "net") == 0) perms |= A7_APP_PERM_NET;
+            json_skip_ws(&p);
+            if (*p == ',') {
+                p++;
+                continue;
+            }
+            if (*p == ']') {
+                p++;
+                break;
+            }
+            return false;
+        }
+    } else {
+        p++;
+    }
+    *out_perms = perms;
+    *pp = p;
+    return true;
+}
+
 bool a7_parse_app_manifest(const char *json_text, a7_app_manifest_t *out) {
     if (!json_text || !out) {
         return false;
     }
 
     memset(out, 0, sizeof(*out));
+    out->color_hex = 0x8B5CF6u;
+    out->api_version = 1;
+
     const char *p = json_text;
     json_skip_ws(&p);
     if (*p != '{') {
@@ -657,6 +715,18 @@ bool a7_parse_app_manifest(const char *json_text, a7_app_manifest_t *out) {
                 if (!json_parse_string(&p, out->name, sizeof(out->name))) {
                     return false;
                 }
+            } else if (strcmp(key, "version") == 0) {
+                if (!json_parse_string(&p, out->version, sizeof(out->version))) {
+                    return false;
+                }
+            } else if (strcmp(key, "author") == 0) {
+                if (!json_parse_string(&p, out->author, sizeof(out->author))) {
+                    return false;
+                }
+            } else if (strcmp(key, "description") == 0) {
+                if (!json_parse_string(&p, out->description, sizeof(out->description))) {
+                    return false;
+                }
             } else if (strcmp(key, "exec") == 0) {
                 if (!json_parse_string(&p, out->exec_path, sizeof(out->exec_path))) {
                     return false;
@@ -669,6 +739,27 @@ bool a7_parse_app_manifest(const char *json_text, a7_app_manifest_t *out) {
                 if (!json_parse_string(&p, out->icon, sizeof(out->icon))) {
                     return false;
                 }
+            } else if (strcmp(key, "color") == 0) {
+                char cstr[16];
+                if (!json_parse_string(&p, cstr, sizeof(cstr))) {
+                    return false;
+                }
+                uint32_t col = 0;
+                if (parse_hex_color(cstr, &col)) {
+                    out->color_hex = col;
+                }
+            } else if (strcmp(key, "permissions") == 0) {
+                if (!parse_permissions_array(&p, &out->permissions)) {
+                    return false;
+                }
+            } else if (strcmp(key, "api_version") == 0) {
+                char *endp = NULL;
+                long av = strtol(p, &endp, 10);
+                if (!endp || endp == p || av < 1) {
+                    return false;
+                }
+                out->api_version = (int)av;
+                p = endp;
             } else {
                 if (!json_skip_value(&p, 1)) {
                     return false;

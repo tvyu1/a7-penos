@@ -165,14 +165,14 @@ def build_charset(ttf_cps: Set[int], gb2312_hi_end: int = 0xBC, repo_root: Path 
         if cp in ttf_cps:
             chars.add(cp)
 
-    # 3b. Auto-scan all C/H source files in src/ and tools/ so zero UI glyphs are ever missing
+    # 3b. Auto-scan all C/H source files in src/, tools/, apps/, and include/ so zero UI glyphs are ever missing
     if repo_root is not None:
-        for sub in ("src", "tools"):
+        for sub in ("src", "tools", "apps", "include"):
             base = repo_root / sub
             if not base.is_dir():
                 continue
             for p in base.rglob("*"):
-                if p.suffix not in (".c", ".h") or "fonts" in p.parts:
+                if p.suffix not in (".c", ".h", ".cpp", ".json") or "fonts" in p.parts:
                     continue
                 try:
                     txt = p.read_text(encoding="utf-8", errors="ignore")

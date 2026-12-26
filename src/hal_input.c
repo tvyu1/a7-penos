@@ -59,6 +59,7 @@ struct a7_input {
     bool pwr_long_fired;
 
     bool gpio_down;
+    bool voice_raw_mode;
     bool scan_down;
     bool hp_inserted;
 
@@ -451,13 +452,16 @@ static a7_key_event_t process_gpio_fd(a7_input_t *in, bool *had_activity) {
             } else {
                 if (ev.value == 1) {
                     in->gpio_down = true;
+                    if (in->voice_raw_mode) {
+                        key_ev = A7_KEY_VOICE_DOWN;
+                    }
                     if (had_activity) {
                         *had_activity = true;
                     }
                 } else if (ev.value == 0) {
                     if (in->gpio_down) {
                         in->gpio_down = false;
-                        key_ev = A7_KEY_HOME_SHORT;
+                        key_ev = in->voice_raw_mode ? A7_KEY_VOICE_UP : A7_KEY_HOME_SHORT;
                     }
                 }
             }
@@ -659,8 +663,18 @@ void hal_input_set_shade_state(a7_input_t *in, bool shade_open, bool modal_activ
     }
 }
 
+void hal_input_set_voice_raw_mode(a7_input_t *in, bool raw) {
+    if (in) {
+        in->voice_raw_mode = raw;
+    }
+}
+
 bool hal_input_is_scan_pressed(const a7_input_t *in) {
     return in ? in->scan_down : false;
+}
+
+bool hal_input_is_voice_pressed(const a7_input_t *in) {
+    return in ? in->gpio_down : false;
 }
 
 bool hal_input_is_headphone_inserted(const a7_input_t *in) {
@@ -863,6 +877,7 @@ void hal_input_resume(a7_input_t *in) {
     in->pwr_down = false;
     in->pwr_long_fired = false;
     in->gpio_down = false;
+    in->scan_down = false;
     in->combo_active = false;
 }
 

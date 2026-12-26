@@ -248,6 +248,7 @@ copy_if_exists "lib/dhcpcd"
 # 3d. Selected /usr/bin and /usr/sbin binaries + all busybox/coreutils symlinks
 for rel in \
     "usr/bin/adbd" \
+    "usr/bin/curl" \
     "usr/bin/vendor_storage" \
     "usr/bin/tinymix" \
     "usr/bin/update_engine" \
@@ -294,12 +295,26 @@ for rel in \
 done
 ln -snf ../tmp/resolv.conf "$STAGING/etc/resolv.conf"
 
-# 3f. Install freshly stripped a7-shell and a7-ctl
+# 3f. Install freshly stripped a7-shell, CLI tools, CA certs, and built-in demo app
 cp -f "$A7_SHELL_BIN" "$STAGING/usr/bin/a7-shell"
 chmod 0755 "$STAGING/usr/bin/a7-shell"
-if [ -f "$REPO_ROOT/build/arm/a7-ctl" ]; then
-    cp -f "$REPO_ROOT/build/arm/a7-ctl" "$STAGING/usr/bin/a7-ctl"
-    chmod 0755 "$STAGING/usr/bin/a7-ctl"
+for tool_bin in a7-ctl a7-ocr a7-asr; do
+    if [ -f "$REPO_ROOT/build/arm/$tool_bin" ]; then
+        cp -f "$REPO_ROOT/build/arm/$tool_bin" "$STAGING/usr/bin/$tool_bin"
+        chmod 0755 "$STAGING/usr/bin/$tool_bin"
+    fi
+done
+if [ -f "$REPO_ROOT/build/arm/demo-scan-voice" ] && [ -f "$REPO_ROOT/apps/demo_scan_voice/app.json" ]; then
+    mkdir -p "$STAGING/usr/share/a7os/apps/demo-scan-voice"
+    cp -f "$REPO_ROOT/build/arm/demo-scan-voice" "$STAGING/usr/share/a7os/apps/demo-scan-voice/demo-scan-voice"
+    tr -d '\r' < "$REPO_ROOT/apps/demo_scan_voice/app.json" > "$STAGING/usr/share/a7os/apps/demo-scan-voice/app.json"
+    chmod 0755 "$STAGING/usr/share/a7os/apps/demo-scan-voice/demo-scan-voice"
+    chmod 0644 "$STAGING/usr/share/a7os/apps/demo-scan-voice/app.json"
+fi
+if [ -f /etc/ssl/certs/ca-certificates.crt ]; then
+    mkdir -p "$STAGING/etc/ssl/certs"
+    cp -f /etc/ssl/certs/ca-certificates.crt "$STAGING/etc/ssl/certs/ca-certificates.crt"
+    chmod 0644 "$STAGING/etc/ssl/certs/ca-certificates.crt"
 fi
 
 # ---------------------------------------------------------------------------
@@ -466,7 +481,7 @@ while IFS= read -r -d '' src; do
 done < <(find "$OVERLAY_DIR" -type f -print0)
 
 # Enforce permissions
-chmod 0755 "$STAGING/etc/init.d/"* "$STAGING/usr/bin/adbd_auth.sh"
+chmod 0755 "$STAGING/etc/init.d/"* "$STAGING/usr/bin/adbd_auth.sh" "$STAGING/usr/bin/a7-watchdog.sh"
 for cfg in inittab fstab hostname hosts TZ profile passwd group shells services protocols dhcpcd.conf wpa_supplicant.conf asound.conf; do
     [ -f "$STAGING/etc/$cfg" ] && chmod 0644 "$STAGING/etc/$cfg"
 done

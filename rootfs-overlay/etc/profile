@@ -1,5 +1,5 @@
 export PATH="/usr/sbin:/usr/bin:/sbin:/bin"
-export LD_LIBRARY_PATH="/lib:/usr/lib"
+export LD_LIBRARY_PATH="/userdisk/a7os/lib:/lib:/usr/lib"
 export TZ="CST-8"
 export EDITOR="/bin/vi"
 

@@ -1,0 +1,37 @@
+#!/bin/sh
+# S95watchdog: start A7-PenOS background system health guardian.
+
+DAEMON="/usr/bin/a7-watchdog.sh"
+PID_FILE="/var/run/a7-watchdog.pid"
+
+case "$1" in
+    start)
+        if [ -f "$PID_FILE" ]; then
+            old=$(cat "$PID_FILE" 2>/dev/null || true)
+            if [ -n "$old" ] && kill -0 "$old" 2>/dev/null; then
+                exit 0
+            fi
+        fi
+        if [ -x "$DAEMON" ]; then
+            setsid "$DAEMON" </dev/null >/dev/null 2>&1 &
+        fi
+        ;;
+    stop)
+        if [ -f "$PID_FILE" ]; then
+            pid=$(cat "$PID_FILE" 2>/dev/null || true)
+            rm -f "$PID_FILE"
+            [ -n "$pid" ] && kill "$pid" 2>/dev/null || true
+        fi
+        ;;
+    restart)
+        "$0" stop
+        sleep 0.5
+        "$0" start
+        ;;
+    *)
+        echo "Usage: $0 {start|stop|restart}"
+        exit 1
+        ;;
+esac
+
+exit 0

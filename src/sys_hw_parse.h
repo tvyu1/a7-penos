@@ -35,12 +35,24 @@ typedef struct {
     bool valid;
 } a7_slot_info_t;
 
+#define A7_APP_PERM_SCANNER (1u << 0)
+#define A7_APP_PERM_OCR     (1u << 1)
+#define A7_APP_PERM_AUDIO   (1u << 2)
+#define A7_APP_PERM_ASR     (1u << 3)
+#define A7_APP_PERM_NET     (1u << 4)
+
 typedef struct {
-    char id[48];
-    char name[64];
-    char exec_path[256];
-    char cwd[256];
-    char icon[16];
+    char     id[48];
+    char     name[64];
+    char     version[24];
+    char     author[48];
+    char     description[96];
+    char     exec_path[256];
+    char     cwd[256];
+    char     icon[16];
+    uint32_t color_hex;
+    uint32_t permissions;
+    int      api_version;
 } a7_app_manifest_t;
 
 bool a7_parse_proc_stat(const char *text, a7_cpu_sample_t *out);

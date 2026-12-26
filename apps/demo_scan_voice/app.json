@@ -1,0 +1,12 @@
+{
+  "api_version": 1,
+  "id": "demo-scan-voice",
+  "name": "扫词语音",
+  "version": "1.0.0",
+  "author": "A7-PenOS",
+  "description": "离线扫词 · 语音识别",
+  "exec": "/usr/share/a7os/apps/demo-scan-voice/demo-scan-voice",
+  "icon": "scan",
+  "color": "#2F7CF6",
+  "permissions": ["scanner", "ocr", "audio", "asr", "net"]
+}

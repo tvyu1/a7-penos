@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
+#include <poll.h>
 #include <sound/asound.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -11,6 +12,18 @@
 #include <sys/ioctl.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+struct a7_audio_rec {
+    int          fd;
+    FILE        *fp;
+    char         path[256];
+    unsigned int rate;
+    unsigned int hw_chans;
+    unsigned int period;
+    size_t       total_frames;
+    int16_t     *hw_buf;
+    int16_t     *mono_buf;
+};
 
 #define A7_PCM_PLAY_DEV "/dev/snd/pcmC0D0p"
 #define A7_PCM_CAP_DEV  "/dev/snd/pcmC0D0c"
@@ -107,7 +120,7 @@ static int pcm_open_configure(const char *dev, int flags,
     sw.tstamp_mode = SNDRV_PCM_TSTAMP_NONE;
     sw.period_step = 1;
     sw.avail_min = psize;
-    sw.start_threshold = (flags == O_RDWR) ? psize : 1;
+    sw.start_threshold = ((flags & O_ACCMODE) == O_RDWR && strstr(dev, "pcmC0D0p") != NULL) ? psize : 1;
     sw.stop_threshold = bsize;
     sw.silence_threshold = 0;
     sw.silence_size = 0;
@@ -246,6 +259,229 @@ static uint32_t read_le32(const uint8_t *p) {
            ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
+int a7_audio_calc_rms_pct(const int16_t *pcm, size_t samples) {
+    if (!pcm || samples == 0) {
+        return 0;
+    }
+    double sum_sq = 0.0;
+    for (size_t i = 0; i < samples; i++) {
+        double v = (double)pcm[i] / 32768.0;
+        sum_sq += v * v;
+    }
+    double rms = sqrt(sum_sq / (double)samples);
+    /* Boost slightly with perceptual curve so normal speech hits 30..85% */
+    double norm = sqrt(rms * 4.0);
+    if (norm < 0.0) norm = 0.0;
+    if (norm > 1.0) norm = 1.0;
+    int pct = (int)(norm * 100.0 + 0.5);
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    return pct;
+}
+
+static void write_wav_header(FILE *fp, uint32_t rate, uint16_t chans, uint32_t data_bytes) {
+    uint8_t hdr[44];
+    memcpy(hdr + 0, "RIFF", 4);
+    write_le32(hdr + 4, 36u + data_bytes);
+    memcpy(hdr + 8, "WAVE", 4);
+    memcpy(hdr + 12, "fmt ", 4);
+    write_le32(hdr + 16, 16u);
+    write_le16(hdr + 20, 1u);
+    write_le16(hdr + 22, chans);
+    write_le32(hdr + 24, rate);
+    write_le32(hdr + 28, rate * chans * 2u);
+    write_le16(hdr + 32, (uint16_t)(chans * 2u));
+    write_le16(hdr + 34, 16u);
+    memcpy(hdr + 36, "data", 4);
+    write_le32(hdr + 40, data_bytes);
+    (void)fseek(fp, 0, SEEK_SET);
+    (void)fwrite(hdr, 1, sizeof(hdr), fp);
+}
+
+a7_audio_rec_t *a7_audio_rec_start(const char *wav_path, int sample_rate) {
+    if (!wav_path || wav_path[0] == '\0') {
+        return NULL;
+    }
+    if (sample_rate <= 0) {
+        sample_rate = 16000;
+    }
+
+    (void)a7_audio_set_mic_enable(true);
+
+    unsigned int chans = 2;
+    unsigned int period = 1024;
+    int fd = pcm_open_configure(A7_PCM_CAP_DEV, O_RDWR | O_NONBLOCK,
+                                (unsigned int)sample_rate, chans, &period);
+    if (fd < 0) {
+        chans = 1;
+        fd = pcm_open_configure(A7_PCM_CAP_DEV, O_RDWR | O_NONBLOCK,
+                                (unsigned int)sample_rate, chans, &period);
+    }
+    if (fd < 0) {
+        return NULL;
+    }
+
+    if (ioctl(fd, SNDRV_PCM_IOCTL_START) < 0 && errno != EALREADY) {
+        close(fd);
+        return NULL;
+    }
+
+    FILE *fp = fopen(wav_path, "wb");
+    if (!fp) {
+        close(fd);
+        return NULL;
+    }
+
+    uint8_t blank[44];
+    memset(blank, 0, sizeof(blank));
+    if (fwrite(blank, 1, sizeof(blank), fp) != sizeof(blank)) {
+        fclose(fp);
+        close(fd);
+        return NULL;
+    }
+
+    a7_audio_rec_t *rec = (a7_audio_rec_t *)calloc(1, sizeof(*rec));
+    if (!rec) {
+        fclose(fp);
+        close(fd);
+        return NULL;
+    }
+
+    rec->hw_buf = (int16_t *)malloc((size_t)period * chans * sizeof(int16_t));
+    rec->mono_buf = (int16_t *)malloc((size_t)period * sizeof(int16_t));
+    if (!rec->hw_buf || !rec->mono_buf) {
+        free(rec->hw_buf);
+        free(rec->mono_buf);
+        free(rec);
+        fclose(fp);
+        close(fd);
+        return NULL;
+    }
+
+    rec->fd = fd;
+    rec->fp = fp;
+    snprintf(rec->path, sizeof(rec->path), "%s", wav_path);
+    rec->rate = (unsigned int)sample_rate;
+    rec->hw_chans = chans;
+    rec->period = period;
+    rec->total_frames = 0;
+    return rec;
+}
+
+int a7_audio_rec_step(a7_audio_rec_t *rec, int timeout_ms, int *out_rms_pct) {
+    if (out_rms_pct) {
+        *out_rms_pct = 0;
+    }
+    if (!rec || rec->fd < 0 || !rec->fp) {
+        return -1;
+    }
+
+    if (timeout_ms >= 0) {
+        struct pollfd pfd;
+        pfd.fd = rec->fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int prc;
+        do {
+            prc = poll(&pfd, 1, timeout_ms);
+        } while (prc < 0 && errno == EINTR);
+        if (prc == 0) {
+            return 0;
+        }
+        if (prc < 0) {
+            return -1;
+        }
+    }
+
+    struct snd_xferi x;
+    memset(&x, 0, sizeof(x));
+    x.buf = rec->hw_buf;
+    x.frames = rec->period;
+    if (ioctl(rec->fd, SNDRV_PCM_IOCTL_READI_FRAMES, &x) < 0) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            return 0;
+        }
+        if (errno == EPIPE) {
+            if (ioctl(rec->fd, SNDRV_PCM_IOCTL_PREPARE) < 0 ||
+                ioctl(rec->fd, SNDRV_PCM_IOCTL_START) < 0) {
+                return -1;
+            }
+            return 0;
+        }
+        if (errno == EINTR) {
+            return 0;
+        }
+        return -1;
+    }
+
+    if (x.result <= 0) {
+        return 0;
+    }
+
+    size_t n = (size_t)x.result;
+    if (rec->hw_chans == 2) {
+        for (size_t i = 0; i < n; i++) {
+            int32_t l = rec->hw_buf[i * 2];
+            int32_t r = rec->hw_buf[i * 2 + 1];
+            rec->mono_buf[i] = (int16_t)((l + r) / 2);
+        }
+    } else {
+        memcpy(rec->mono_buf, rec->hw_buf, n * sizeof(int16_t));
+    }
+
+    if (fwrite(rec->mono_buf, sizeof(int16_t), n, rec->fp) != n) {
+        return -1;
+    }
+    rec->total_frames += n;
+    if (out_rms_pct) {
+        *out_rms_pct = a7_audio_calc_rms_pct(rec->mono_buf, n);
+    }
+    return (int)n;
+}
+
+bool a7_audio_rec_stop(a7_audio_rec_t *rec, uint32_t *out_duration_ms) {
+    if (!rec) {
+        return false;
+    }
+    uint32_t dur_ms = (rec->rate > 0)
+                          ? (uint32_t)(((uint64_t)rec->total_frames * 1000ULL) / rec->rate)
+                          : 0u;
+    if (out_duration_ms) {
+        *out_duration_ms = dur_ms;
+    }
+
+    if (rec->fd >= 0) {
+        (void)ioctl(rec->fd, SNDRV_PCM_IOCTL_DROP);
+        close(rec->fd);
+        rec->fd = -1;
+    }
+
+    bool ok = false;
+    if (rec->fp) {
+        uint32_t data_bytes = (uint32_t)(rec->total_frames * 2u);
+        write_wav_header(rec->fp, rec->rate, 1u, data_bytes);
+        ok = (fclose(rec->fp) == 0) && (rec->total_frames > 0);
+        rec->fp = NULL;
+    }
+
+    free(rec->hw_buf);
+    free(rec->mono_buf);
+    free(rec);
+    return ok;
+}
+
+void a7_audio_rec_abort(a7_audio_rec_t *rec) {
+    if (!rec) {
+        return;
+    }
+    char path[256];
+    snprintf(path, sizeof(path), "%s", rec->path);
+    (void)a7_audio_rec_stop(rec, NULL);
+    if (path[0] != '\0') {
+        (void)unlink(path);
+    }
+}
+
 bool a7_audio_record_wav(const char *wav_path, int duration_ms, int sample_rate) {
     if (!wav_path || wav_path[0] == '\0') {
         return false;
@@ -254,86 +490,27 @@ bool a7_audio_record_wav(const char *wav_path, int duration_ms, int sample_rate)
     if (duration_ms > 30000) duration_ms = 30000;
     if (sample_rate <= 0) sample_rate = 16000;
 
-    unsigned int chans = 2;
-    unsigned int period = 1024;
-    int fd = pcm_open_configure(A7_PCM_CAP_DEV, O_RDWR, (unsigned int)sample_rate, chans, &period);
-    if (fd < 0) {
-        chans = 1;
-        fd = pcm_open_configure(A7_PCM_CAP_DEV, O_RDWR, (unsigned int)sample_rate, chans, &period);
-    }
-    if (fd < 0) {
+    a7_audio_rec_t *rec = a7_audio_rec_start(wav_path, sample_rate);
+    if (!rec) {
         return false;
     }
 
     size_t target_frames = ((size_t)sample_rate * (size_t)duration_ms) / 1000u;
-    FILE *fp = fopen(wav_path, "wb");
-    if (!fp) {
-        close(fd);
-        return false;
-    }
-
-    uint8_t hdr[44];
-    memset(hdr, 0, sizeof(hdr));
-    (void)fwrite(hdr, 1, sizeof(hdr), fp);
-
-    int16_t *chunk = (int16_t *)malloc((size_t)period * chans * sizeof(int16_t));
-    if (!chunk) {
-        fclose(fp);
-        close(fd);
-        return false;
-    }
-
-    size_t captured = 0;
-    while (captured < target_frames) {
-        size_t want = target_frames - captured;
-        if (want > period) want = period;
-        struct snd_xferi x;
-        memset(&x, 0, sizeof(x));
-        x.buf = chunk;
-        x.frames = want;
-        if (ioctl(fd, SNDRV_PCM_IOCTL_READI_FRAMES, &x) < 0) {
-            if (errno == EPIPE) {
-                if (ioctl(fd, SNDRV_PCM_IOCTL_PREPARE) < 0) {
-                    break;
-                }
-                continue;
+    int idle_rounds = 0;
+    while (rec->total_frames < target_frames) {
+        int r = a7_audio_rec_step(rec, 100, NULL);
+        if (r < 0) {
+            break;
+        }
+        if (r == 0) {
+            if (++idle_rounds > 20) {
+                break;
             }
-            if (errno == EINTR) {
-                continue;
-            }
-            break;
+        } else {
+            idle_rounds = 0;
         }
-        if (x.result <= 0) {
-            break;
-        }
-        if (fwrite(chunk, sizeof(int16_t) * chans, (size_t)x.result, fp) != (size_t)x.result) {
-            break;
-        }
-        captured += (size_t)x.result;
     }
-
-    free(chunk);
-    close(fd);
-
-    uint32_t data_bytes = (uint32_t)(captured * chans * 2u);
-    memcpy(hdr + 0, "RIFF", 4);
-    write_le32(hdr + 4, 36u + data_bytes);
-    memcpy(hdr + 8, "WAVE", 4);
-    memcpy(hdr + 12, "fmt ", 4);
-    write_le32(hdr + 16, 16u);
-    write_le16(hdr + 20, 1u);
-    write_le16(hdr + 22, (uint16_t)chans);
-    write_le32(hdr + 24, (uint32_t)sample_rate);
-    write_le32(hdr + 28, (uint32_t)sample_rate * chans * 2u);
-    write_le16(hdr + 32, (uint16_t)(chans * 2u));
-    write_le16(hdr + 34, 16u);
-    memcpy(hdr + 36, "data", 4);
-    write_le32(hdr + 40, data_bytes);
-
-    (void)fseek(fp, 0, SEEK_SET);
-    (void)fwrite(hdr, 1, sizeof(hdr), fp);
-    bool ok = (fclose(fp) == 0) && (captured > 0);
-    return ok;
+    return a7_audio_rec_stop(rec, NULL);
 }
 
 bool a7_audio_play_wav(const char *wav_path) {
@@ -421,7 +598,8 @@ static bool run_tinymix_set(const char *ctl, const char *val) {
 }
 
 bool a7_audio_set_mic_enable(bool enable) {
-    const char *v = enable ? "1" : "0";
+    /* RV1106 codec tinymix ctl 21/22: 0 = Work, 1 = Mute */
+    const char *v = enable ? "0" : "1";
     bool a = run_tinymix_set("21", v);
     bool b = run_tinymix_set("22", v);
     return a || b;

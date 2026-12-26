@@ -14,6 +14,7 @@
 #include "ui/ui_shade.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -21,6 +22,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 typedef struct {
     bool active;
@@ -37,7 +39,36 @@ typedef struct {
     int                *saved_brightness;
     uint64_t           *last_activity_ms;
     uint64_t           *last_refresh_ms;
+    pending_app_t      *pending_app;
+    bool               *app_running;
+    bool               *app_kill_req;
 } ipc_ctx_t;
+
+typedef struct {
+    a7_ipc_t *ipc;
+    bool     *app_kill_req;
+} app_wait_ctx_t;
+
+static bool on_app_wait_tick(void *ud) {
+    app_wait_ctx_t *w = (app_wait_ctx_t *)ud;
+    if (!w) return false;
+    if (w->ipc) {
+        sys_ipc_poll(w->ipc);
+    }
+    if (w->app_kill_req && *w->app_kill_req) {
+        *w->app_kill_req = false;
+        return true;
+    }
+    return false;
+}
+
+static void protect_shell_oom(void) {
+    int fd = open("/proc/self/oom_score_adj", O_WRONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        (void)write(fd, "-500\n", 5);
+        close(fd);
+    }
+}
 
 static volatile sig_atomic_t g_running = 1;
 static volatile sig_atomic_t g_capture_flag = 0;
@@ -378,6 +409,69 @@ static void on_ipc_request(const a7_ipc_req_t *req,
         return;
     }
 
+    if (strcmp(req->cmd, "app.list") == 0) {
+        a7_app_manifest_t apps[A7_MAX_EXTERNAL_APPS];
+        size_t n = app_runner_scan_all(apps, A7_MAX_EXTERNAL_APPS);
+        size_t pos = 0;
+        pos += (size_t)snprintf(resp + pos, resp_sz - pos,
+                                "{\"ok\":true,\"count\":%u,\"apps\":[", (unsigned)n);
+        for (size_t i = 0; i < n && pos + 64 < resp_sz; i++) {
+            char eid[96], ename[128], ever[48];
+            a7_json_escape(apps[i].id, eid, sizeof(eid));
+            a7_json_escape(apps[i].name, ename, sizeof(ename));
+            a7_json_escape(apps[i].version[0] ? apps[i].version : "1.0", ever, sizeof(ever));
+            int w = snprintf(resp + pos, resp_sz - pos,
+                             "%s{\"id\":\"%s\",\"name\":\"%s\",\"version\":\"%s\"}",
+                             (i > 0) ? "," : "", eid, ename, ever);
+            if (w <= 0 || pos + (size_t)w + 4 >= resp_sz) break;
+            pos += (size_t)w;
+        }
+        snprintf(resp + pos, resp_sz - pos, "]}");
+        return;
+    }
+
+    if (strcmp(req->cmd, "app.reload") == 0) {
+        size_t n = ui_home_reload_apps();
+        snprintf(resp, resp_sz, "{\"ok\":true,\"count\":%u}", (unsigned)n);
+        return;
+    }
+
+    if (strcmp(req->cmd, "app.launch") == 0) {
+        if (req->id[0] == '\0') {
+            snprintf(resp, resp_sz, "{\"ok\":false,\"error\":\"missing_id\"}");
+            return;
+        }
+        a7_app_manifest_t m;
+        if (!app_runner_find_by_id(req->id, &m)) {
+            snprintf(resp, resp_sz, "{\"ok\":false,\"error\":\"app_not_found\"}");
+            return;
+        }
+        if (!hal_display_is_on(ic->disp)) {
+            wake_screen(ic->disp, *ic->saved_brightness);
+        }
+        if (ic->pending_app) {
+            ic->pending_app->app = m;
+            ic->pending_app->active = true;
+        }
+        *ic->last_activity_ms = monotonic_ms_u64();
+        char eid[96];
+        a7_json_escape(m.id, eid, sizeof(eid));
+        snprintf(resp, resp_sz, "{\"ok\":true,\"id\":\"%s\"}", eid);
+        return;
+    }
+
+    if (strcmp(req->cmd, "app.kill") == 0) {
+        if (!ic->app_running || !*ic->app_running) {
+            snprintf(resp, resp_sz, "{\"ok\":true,\"killed\":false}");
+            return;
+        }
+        if (ic->app_kill_req) {
+            *ic->app_kill_req = true;
+        }
+        snprintf(resp, resp_sz, "{\"ok\":true,\"killed\":true}");
+        return;
+    }
+
     snprintf(resp, resp_sz, "{\"ok\":false,\"error\":\"unknown_cmd\"}");
 }
 
@@ -401,6 +495,7 @@ int main(int argc, char **argv) {
     (void)sigaction(SIGUSR1, &sa_cap, NULL);
 
     (void)signal(SIGPIPE, SIG_IGN);
+    protect_shell_oom();
 
     sys_hw_init();
     a7_log_init(sys_hw_is_stage2());
@@ -465,6 +560,9 @@ int main(int argc, char **argv) {
     uint64_t last_refresh_ms = start_ms;
     bool capture_done = false;
 
+    bool app_running = false;
+    bool app_kill_req = false;
+
     ipc_ctx_t ipc_ctx = {
         .disp = disp,
         .input = input,
@@ -475,6 +573,9 @@ int main(int argc, char **argv) {
         .saved_brightness = &saved_brightness,
         .last_activity_ms = &last_activity_ms,
         .last_refresh_ms = &last_refresh_ms,
+        .pending_app = &pending_app,
+        .app_running = &app_running,
+        .app_kill_req = &app_kill_req,
     };
     a7_ipc_t *ipc = sys_ipc_init(A7OS_IPC_SOCK_PATH, on_ipc_request, &ipc_ctx);
 
@@ -486,15 +587,33 @@ int main(int argc, char **argv) {
 
             ui_manager_on_sleep_prepare();
             a7_logf("APP", "launch id=%s exec=%s", app_copy.id, app_copy.exec_path);
-            int app_rc = app_runner_launch(&app_copy, disp, input);
-            a7_logf("APP", "exit id=%s rc=%d", app_copy.id, app_rc);
+            app_running = true;
+            app_kill_req = false;
+            app_wait_ctx_t wctx = { .ipc = ipc, .app_kill_req = &app_kill_req };
+            int term_sig = 0;
+            int app_rc = app_runner_launch_ex(&app_copy, disp, input,
+                                              on_app_wait_tick, &wctx, &term_sig);
+            app_running = false;
+            app_kill_req = false;
+            a7_logf("APP", "exit id=%s rc=%d sig=%d", app_copy.id, app_rc, term_sig);
 
             if (!hal_display_is_on(disp)) {
                 wake_screen(disp, saved_brightness);
+            } else if (sys_hw_get_brightness() < 10) {
+                (void)sys_hw_set_brightness(saved_brightness >= 10 ? saved_brightness : 128);
             }
             lv_obj_t *scr = lv_screen_active();
             if (scr) {
                 lv_obj_invalidate(scr);
+            }
+            if (term_sig != 0) {
+                char msg[96];
+                snprintf(msg, sizeof(msg), "应用已安全回收 (信号 %d)", term_sig);
+                ui_manager_toast(msg, 2200);
+            } else if (app_rc != 0) {
+                char msg[96];
+                snprintf(msg, sizeof(msg), "应用异常退出 (码 %d)，系统已恢复", app_rc);
+                ui_manager_toast(msg, 2200);
             }
             last_activity_ms = monotonic_ms_u64();
             last_refresh_ms = 0;

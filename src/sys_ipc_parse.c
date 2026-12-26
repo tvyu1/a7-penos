@@ -135,6 +135,8 @@ bool a7_ipc_parse_request(const char *line, a7_ipc_req_t *out) {
             if (!parse_jstr(&p, out->path, sizeof(out->path))) return false;
         } else if (strcmp(key, "page") == 0) {
             if (!parse_jstr(&p, out->page, sizeof(out->page))) return false;
+        } else if (strcmp(key, "id") == 0) {
+            if (!parse_jstr(&p, out->id, sizeof(out->id))) return false;
         } else if (strcmp(key, "val") == 0) {
             if (!parse_jint(&p, &out->val)) return false;
             out->has_val = true;

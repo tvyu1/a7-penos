@@ -7,7 +7,12 @@
 #include "hal_rotate.h"
 #include "hal_gesture.h"
 #include "a7os/scanner.h"
+#include "a7os/audio.h"
+#include "a7os/ocr.h"
+#include "a7os/asr.h"
 #include "a7os/system.h"
+#include "ocr_parse.h"
+#include "asr_parse.h"
 #include "sys_files.h"
 #include "sys_hw_parse.h"
 #include "sys_ipc_parse.h"
@@ -568,6 +573,71 @@ static void test_files_module(void) {
     (void)remove(pgm_path);
 }
 
+static void test_sdk_ocr_asr_and_manifest_v1(void) {
+    /* 1. Extended app.json v1 manifest */
+    const char *mjson =
+        "{"
+        "\"api_version\":1,"
+        "\"id\":\"demo-scan-voice\","
+        "\"name\":\"扫词语音\","
+        "\"version\":\"1.0.0\","
+        "\"author\":\"A7-PenOS\","
+        "\"description\":\"离线扫词 · 语音识别\","
+        "\"exec\":\"/usr/share/a7os/apps/demo-scan-voice/demo-scan-voice\","
+        "\"icon\":\"scan\","
+        "\"color\":\"#2F7CF6\","
+        "\"permissions\":[\"scanner\",\"ocr\",\"audio\",\"asr\",\"net\"]"
+        "}";
+    a7_app_manifest_t m;
+    assert(a7_parse_app_manifest(mjson, &m));
+    assert(m.api_version == 1);
+    assert(strcmp(m.version, "1.0.0") == 0);
+    assert(strcmp(m.author, "A7-PenOS") == 0);
+    assert(m.color_hex == 0x2F7CF6u);
+    assert(m.permissions == (A7_APP_PERM_SCANNER | A7_APP_PERM_OCR |
+                             A7_APP_PERM_AUDIO | A7_APP_PERM_ASR | A7_APP_PERM_NET));
+
+    /* 2. IPC app.launch request */
+    a7_ipc_req_t req;
+    assert(a7_ipc_parse_request("{\"cmd\":\"app.launch\",\"id\":\"demo-scan-voice\"}", &req));
+    assert(strcmp(req.cmd, "app.launch") == 0);
+    assert(strcmp(req.id, "demo-scan-voice") == 0);
+
+    /* 3. Audio RMS helper */
+    int16_t silence[64];
+    memset(silence, 0, sizeof(silence));
+    assert(a7_audio_calc_rms_pct(silence, 64) == 0);
+    int16_t loud[64];
+    for (int i = 0; i < 64; i++) loud[i] = (i & 1) ? 12000 : -12000;
+    int pct = a7_audio_calc_rms_pct(loud, 64);
+    assert(pct >= 80 && pct <= 100);
+
+    /* 4. OCR config & JSON response parsing */
+    a7_ocr_config_t ocfg;
+    assert(a7_ocr_config_parse("provider=http_api\nurl=http://192.168.1.5:8000/ocr\nright_hand=0\ntimeout_sec=10\n", &ocfg));
+    assert(ocfg.provider == A7_OCR_PROVIDER_HTTP_API);
+    assert(!ocfg.right_hand);
+    assert(ocfg.timeout_sec == 10);
+
+    char txt[128], err[128];
+    assert(a7_ocr_parse_json_response("{\"text\":\"  Hello \\u4e16\\u754c!  \"}", txt, sizeof(txt), err, sizeof(err)));
+    assert(strcmp(txt, "Hello 世界!") == 0);
+    assert(!a7_ocr_parse_json_response("{\"error\":{\"message\":\"bad image\"}}", txt, sizeof(txt), err, sizeof(err)));
+    assert(strcmp(err, "bad image") == 0);
+
+    /* 5. ASR config & JSON response parsing */
+    a7_asr_config_t acfg;
+    a7_asr_config_defaults(&acfg);
+    assert(!a7_asr_config_is_ready(&acfg)); /* HTTPS cloud with empty key -> not ready */
+    assert(a7_asr_config_parse("provider=openai_compat\nurl=http://192.168.1.10:8089/v1/audio/transcriptions\nlanguage=zh\n", &acfg));
+    assert(a7_asr_config_is_ready(&acfg));  /* Local HTTP LAN server works without key */
+
+    assert(a7_asr_parse_json_response("{\"text\":\"\\u4f60\\u597dA7\"}", txt, sizeof(txt), err, sizeof(err)));
+    assert(strcmp(txt, "你好A7") == 0);
+    assert(!a7_asr_parse_json_response("{\"error\":{\"message\":\"invalid_api_key\"}}", txt, sizeof(txt), err, sizeof(err)));
+    assert(strcmp(err, "invalid_api_key") == 0);
+}
+
 int main(void) {
     test_hal_rotate_corners_and_pitch();
     test_proc_stat_and_cpu_percent();
@@ -581,6 +651,7 @@ int main(void) {
     test_scanner_calib_and_thumb();
     test_prefs_and_ipc_parser();
     test_files_module();
+    test_sdk_ocr_asr_and_manifest_v1();
     printf("ALL CORE UNIT TESTS PASSED\n");
     return 0;
 }

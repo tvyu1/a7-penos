@@ -1,0 +1,490 @@
+#include "a7os/ocr.h"
+#include "ocr_parse.h"
+#include "ocr_stitch_bridge.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#define A7_CA_CERT_PATH "/etc/ssl/certs/ca-certificates.crt"
+
+struct a7_ocr {
+    a7_ocr_config_t cfg;
+    bool            npu_ready;
+    bool            session_active;
+    uint32_t        session_w;
+    uint32_t        session_h;
+    uint32_t        frame_count;
+    uint64_t        session_start_ms;
+    uint8_t        *pack_buf;
+    size_t          pack_cap;
+    char            last_err[160];
+    char            last_frame_pgm[128];
+};
+
+static uint64_t ocr_now_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0;
+    }
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+static bool write_pgm_file(const char *path, const uint8_t *y8,
+                           uint32_t w, uint32_t h, uint32_t stride) {
+    FILE *fp = fopen(path, "wb");
+    if (!fp) return false;
+    if (fprintf(fp, "P5\n%u %u\n255\n", w, h) < 0) {
+        fclose(fp);
+        return false;
+    }
+    if (stride < w) stride = w;
+    for (uint32_t y = 0; y < h; y++) {
+        if (fwrite(y8 + (size_t)y * stride, 1, w, fp) != w) {
+            fclose(fp);
+            return false;
+        }
+    }
+    return fclose(fp) == 0;
+}
+
+static bool read_pgm_file(const char *path, uint8_t **out_buf,
+                          uint32_t *out_w, uint32_t *out_h) {
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return false;
+
+    char magic[4] = {0};
+    if (fscanf(fp, "%3s", magic) != 1 || strcmp(magic, "P5") != 0) {
+        fclose(fp);
+        return false;
+    }
+
+    int c;
+    int vals[3] = {0, 0, 0};
+    for (int i = 0; i < 3; i++) {
+        while ((c = fgetc(fp)) != EOF) {
+            if (c == '#') {
+                while ((c = fgetc(fp)) != EOF && c != '\n') {}
+                continue;
+            }
+            if (c != ' ' && c != '\t' && c != '\r' && c != '\n') {
+                ungetc(c, fp);
+                break;
+            }
+        }
+        if (fscanf(fp, "%d", &vals[i]) != 1) {
+            fclose(fp);
+            return false;
+        }
+    }
+    c = fgetc(fp); /* consume single whitespace byte after maxval */
+    (void)c;
+
+    if (vals[0] <= 0 || vals[1] <= 0 || vals[0] > 4096 || vals[1] > 4096 || vals[2] <= 0) {
+        fclose(fp);
+        return false;
+    }
+
+    size_t nbytes = (size_t)vals[0] * (size_t)vals[1];
+    uint8_t *buf = (uint8_t *)malloc(nbytes);
+    if (!buf) {
+        fclose(fp);
+        return false;
+    }
+    if (fread(buf, 1, nbytes, fp) != nbytes) {
+        free(buf);
+        fclose(fp);
+        return false;
+    }
+    fclose(fp);
+    *out_buf = buf;
+    *out_w = (uint32_t)vals[0];
+    *out_h = (uint32_t)vals[1];
+    return true;
+}
+
+static bool run_cmd_capture(char *const argv[], char *out, size_t out_sz, int *exit_code) {
+    if (out && out_sz > 0) out[0] = '\0';
+    if (exit_code) *exit_code = -1;
+
+    int pipefd[2];
+    if (pipe(pipefd) != 0) {
+        return false;
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pipefd[0]);
+        close(pipefd[1]);
+        return false;
+    }
+
+    if (pid == 0) {
+        close(pipefd[0]);
+        (void)dup2(pipefd[1], STDOUT_FILENO);
+        int dn = open("/dev/null", O_RDWR);
+        if (dn >= 0) {
+            (void)dup2(dn, STDIN_FILENO);
+            (void)dup2(dn, STDERR_FILENO);
+            if (dn > STDERR_FILENO) close(dn);
+        }
+        if (pipefd[1] > STDERR_FILENO) close(pipefd[1]);
+        execv(argv[0], argv);
+        _exit(127);
+    }
+
+    close(pipefd[1]);
+    size_t total = 0;
+    if (out && out_sz > 1) {
+        for (;;) {
+            ssize_t n = read(pipefd[0], out + total, out_sz - 1 - total);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (n == 0) break;
+            total += (size_t)n;
+            if (total + 1 >= out_sz) break;
+        }
+        out[total] = '\0';
+    }
+    close(pipefd[0]);
+
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    if (WIFEXITED(st)) {
+        int code = WEXITSTATUS(st);
+        if (exit_code) *exit_code = code;
+        return code == 0;
+    }
+    return false;
+}
+
+const char *a7_ocr_provider_name(a7_ocr_provider_t provider) {
+    switch (provider) {
+    case A7_OCR_PROVIDER_NPU_LOCAL: return "npu_local";
+    case A7_OCR_PROVIDER_HTTP_API:  return "http_api";
+    case A7_OCR_PROVIDER_HOOK:      return "hook";
+    default:                        return "unknown";
+    }
+}
+
+bool a7_ocr_config_load(const char *path, a7_ocr_config_t *out) {
+    if (!out) return false;
+    a7_ocr_config_defaults(out);
+    const char *p = (path && path[0]) ? path : A7OS_OCR_CONF_PATH;
+    FILE *fp = fopen(p, "rb");
+    if (!fp) return false;
+    char buf[2048];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, fp);
+    fclose(fp);
+    buf[n] = '\0';
+    return a7_ocr_config_parse(buf, out);
+}
+
+bool a7_ocr_config_ensure_template(const char *path) {
+    const char *p = (path && path[0]) ? path : A7OS_OCR_CONF_PATH;
+    if (access(p, F_OK) == 0) {
+        return true;
+    }
+    (void)mkdir("/userdata/a7os", 0755);
+    FILE *fp = fopen(p, "wb");
+    if (!fp) return false;
+    fprintf(fp,
+            "# A7-PenOS OCR Configuration\n"
+            "# provider: npu_local (default offline RV1106 NPU) | http_api | hook\n"
+            "provider=npu_local\n"
+            "model_dir=/userdisk/a7os/models/ocr\n"
+            "lib_dir=/userdisk/a7os/lib\n"
+            "right_hand=1\n"
+            "# Optional HTTP OCR endpoint (multipart field: file)\n"
+            "url=\n"
+            "api_key=\n"
+            "model=\n"
+            "timeout_sec=15\n"
+            "insecure_tls=0\n"
+            "# Optional hook script receiving <pgm_path> and printing UTF-8 text\n"
+            "hook_cmd=/userdisk/a7os/bin/ocr_hook.sh\n");
+    return fclose(fp) == 0;
+}
+
+a7_ocr_t *a7_ocr_init(const a7_ocr_config_t *cfg) {
+    a7_ocr_t *ocr = (a7_ocr_t *)calloc(1, sizeof(*ocr));
+    if (!ocr) return NULL;
+
+    if (cfg) {
+        ocr->cfg = *cfg;
+    } else {
+        a7_ocr_config_defaults(&ocr->cfg);
+        (void)a7_ocr_config_load(A7OS_OCR_CONF_PATH, &ocr->cfg);
+    }
+
+    if (ocr->cfg.provider == A7_OCR_PROVIDER_NPU_LOCAL) {
+        ocr->npu_ready = a7_npu_ocr_load(ocr->cfg.lib_dir, ocr->cfg.model_dir,
+                                         ocr->last_err, sizeof(ocr->last_err));
+    }
+    return ocr;
+}
+
+void a7_ocr_deinit(a7_ocr_t *ocr) {
+    if (!ocr) return;
+    if (ocr->npu_ready) {
+        a7_npu_ocr_unload();
+        ocr->npu_ready = false;
+    }
+    free(ocr->pack_buf);
+    free(ocr);
+}
+
+bool a7_ocr_is_npu_ready(const a7_ocr_t *ocr) {
+    return ocr && ocr->npu_ready && a7_npu_ocr_is_loaded();
+}
+
+const char *a7_ocr_last_error(const a7_ocr_t *ocr) {
+    return (ocr && ocr->last_err[0]) ? ocr->last_err : "";
+}
+
+bool a7_ocr_scan_begin(a7_ocr_t *ocr, uint32_t width, uint32_t height, bool right_hand) {
+    if (!ocr || width == 0 || height == 0) {
+        return false;
+    }
+
+    size_t need = (size_t)width * (size_t)height;
+    if (ocr->pack_cap < need) {
+        uint8_t *nb = (uint8_t *)realloc(ocr->pack_buf, need);
+        if (!nb) {
+            snprintf(ocr->last_err, sizeof(ocr->last_err), "out of memory");
+            return false;
+        }
+        ocr->pack_buf = nb;
+        ocr->pack_cap = need;
+    }
+
+    ocr->session_w = width;
+    ocr->session_h = height;
+    ocr->frame_count = 0;
+    ocr->session_start_ms = ocr_now_ms();
+    ocr->last_frame_pgm[0] = '\0';
+
+    if (ocr->cfg.provider == A7_OCR_PROVIDER_NPU_LOCAL) {
+        if (!ocr->npu_ready) {
+            ocr->npu_ready = a7_npu_ocr_load(ocr->cfg.lib_dir, ocr->cfg.model_dir,
+                                             ocr->last_err, sizeof(ocr->last_err));
+        }
+        if (!ocr->npu_ready) {
+            return false;
+        }
+        if (!a7_npu_ocr_start((int)width, (int)height, right_hand)) {
+            snprintf(ocr->last_err, sizeof(ocr->last_err), "ydstitch_start failed");
+            return false;
+        }
+    }
+
+    ocr->session_active = true;
+    return true;
+}
+
+int a7_ocr_scan_push_y8(a7_ocr_t *ocr, const uint8_t *y8, uint32_t stride) {
+    if (!ocr || !ocr->session_active || !y8) {
+        return -1;
+    }
+    uint32_t w = ocr->session_w;
+    uint32_t h = ocr->session_h;
+    if (stride < w) stride = w;
+
+    if (stride == w) {
+        memcpy(ocr->pack_buf, y8, (size_t)w * (size_t)h);
+    } else {
+        for (uint32_t y = 0; y < h; y++) {
+            memcpy(ocr->pack_buf + (size_t)y * w, y8 + (size_t)y * stride, w);
+        }
+    }
+
+    ocr->frame_count++;
+    if (ocr->cfg.provider == A7_OCR_PROVIDER_NPU_LOCAL) {
+        return a7_npu_ocr_push_y8(ocr->pack_buf);
+    }
+    return 0;
+}
+
+static bool recognize_file_external(a7_ocr_t *ocr, const char *pgm_path,
+                                    a7_ocr_result_t *out) {
+    char resp[4096];
+    int exit_code = -1;
+
+    if (ocr->cfg.provider == A7_OCR_PROVIDER_HOOK) {
+        if (access(ocr->cfg.hook_cmd, X_OK) != 0) {
+            snprintf(out->error, sizeof(out->error), "hook missing: %s", ocr->cfg.hook_cmd);
+            return false;
+        }
+        char *argv[] = { (char *)ocr->cfg.hook_cmd, (char *)pgm_path, NULL };
+        if (!run_cmd_capture(argv, resp, sizeof(resp), &exit_code)) {
+            snprintf(out->error, sizeof(out->error), "hook failed rc=%d", exit_code);
+            return false;
+        }
+        a7_ocr_clean_text(resp);
+        snprintf(out->text, sizeof(out->text), "%s", resp);
+        out->ok = out->text[0] != '\0';
+        if (!out->ok) {
+            snprintf(out->error, sizeof(out->error), "hook returned empty text");
+        }
+        return out->ok;
+    }
+
+    if (ocr->cfg.provider == A7_OCR_PROVIDER_HTTP_API) {
+        if (ocr->cfg.url[0] == '\0') {
+            snprintf(out->error, sizeof(out->error), "ocr.conf url is empty");
+            return false;
+        }
+        if (access("/usr/bin/curl", X_OK) != 0) {
+            snprintf(out->error, sizeof(out->error), "/usr/bin/curl not installed");
+            return false;
+        }
+
+        char file_arg[300];
+        char auth_hdr[220];
+        char model_arg[96];
+        char to_arg[16];
+        snprintf(file_arg, sizeof(file_arg), "file=@%s", pgm_path);
+        snprintf(to_arg, sizeof(to_arg), "%d", ocr->cfg.timeout_sec > 0 ? ocr->cfg.timeout_sec : 15);
+
+        char *argv[24];
+        int ac = 0;
+        argv[ac++] = (char *)"/usr/bin/curl";
+        argv[ac++] = (char *)"-sS";
+        argv[ac++] = (char *)"--max-time";
+        argv[ac++] = to_arg;
+        if (ocr->cfg.insecure_tls) {
+            argv[ac++] = (char *)"-k";
+        } else if (access(A7_CA_CERT_PATH, R_OK) == 0) {
+            argv[ac++] = (char *)"--cacert";
+            argv[ac++] = (char *)A7_CA_CERT_PATH;
+        }
+        if (ocr->cfg.api_key[0] != '\0') {
+            snprintf(auth_hdr, sizeof(auth_hdr), "Authorization: Bearer %s", ocr->cfg.api_key);
+            argv[ac++] = (char *)"-H";
+            argv[ac++] = auth_hdr;
+        }
+        argv[ac++] = (char *)"-F";
+        argv[ac++] = file_arg;
+        if (ocr->cfg.model[0] != '\0') {
+            snprintf(model_arg, sizeof(model_arg), "model=%s", ocr->cfg.model);
+            argv[ac++] = (char *)"-F";
+            argv[ac++] = model_arg;
+        }
+        argv[ac++] = ocr->cfg.url;
+        argv[ac] = NULL;
+
+        if (!run_cmd_capture(argv, resp, sizeof(resp), &exit_code)) {
+            snprintf(out->error, sizeof(out->error), "curl failed rc=%d", exit_code);
+            return false;
+        }
+        if (!a7_ocr_parse_json_response(resp, out->text, sizeof(out->text),
+                                        out->error, sizeof(out->error))) {
+            return false;
+        }
+        out->ok = out->text[0] != '\0';
+        return out->ok;
+    }
+
+    snprintf(out->error, sizeof(out->error), "unsupported provider");
+    return false;
+}
+
+bool a7_ocr_scan_finish(a7_ocr_t *ocr, a7_ocr_result_t *out) {
+    if (!out) return false;
+    memset(out, 0, sizeof(*out));
+    if (!ocr || !ocr->session_active) {
+        snprintf(out->error, sizeof(out->error), "no active scan session");
+        return false;
+    }
+
+    ocr->session_active = false;
+    snprintf(out->provider_name, sizeof(out->provider_name), "%s",
+             a7_ocr_provider_name(ocr->cfg.provider));
+    out->frame_count = ocr->frame_count;
+
+    uint64_t t0 = ocr_now_ms();
+    if (ocr->frame_count == 0) {
+        snprintf(out->error, sizeof(out->error), "no frames captured");
+        return false;
+    }
+
+    if (ocr->cfg.provider == A7_OCR_PROVIDER_NPU_LOCAL) {
+        a7_npu_ocr_end();
+        int err_code = 0;
+        bool ok = a7_npu_ocr_get_result(false, out->text, sizeof(out->text), &err_code);
+        a7_ocr_clean_text(out->text);
+        out->elapsed_ms = (uint32_t)(ocr_now_ms() - t0);
+        out->ok = ok && (out->text[0] != '\0');
+        if (!out->ok) {
+            snprintf(out->error, sizeof(out->error),
+                     "未识别到文字 (code=%d, 帧数=%u)", err_code, ocr->frame_count);
+        }
+        return out->ok;
+    }
+
+    /* External provider uses latest captured frame saved as PGM */
+    const char *tmp_pgm = "/tmp/a7_ocr_last.pgm";
+    if (!write_pgm_file(tmp_pgm, ocr->pack_buf, ocr->session_w, ocr->session_h, ocr->session_w)) {
+        snprintf(out->error, sizeof(out->error), "failed to save temp pgm");
+        return false;
+    }
+    bool ok = recognize_file_external(ocr, tmp_pgm, out);
+    out->elapsed_ms = (uint32_t)(ocr_now_ms() - t0);
+    return ok;
+}
+
+bool a7_ocr_recognize_y8(a7_ocr_t *ocr,
+                         const uint8_t *y8,
+                         uint32_t width,
+                         uint32_t height,
+                         uint32_t stride,
+                         a7_ocr_result_t *out) {
+    if (!ocr || !y8 || !out) return false;
+    if (!a7_ocr_scan_begin(ocr, width, height, ocr->cfg.right_hand)) {
+        memset(out, 0, sizeof(*out));
+        snprintf(out->provider_name, sizeof(out->provider_name), "%s",
+                 a7_ocr_provider_name(ocr->cfg.provider));
+        snprintf(out->error, sizeof(out->error), "%s",
+                 ocr->last_err[0] ? ocr->last_err : "ocr begin failed");
+        return false;
+    }
+    /* Push 2 frames for single-shot so stitcher initializes its output canvas */
+    (void)a7_ocr_scan_push_y8(ocr, y8, stride);
+    if (ocr->cfg.provider == A7_OCR_PROVIDER_NPU_LOCAL) {
+        (void)a7_ocr_scan_push_y8(ocr, y8, stride);
+    }
+    return a7_ocr_scan_finish(ocr, out);
+}
+
+bool a7_ocr_recognize_pgm(a7_ocr_t *ocr, const char *pgm_path, a7_ocr_result_t *out) {
+    if (!ocr || !pgm_path || !out) return false;
+    memset(out, 0, sizeof(*out));
+    snprintf(out->provider_name, sizeof(out->provider_name), "%s",
+             a7_ocr_provider_name(ocr->cfg.provider));
+
+    if (ocr->cfg.provider != A7_OCR_PROVIDER_NPU_LOCAL) {
+        uint64_t t0 = ocr_now_ms();
+        bool ok = recognize_file_external(ocr, pgm_path, out);
+        out->frame_count = 1;
+        out->elapsed_ms = (uint32_t)(ocr_now_ms() - t0);
+        return ok;
+    }
+
+    uint8_t *buf = NULL;
+    uint32_t w = 0, h = 0;
+    if (!read_pgm_file(pgm_path, &buf, &w, &h)) {
+        snprintf(out->error, sizeof(out->error), "failed to read P5 PGM: %s", pgm_path);
+        return false;
+    }
+    bool ok = a7_ocr_recognize_y8(ocr, buf, w, h, w, out);
+    free(buf);
+    return ok;
+}

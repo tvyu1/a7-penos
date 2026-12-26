@@ -15,6 +15,9 @@ typedef struct {
     uint32_t win_top;        /* Factory window top offset (default 120) */
     uint32_t fps;            /* Sensor nominal fps (default 100) */
     uint8_t  led_default;    /* Factory white LED value (default 20) */
+    uint8_t  mirror_flip;    /* Bit 0: HFLIP, Bit 1: VFLIP (default 3 from cmdline) */
+    int      exposure;       /* SC2356 manual exposure (default 65) */
+    int      analogue_gain;  /* SC2356 analogue gain (default 52) */
     char     video_dev[32];  /* Discovered V4L2 device e.g. /dev/video0 */
     char     fallback_dev[32]; /* Secondary V4L2 device e.g. /dev/video11 */
     char     subdev[32];     /* Discovered SC2356 subdev e.g. /dev/v4l-subdev2 */
@@ -43,6 +46,7 @@ void a7_scanner_y8_to_rgb565_thumb(const uint8_t *y8,
 
 /* Hardware discovery & white fill LED control */
 bool a7_scanner_probe_calib(a7_scanner_calib_t *out);
+bool a7_scanner_apply_sensor_calib(const a7_scanner_calib_t *cfg);
 int  a7_scanner_get_led(void);
 bool a7_scanner_set_led(int brightness); /* clamped 0..255 */
 

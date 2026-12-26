@@ -19,6 +19,7 @@ typedef struct {
     char text[192];
     char path[192];
     char page[32];
+    char id[48];
 } a7_ipc_req_t;
 
 bool a7_ipc_parse_request(const char *line, a7_ipc_req_t *out);

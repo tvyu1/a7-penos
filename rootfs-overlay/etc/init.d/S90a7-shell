@@ -1,18 +1,57 @@
 #!/bin/sh
-# S90a7-shell: launch A7-PenOS LVGL desktop shell under lightweight background
-# watchdog. Pauses cleanly if /tmp/a7os.pause exists; sleeps 1s on non-zero crash.
-# CRITICAL SAFETY: never marks B-slot permanent here; confirmation is manual only.
+# S90a7-shell: launch A7-PenOS LVGL desktop shell under hardened guardian.
+# Protects a7-shell with oom_score_adj=-500, sanitizes hardware on crash/respawn,
+# and isolates desktop from external apps.
+# CRITICAL SAFETY: never runs update_engine --misc=now.
 
 BIN="/usr/bin/a7-shell"
 LOG="/tmp/a7-shell.log"
+GLOG_DIR="/userdata/a7os/logs"
+GLOG="$GLOG_DIR/guardian.log"
 PAUSE_FILE="/tmp/a7os.pause"
 WD_PID_FILE="/var/run/a7-shell-watchdog.pid"
 SH_PID_FILE="/var/run/a7-shell.pid"
 BL_DIR="/sys/class/backlight/backlight"
+LED_PATH="/sys/class/leds/white/brightness"
+
+glog() {
+    mkdir -p "$GLOG_DIR" 2>/dev/null || true
+    if [ -f "$GLOG" ]; then
+        sz=$(wc -c < "$GLOG" 2>/dev/null || echo 0)
+        if [ "$sz" -gt 65536 ] 2>/dev/null; then
+            tail -n 80 "$GLOG" > "${GLOG}.tmp" 2>/dev/null && mv -f "${GLOG}.tmp" "$GLOG"
+        fi
+    fi
+    printf '[%s] [S90a7-shell] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$1" >> "$GLOG" 2>/dev/null || true
+}
+
+sanitize_hw() {
+    # Ensure white scan LED is OFF and backlight is visible before shell start
+    [ -w "$LED_PATH" ] && echo 0 > "$LED_PATH" 2>/dev/null || true
+    [ -w "$BL_DIR/bl_power" ] && echo 0 > "$BL_DIR/bl_power" 2>/dev/null || true
+    if [ -r "$BL_DIR/brightness" ] && [ -w "$BL_DIR/brightness" ]; then
+        br=$(cat "$BL_DIR/brightness" 2>/dev/null || echo 128)
+        if [ "$br" -lt 20 ] 2>/dev/null; then
+            echo 160 > "$BL_DIR/brightness" 2>/dev/null || true
+        fi
+    fi
+    # Clean stale app lockfile and reap any stray child app holding DRM
+    if [ -f /run/a7os/app_active.pid ]; then
+        apid=$(cat /run/a7os/app_active.pid 2>/dev/null || true)
+        if [ -n "$apid" ]; then
+            kill -TERM -"$apid" "$apid" 2>/dev/null || true
+            sleep 0.2
+            kill -KILL -"$apid" "$apid" 2>/dev/null || true
+        fi
+        rm -f /run/a7os/app_active.pid
+    fi
+}
 
 run_watchdog() {
     echo "$$" > "$WD_PID_FILE"
+    echo -500 > "/proc/$$/oom_score_adj" 2>/dev/null || true
     child_pid=""
+    fail_streak=0
 
     cleanup() {
         if [ -n "$child_pid" ]; then
@@ -23,16 +62,7 @@ run_watchdog() {
     }
     trap cleanup TERM INT
 
-    # Ensure backlight is visible on boot
-    if [ -w "$BL_DIR/bl_power" ]; then
-        echo 0 > "$BL_DIR/bl_power" 2>/dev/null || true
-    fi
-    if [ -r "$BL_DIR/brightness" ] && [ -w "$BL_DIR/brightness" ]; then
-        br=$(cat "$BL_DIR/brightness" 2>/dev/null || echo 128)
-        if [ "$br" -lt 20 ] 2>/dev/null; then
-            echo 160 > "$BL_DIR/brightness" 2>/dev/null || true
-        fi
-    fi
+    sanitize_hw
 
     while [ -f "$WD_PID_FILE" ]; do
         if [ -f "$PAUSE_FILE" ]; then
@@ -41,26 +71,42 @@ run_watchdog() {
         fi
 
         if [ ! -x "$BIN" ]; then
-            printf '=== [S90a7-shell] %s missing %s ===\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$BIN" >> "$LOG"
+            glog "missing executable $BIN"
             sleep 2
             continue
         fi
 
+        sanitize_hw
         printf '\n=== [S90a7-shell] %s starting %s ===\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$BIN" >> "$LOG"
+        t0=$(date '+%s' 2>/dev/null || echo 0)
         "$BIN" </dev/null >> "$LOG" 2>&1 &
         child_pid=$!
         echo "$child_pid" > "$SH_PID_FILE"
+        echo -500 > "/proc/$child_pid/oom_score_adj" 2>/dev/null || true
         wait "$child_pid"
         rc=$?
         child_pid=""
         rm -f "$SH_PID_FILE"
 
+        t1=$(date '+%s' 2>/dev/null || echo 0)
+        uptime_s=$((t1 - t0))
+        glog "a7-shell exited rc=$rc uptime=${uptime_s}s"
         printf '=== [S90a7-shell] %s exited rc=%d ===\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$rc" >> "$LOG"
 
         if [ "$rc" -eq 0 ] || [ ! -f "$WD_PID_FILE" ]; then
             break
         fi
-        sleep 1
+
+        if [ "$uptime_s" -lt 5 ] 2>/dev/null; then
+            fail_streak=$((fail_streak + 1))
+        else
+            fail_streak=0
+        fi
+        if [ "$fail_streak" -ge 5 ]; then
+            sleep 4
+        else
+            sleep 1
+        fi
     done
 
     rm -f "$WD_PID_FILE" "$SH_PID_FILE"

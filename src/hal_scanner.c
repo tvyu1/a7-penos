@@ -15,7 +15,22 @@
 #define A7_SCAN_LED_PATH        "/sys/class/leds/white/brightness"
 #define A7_SCAN_MCU_BRIDGE_PATH "/dev/mcu_bridge"
 #define A7_MCU_IOC_NOTIFY_DONE  0x40046005u
-#define A7_SCAN_BUF_COUNT       4
+#define A7_SCAN_BUF_COUNT       6
+
+/* Official Stock A SC2356 sensor ioctl & V4L2 controls (verified from libcam_core/sensor) */
+#define A7_RKMODULE_SENSOR_WINDOW 0xc01456e9u
+#define A7_V4L2_CID_EXPOSURE      0x00980911u
+#define A7_V4L2_CID_HFLIP         0x00980914u
+#define A7_V4L2_CID_VFLIP         0x00980915u
+#define A7_V4L2_CID_ANALOGUE_GAIN 0x009e0903u
+
+typedef struct {
+    uint32_t mode;   /* 0 = SET, 3 = DUMP */
+    uint32_t left;
+    uint32_t top;
+    uint32_t width;
+    uint32_t height;
+} rkmodule_sensor_window_t;
 
 typedef struct {
     void    *ptr;
@@ -26,6 +41,7 @@ typedef struct {
 struct a7_scanner {
     int        fd;
     char       dev_path[32];
+    a7_scanner_calib_t calib;
     uint32_t   buf_type;     /* V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE or SINGLE */
     bool       is_mplane;
     uint32_t   width;
@@ -75,6 +91,9 @@ bool a7_scanner_parse_cmdline_calib(const char *cmdline, a7_scanner_calib_t *out
     out->win_top = 120;
     out->fps = 100;
     out->led_default = 20;
+    out->mirror_flip = 3;
+    out->exposure = 65;
+    out->analogue_gain = 52;
 
     if (!cmdline) {
         return false;
@@ -104,6 +123,10 @@ bool a7_scanner_parse_cmdline_calib(const char *cmdline, a7_scanner_calib_t *out
     }
     if (parse_cmdline_u32(cmdline, "rk_led_value", &v)) {
         out->led_default = (uint8_t)(v > 255u ? 255u : v);
+        any = true;
+    }
+    if (parse_cmdline_u32(cmdline, "rk_cam_mirror_flip", &v)) {
+        out->mirror_flip = (uint8_t)(v & 0x3u);
         any = true;
     }
     return any;
@@ -242,6 +265,62 @@ static int xioctl(int fd, unsigned long req, void *arg) {
         rc = ioctl(fd, req, arg);
     } while (rc < 0 && errno == EINTR);
     return rc;
+}
+
+static bool set_v4l2_ctrl(int fd, uint32_t cid, int32_t val) {
+    struct v4l2_control ctrl;
+    memset(&ctrl, 0, sizeof(ctrl));
+    ctrl.id = cid;
+    ctrl.value = val;
+    return xioctl(fd, VIDIOC_S_CTRL, &ctrl) == 0;
+}
+
+bool a7_scanner_apply_sensor_calib(const a7_scanner_calib_t *cfg) {
+    if (!cfg || cfg->subdev[0] == '\0') {
+        return false;
+    }
+    int sfd = open(cfg->subdev, O_RDWR | O_CLOEXEC);
+    if (sfd < 0) {
+        return false;
+    }
+
+    bool any_ok = false;
+
+    /* 1. Apply factory-calibrated sensor crop window (SC2356) */
+    if (cfg->width > 0 && cfg->height > 0) {
+        rkmodule_sensor_window_t win;
+        win.mode = 0; /* SET */
+        win.left = cfg->win_left;
+        win.top = cfg->win_top;
+        win.width = cfg->width;
+        win.height = cfg->height;
+        if (xioctl(sfd, A7_RKMODULE_SENSOR_WINDOW, &win) == 0) {
+            any_ok = true;
+        }
+    }
+
+    /* 2. Apply Stock A fixed exposure & analogue gain for close-range white LED */
+    if (cfg->exposure > 0) {
+        if (set_v4l2_ctrl(sfd, A7_V4L2_CID_EXPOSURE, cfg->exposure)) {
+            any_ok = true;
+        }
+    }
+    if (cfg->analogue_gain > 0) {
+        if (set_v4l2_ctrl(sfd, A7_V4L2_CID_ANALOGUE_GAIN, cfg->analogue_gain)) {
+            any_ok = true;
+        }
+    }
+
+    /* 3. Apply HFLIP / VFLIP from rk_cam_mirror_flip (Y09 = 3 => both 1) */
+    if (set_v4l2_ctrl(sfd, A7_V4L2_CID_HFLIP, (cfg->mirror_flip & 1u) ? 1 : 0)) {
+        any_ok = true;
+    }
+    if (set_v4l2_ctrl(sfd, A7_V4L2_CID_VFLIP, (cfg->mirror_flip & 2u) ? 1 : 0)) {
+        any_ok = true;
+    }
+
+    close(sfd);
+    return any_ok;
 }
 
 static bool open_device_node(a7_scanner_t *sc, const char *dev_path,
@@ -418,15 +497,18 @@ a7_scanner_t *a7_scanner_open(const a7_scanner_calib_t *cfg) {
         return NULL;
     }
     sc->fd = -1;
+    sc->calib = local;
 
     if (local.video_dev[0] != '\0' &&
         open_device_node(sc, local.video_dev, local.width, local.height)) {
+        (void)a7_scanner_apply_sensor_calib(&sc->calib);
         return sc;
     }
     unmap_buffers(sc);
 
     if (local.fallback_dev[0] != '\0' &&
         open_device_node(sc, local.fallback_dev, local.width, local.height)) {
+        (void)a7_scanner_apply_sensor_calib(&sc->calib);
         return sc;
     }
     unmap_buffers(sc);
@@ -474,6 +556,8 @@ bool a7_scanner_start(a7_scanner_t *sc) {
         return false;
     }
     sc->streaming = true;
+    /* Re-apply SC2356 exposure, gain, flip, and crop after STREAMON */
+    (void)a7_scanner_apply_sensor_calib(&sc->calib);
     return true;
 }
 
@@ -618,14 +702,16 @@ bool a7_scanner_capture_once(const char *pgm_path,
 
     bool ok = false;
     if (a7_scanner_start(sc)) {
-        /* Discard up to 2 warmup frames so sensor exposure settles */
+        /* Re-apply exposure/gain/flip after STREAMON (some Rockchip sensor drivers
+         * reset flip/expo registers on stream start) and discard warmup frames. */
+        (void)a7_scanner_apply_sensor_calib(&calib);
         a7_scanner_frame_t f;
-        for (int i = 0; i < 3; i++) {
+        for (int i = 0; i < 6; i++) {
             memset(&f, 0, sizeof(f));
             if (!a7_scanner_grab(sc, &f, timeout_ms)) {
                 break;
             }
-            if (i == 2) {
+            if (i == 5) {
                 ok = a7_scanner_save_pgm(&f, pgm_path);
                 if (ok) {
                     if (out_w) *out_w = f.width;

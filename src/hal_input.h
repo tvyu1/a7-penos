@@ -29,6 +29,8 @@ typedef enum {
     A7_KEY_SCAN_UP,
     A7_KEY_HEADPHONE_IN,
     A7_KEY_HEADPHONE_OUT,
+    A7_KEY_VOICE_DOWN,
+    A7_KEY_VOICE_UP,
 } a7_key_event_t;
 
 typedef void (*a7_gesture_cb_t)(a7_gesture_event_t ev, int32_t offset_y, void *ud);
@@ -41,7 +43,9 @@ lv_indev_t    *hal_input_create_lvgl_pointer(a7_input_t *in, lv_display_t *disp)
 
 void           hal_input_set_gesture_cb(a7_input_t *in, a7_gesture_cb_t cb, void *ud);
 void           hal_input_set_shade_state(a7_input_t *in, bool shade_open, bool modal_active);
+void           hal_input_set_voice_raw_mode(a7_input_t *in, bool raw);
 bool           hal_input_is_scan_pressed(const a7_input_t *in);
+bool           hal_input_is_voice_pressed(const a7_input_t *in);
 bool           hal_input_is_headphone_inserted(const a7_input_t *in);
 void           hal_input_get_mt_state(const a7_input_t *in, a7_mt_state_t *out);
 

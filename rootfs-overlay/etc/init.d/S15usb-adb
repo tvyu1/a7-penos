@@ -68,9 +68,13 @@ start_adbd_loop() {
 
     setsid /bin/sh -c '
         echo "$$" > /var/run/adbd-respawn.pid
+        echo -500 > /proc/$$/oom_score_adj 2>/dev/null || true
         while [ ! -f /tmp/adbd.stop ]; do
             if ! ps | grep -q "[ /]adbd$"; then
-                /usr/bin/adbd </dev/null >/dev/null 2>&1
+                /usr/bin/adbd </dev/null >/dev/null 2>&1 &
+                apid=$!
+                echo -500 > "/proc/$apid/oom_score_adj" 2>/dev/null || true
+                wait "$apid"
             fi
             sleep 1
         done

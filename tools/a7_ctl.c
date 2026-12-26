@@ -111,6 +111,10 @@ static void print_usage(void) {
         "  scan-capture [path] [led]     Grab one PGM frame (default /tmp/a7_scan.pgm)\n"
         "  page <home|sysmon|wifi|files|lab|system>\n"
         "  shade <open|close>            Open or close pull-down control shade\n"
+        "  app list                      List installed external/system apps\n"
+        "  app launch <id>               Launch an app by manifest id\n"
+        "  app kill                      Force-terminate current foreground app\n"
+        "  app reload                    Rescan apps and refresh Home cards\n"
         "  watch-events                  Stream real-time scan/key/headphone events\n"
         "  raw <json>                    Send raw JSON request\n");
 }
@@ -185,6 +189,21 @@ int main(int argc, char **argv) {
     } else if (strcmp(cmd, "shade") == 0 && argc >= 3) {
         int op = (strcmp(argv[2], "open") == 0 || strcmp(argv[2], "1") == 0) ? 1 : 0;
         snprintf(req, sizeof(req), "{\"cmd\":\"ui.shade\",\"open\":%d}", op);
+    } else if (strcmp(cmd, "app") == 0 && argc >= 3) {
+        if (strcmp(argv[2], "list") == 0) {
+            snprintf(req, sizeof(req), "{\"cmd\":\"app.list\"}");
+        } else if (strcmp(argv[2], "reload") == 0) {
+            snprintf(req, sizeof(req), "{\"cmd\":\"app.reload\"}");
+        } else if (strcmp(argv[2], "kill") == 0) {
+            snprintf(req, sizeof(req), "{\"cmd\":\"app.kill\"}");
+        } else if (strcmp(argv[2], "launch") == 0 && argc >= 4) {
+            char esc[96];
+            escape_json(argv[3], esc, sizeof(esc));
+            snprintf(req, sizeof(req), "{\"cmd\":\"app.launch\",\"id\":\"%s\"}", esc);
+        } else {
+            print_usage();
+            return 2;
+        }
     } else if (strcmp(cmd, "watch-events") == 0) {
         snprintf(req, sizeof(req), "{\"cmd\":\"events.subscribe\"}");
         watch = true;
