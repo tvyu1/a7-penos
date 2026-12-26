@@ -93,6 +93,8 @@ void      ui_files_on_show(void);
 void      ui_files_on_hide(void);
 bool      ui_files_on_back(void);
 void      ui_files_update(const a7_hw_state_t *hw, const a7_wifi_snapshot_t *wifi);
+bool      ui_files_get_audio_state(char *out_name, size_t sz, bool *out_playing);
+void      ui_files_stop_audio(void);
 
 lv_obj_t *ui_lab_create(lv_obj_t *parent, a7_ui_ctx_t *ctx);
 void      ui_lab_on_show(void);

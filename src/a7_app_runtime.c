@@ -6,6 +6,7 @@
 #include "sys_hw_parse.h"
 #include "ui/ui_anim.h"
 #include "ui/ui_back_ind.h"
+#include "ui/ui_control_center.h"
 #include "ui/ui_perf_overlay.h"
 #include "ui/ui_theme.h"
 #include "ui/ui_toast.h"
@@ -428,6 +429,7 @@ int a7_app_run(a7_app_t *app) {
 
         if (screen_on) {
             ui_perf_overlay_tick(now);
+            a7_cc_tick(now);
         }
 
         if (screen_on && app->cfg.idle_timeout_sec > 0 &&

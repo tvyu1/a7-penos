@@ -246,6 +246,23 @@ static void close_preview_modal(void) {
     sync_input_modal_state();
 }
 
+bool ui_files_get_audio_state(char *out_name, size_t sz, bool *out_playing) {
+    if (!s_audio_playing || s_audio_path[0] == '\0') {
+        if (out_playing) *out_playing = false;
+        return false;
+    }
+    const char *base = strrchr(s_audio_path, '/');
+    base = base ? (base + 1) : s_audio_path;
+    if (out_name && sz > 0) snprintf(out_name, sz, "%s", base);
+    if (out_playing) *out_playing = true;
+    return true;
+}
+
+void ui_files_stop_audio(void) {
+    stop_audio_playback();
+    sync_audio_btn_ui();
+}
+
 static void close_editor_modal(void) {
     if (s_editor_modal) {
         lv_obj_delete(s_editor_modal);
