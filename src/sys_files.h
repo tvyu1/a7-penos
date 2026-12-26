@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/types.h>
 #include <time.h>
 
 #define A7_FILES_MAX_ENTRIES 160
@@ -20,6 +21,7 @@ size_t a7_files_list(const char *dir_path, a7_file_entry_t *out, size_t cap);
 void   a7_files_parent_dir(const char *path, char *out, size_t out_sz);
 void   a7_files_join_path(const char *dir, const char *name, char *out, size_t out_sz);
 void   a7_files_format_size(uint64_t bytes, char *out, size_t out_sz);
+void   a7_files_format_mode(mode_t mode, char out[12]);
 
 /* Safety & classification helpers */
 bool   a7_files_is_deletable_path(const char *path);
@@ -35,6 +37,8 @@ bool   a7_files_is_text_name(const char *name);
 bool   a7_files_create_file(const char *dir_path, const char *name, char *out_path, size_t out_sz);
 bool   a7_files_create_dir(const char *dir_path, const char *name, char *out_path, size_t out_sz);
 bool   a7_files_rename(const char *old_path, const char *new_name, char *out_path, size_t out_sz);
+bool   a7_files_copy_file(const char *src_path, const char *dst_dir, char *out_path, size_t out_sz);
+bool   a7_files_move_path(const char *src_path, const char *dst_dir, char *out_path, size_t out_sz);
 bool   a7_files_delete(const char *path);
 
 size_t a7_files_read_text_preview(const char *path, char *out, size_t out_sz);

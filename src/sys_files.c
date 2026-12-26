@@ -125,6 +125,39 @@ void a7_files_format_size(uint64_t bytes, char *out, size_t out_sz) {
     }
 }
 
+static bool is_protected_userdata_path(const char *path) {
+    static const char *const k_prot[] = {
+        "/userdata/.activation",
+        "/userdata/axs_tp_fw_check_info",
+        "/userdata/cfg",
+        "/userdata/recovery",
+        "/userdata/DictPenData",
+    };
+    for (size_t i = 0; i < sizeof(k_prot) / sizeof(k_prot[0]); i++) {
+        size_t len = strlen(k_prot[i]);
+        if (strcmp(path, k_prot[i]) == 0 ||
+            (strncmp(path, k_prot[i], len) == 0 && path[len] == '/')) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void a7_files_format_mode(mode_t mode, char out[12]) {
+    if (!out) return;
+    out[0] = S_ISDIR(mode) ? 'd' : (S_ISLNK(mode) ? 'l' : '-');
+    out[1] = (mode & S_IRUSR) ? 'r' : '-';
+    out[2] = (mode & S_IWUSR) ? 'w' : '-';
+    out[3] = (mode & S_IXUSR) ? 'x' : '-';
+    out[4] = (mode & S_IRGRP) ? 'r' : '-';
+    out[5] = (mode & S_IWGRP) ? 'w' : '-';
+    out[6] = (mode & S_IXGRP) ? 'x' : '-';
+    out[7] = (mode & S_IROTH) ? 'r' : '-';
+    out[8] = (mode & S_IWOTH) ? 'w' : '-';
+    out[9] = (mode & S_IXOTH) ? 'x' : '-';
+    out[10] = '\0';
+}
+
 bool a7_files_is_deletable_path(const char *path) {
     if (!path || path[0] != '/') {
         return false;
@@ -136,8 +169,8 @@ bool a7_files_is_deletable_path(const char *path) {
     if (strncmp(path, "/userdisk/", 10) == 0 && path[10] != '\0') {
         return true;
     }
-    if (strncmp(path, "/userdata/a7os/", 15) == 0 && path[15] != '\0') {
-        return true;
+    if (strncmp(path, "/userdata/", 10) == 0 && path[10] != '\0') {
+        return !is_protected_userdata_path(path);
     }
     if (strncmp(path, "/tmp/", 5) == 0 && path[5] != '\0') {
         return true;
@@ -152,8 +185,8 @@ bool a7_files_is_writable_dir(const char *dir_path) {
     if (strcmp(dir_path, "/userdisk") == 0 || strncmp(dir_path, "/userdisk/", 10) == 0) {
         return true;
     }
-    if (strcmp(dir_path, "/userdata/a7os") == 0 || strncmp(dir_path, "/userdata/a7os/", 15) == 0) {
-        return true;
+    if (strcmp(dir_path, "/userdata") == 0 || strncmp(dir_path, "/userdata/", 10) == 0) {
+        return !is_protected_userdata_path(dir_path);
     }
     if (strcmp(dir_path, "/tmp") == 0 || strncmp(dir_path, "/tmp/", 5) == 0) {
         return true;
@@ -282,6 +315,142 @@ bool a7_files_rename(const char *old_path, const char *new_name, char *out_path,
         snprintf(out_path, out_sz, "%s", dst);
     }
     return true;
+}
+
+bool a7_files_copy_file(const char *src_path, const char *dst_dir, char *out_path, size_t out_sz) {
+    if (!src_path || src_path[0] != '/' || !a7_files_is_writable_dir(dst_dir)) {
+        return false;
+    }
+    struct stat st;
+    if (stat(src_path, &st) != 0 || !S_ISREG(st.st_mode)) {
+        return false;
+    }
+    const char *base = strrchr(src_path, '/');
+    base = base ? (base + 1) : src_path;
+    if (!a7_files_is_valid_name(base)) {
+        return false;
+    }
+
+    char dst[384];
+    a7_files_join_path(dst_dir, base, dst, sizeof(dst));
+    if (strcmp(src_path, dst) == 0 || access(dst, F_OK) == 0) {
+        /* Generate non-colliding copy name: stem_copy.ext or stem_copy2.ext */
+        const char *dot = strrchr(base, '.');
+        char stem[96];
+        const char *ext = "";
+        if (dot && dot != base) {
+            size_t slen = (size_t)(dot - base);
+            if (slen >= sizeof(stem)) slen = sizeof(stem) - 1;
+            memcpy(stem, base, slen);
+            stem[slen] = '\0';
+            ext = dot;
+        } else {
+            snprintf(stem, sizeof(stem), "%s", base);
+        }
+        bool found_slot = false;
+        for (int n = 1; n <= 99; n++) {
+            char cand[128];
+            if (n == 1) {
+                snprintf(cand, sizeof(cand), "%s_copy%s", stem, ext);
+            } else {
+                snprintf(cand, sizeof(cand), "%s_copy%d%s", stem, n, ext);
+            }
+            a7_files_join_path(dst_dir, cand, dst, sizeof(dst));
+            if (access(dst, F_OK) != 0) {
+                found_slot = true;
+                break;
+            }
+        }
+        if (!found_slot) {
+            return false;
+        }
+    }
+
+    if (!a7_files_is_deletable_path(dst)) {
+        return false;
+    }
+
+    int sfd = open(src_path, O_RDONLY | O_CLOEXEC);
+    if (sfd < 0) return false;
+    int dfd = open(dst, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, (st.st_mode & 0777) ? (st.st_mode & 0777) : 0644);
+    if (dfd < 0) {
+        close(sfd);
+        return false;
+    }
+
+    uint8_t buf[16384];
+    bool ok = true;
+    for (;;) {
+        ssize_t r = read(sfd, buf, sizeof(buf));
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            ok = false;
+            break;
+        }
+        if (r == 0) break;
+        size_t off = 0;
+        while (off < (size_t)r) {
+            ssize_t w = write(dfd, buf + off, (size_t)r - off);
+            if (w < 0) {
+                if (errno == EINTR) continue;
+                ok = false;
+                break;
+            }
+            off += (size_t)w;
+        }
+        if (!ok) break;
+    }
+
+    close(sfd);
+    if (ok) (void)fsync(dfd);
+    if (close(dfd) != 0) ok = false;
+    if (!ok) {
+        (void)unlink(dst);
+        return false;
+    }
+    if (out_path && out_sz > 0) {
+        snprintf(out_path, out_sz, "%s", dst);
+    }
+    return true;
+}
+
+bool a7_files_move_path(const char *src_path, const char *dst_dir, char *out_path, size_t out_sz) {
+    if (!a7_files_is_deletable_path(src_path) || !a7_files_is_writable_dir(dst_dir)) {
+        return false;
+    }
+    const char *base = strrchr(src_path, '/');
+    base = base ? (base + 1) : src_path;
+    if (!a7_files_is_valid_name(base)) {
+        return false;
+    }
+    char dst[384];
+    a7_files_join_path(dst_dir, base, dst, sizeof(dst));
+    if (!a7_files_is_deletable_path(dst)) {
+        return false;
+    }
+    if (strcmp(src_path, dst) == 0) {
+        if (out_path && out_sz > 0) snprintf(out_path, out_sz, "%s", dst);
+        return true;
+    }
+    if (access(dst, F_OK) == 0) {
+        return false; /* Prevent accidental overwrite */
+    }
+    if (rename(src_path, dst) == 0) {
+        if (out_path && out_sz > 0) snprintf(out_path, out_sz, "%s", dst);
+        return true;
+    }
+    if (errno == EXDEV) {
+        /* Cross-partition move for regular files: copy then unlink */
+        char copied[384];
+        if (a7_files_copy_file(src_path, dst_dir, copied, sizeof(copied))) {
+            if (unlink(src_path) == 0) {
+                if (out_path && out_sz > 0) snprintf(out_path, out_sz, "%s", copied);
+                return true;
+            }
+            (void)unlink(copied);
+        }
+    }
+    return false;
 }
 
 bool a7_files_delete(const char *path) {

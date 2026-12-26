@@ -714,7 +714,23 @@ static void test_v15_npu_back_overlay_and_files(void) {
     assert(a7_files_read_text_preview(fp1, rbuf, sizeof(rbuf)) == 11);
     assert(strcmp(rbuf, "line1\nhello") == 0);
     assert(a7_files_rename(fp1, "a7_ut_renamed.txt", fp2, sizeof(fp2)));
+    char fp3[256], fp4[256];
+    assert(a7_files_copy_file(fp2, "/tmp", fp3, sizeof(fp3)));
+    assert(strcmp(fp3, fp2) != 0);
+    assert(a7_files_create_dir("/tmp", "a7_ut_dir", fp4, sizeof(fp4)));
+    char fp5[256];
+    assert(a7_files_move_path(fp3, fp4, fp5, sizeof(fp5)));
+    assert(a7_files_delete(fp5));
+    assert(a7_files_delete(fp4));
     assert(a7_files_delete(fp2));
+
+    /* /userdata user files deletable, critical stock files protected */
+    assert(a7_files_is_deletable_path("/userdata/bili_cv_test.jpg"));
+    assert(!a7_files_is_deletable_path("/userdata/.activation"));
+    assert(!a7_files_is_deletable_path("/userdata/cfg/foo"));
+    char mstr[12];
+    a7_files_format_mode(0100755, mstr);
+    assert(strcmp(mstr, "-rwxr-xr-x") == 0);
 }
 
 int main(void) {
