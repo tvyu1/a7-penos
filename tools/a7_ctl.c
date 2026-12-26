@@ -111,6 +111,7 @@ static void print_usage(void) {
         "  scan-capture [path] [led]     Grab one PGM frame (default /tmp/a7_scan.pgm)\n"
         "  page <home|sysmon|wifi|files|lab|system>\n"
         "  shade <open|close>            Open or close pull-down control shade\n"
+        "  overlay [on|off|toggle]       Toggle global performance overlay\n"
         "  app list                      List installed external/system apps\n"
         "  app launch <id>               Launch an app by manifest id\n"
         "  app kill                      Force-terminate current foreground app\n"
@@ -189,6 +190,14 @@ int main(int argc, char **argv) {
     } else if (strcmp(cmd, "shade") == 0 && argc >= 3) {
         int op = (strcmp(argv[2], "open") == 0 || strcmp(argv[2], "1") == 0) ? 1 : 0;
         snprintf(req, sizeof(req), "{\"cmd\":\"ui.shade\",\"open\":%d}", op);
+    } else if (strcmp(cmd, "overlay") == 0) {
+        if (argc >= 3 && (strcmp(argv[2], "on") == 0 || strcmp(argv[2], "1") == 0)) {
+            snprintf(req, sizeof(req), "{\"cmd\":\"ui.overlay\",\"val\":1}");
+        } else if (argc >= 3 && (strcmp(argv[2], "off") == 0 || strcmp(argv[2], "0") == 0)) {
+            snprintf(req, sizeof(req), "{\"cmd\":\"ui.overlay\",\"val\":0}");
+        } else {
+            snprintf(req, sizeof(req), "{\"cmd\":\"ui.overlay\"}");
+        }
     } else if (strcmp(cmd, "app") == 0 && argc >= 3) {
         if (strcmp(argv[2], "list") == 0) {
             snprintf(req, sizeof(req), "{\"cmd\":\"app.list\"}");

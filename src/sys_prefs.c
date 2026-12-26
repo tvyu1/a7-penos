@@ -62,6 +62,9 @@ void a7_prefs_defaults(a7_prefs_t *out) {
     out->anim_enabled = true;
     out->scan_led_default = 40;
     out->last_brightness = 128;
+    out->perf_overlay_enabled = false;
+    out->perf_overlay_x = 227;
+    out->perf_overlay_y = 126;
 }
 
 static int clamp_i(int v, int lo, int hi) {
@@ -115,6 +118,15 @@ bool a7_prefs_parse(const char *text, a7_prefs_t *out) {
                     } else if (klen == 15 && memcmp(p, "last_brightness", 15) == 0) {
                         out->last_brightness = clamp_i((int)val, 10, 255);
                         parsed_any = true;
+                    } else if (klen == 20 && memcmp(p, "perf_overlay_enabled", 20) == 0) {
+                        out->perf_overlay_enabled = (val != 0);
+                        parsed_any = true;
+                    } else if (klen == 14 && memcmp(p, "perf_overlay_x", 14) == 0) {
+                        out->perf_overlay_x = clamp_i((int)val, 0, 639);
+                        parsed_any = true;
+                    } else if (klen == 14 && memcmp(p, "perf_overlay_y", 14) == 0) {
+                        out->perf_overlay_y = clamp_i((int)val, 0, 171);
+                        parsed_any = true;
                     }
                 }
             }
@@ -134,11 +146,17 @@ int a7_prefs_format(const a7_prefs_t *prefs, char *buf, size_t buf_sz) {
                      "idle_timeout_sec=%d\n"
                      "anim_enabled=%d\n"
                      "scan_led_default=%d\n"
-                     "last_brightness=%d\n",
+                     "last_brightness=%d\n"
+                     "perf_overlay_enabled=%d\n"
+                     "perf_overlay_x=%d\n"
+                     "perf_overlay_y=%d\n",
                      prefs->idle_timeout_sec,
                      prefs->anim_enabled ? 1 : 0,
                      clamp_i(prefs->scan_led_default, 0, 255),
-                     clamp_i(prefs->last_brightness, 10, 255));
+                     clamp_i(prefs->last_brightness, 10, 255),
+                     prefs->perf_overlay_enabled ? 1 : 0,
+                     clamp_i(prefs->perf_overlay_x, 0, 639),
+                     clamp_i(prefs->perf_overlay_y, 0, 171));
     if (n < 0 || (size_t)n >= buf_sz) {
         return -1;
     }

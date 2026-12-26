@@ -1,10 +1,23 @@
 #include "sys_files.h"
 
 #include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
+
+#ifdef LV_CONF_INCLUDE_SIMPLE
+#include "lvgl/lvgl.h"
+#if defined(LV_USE_LODEPNG) && LV_USE_LODEPNG
+#include "lvgl/src/libs/lodepng/lodepng.h"
+#endif
+#if defined(LV_USE_TJPGD) && LV_USE_TJPGD
+#include "lvgl/src/libs/tjpgd/tjpgd.h"
+#endif
+#endif
 
 static int ascii_lower(unsigned char c) {
     return (c >= 'A' && c <= 'Z') ? (int)(c + ('a' - 'A')) : (int)c;
@@ -119,7 +132,7 @@ bool a7_files_is_deletable_path(const char *path) {
     if (strstr(path, "..") != NULL) {
         return false;
     }
-    /* Restrict in-UI deletion strictly to safe writable user directories */
+    /* Restrict in-UI deletion/modification strictly to safe writable user directories */
     if (strncmp(path, "/userdisk/", 10) == 0 && path[10] != '\0') {
         return true;
     }
@@ -130,6 +143,43 @@ bool a7_files_is_deletable_path(const char *path) {
         return true;
     }
     return false;
+}
+
+bool a7_files_is_writable_dir(const char *dir_path) {
+    if (!dir_path || dir_path[0] != '/' || strstr(dir_path, "..") != NULL) {
+        return false;
+    }
+    if (strcmp(dir_path, "/userdisk") == 0 || strncmp(dir_path, "/userdisk/", 10) == 0) {
+        return true;
+    }
+    if (strcmp(dir_path, "/userdata/a7os") == 0 || strncmp(dir_path, "/userdata/a7os/", 15) == 0) {
+        return true;
+    }
+    if (strcmp(dir_path, "/tmp") == 0 || strncmp(dir_path, "/tmp/", 5) == 0) {
+        return true;
+    }
+    return false;
+}
+
+bool a7_files_is_valid_name(const char *name) {
+    if (!name || name[0] == '\0') {
+        return false;
+    }
+    if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
+        return false;
+    }
+    size_t len = 0;
+    for (const char *p = name; *p != '\0'; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c == '/' || c < 0x20u || c == 0x7Fu) {
+            return false;
+        }
+        len++;
+        if (len >= 120u) {
+            return false;
+        }
+    }
+    return true;
 }
 
 static bool has_ext_icase(const char *name, const char *ext) {
@@ -144,6 +194,18 @@ bool a7_files_is_pnm_name(const char *name) {
     return has_ext_icase(name, ".ppm") || has_ext_icase(name, ".pgm");
 }
 
+bool a7_files_is_image_name(const char *name) {
+    return a7_files_is_pnm_name(name) ||
+           has_ext_icase(name, ".bmp") ||
+           has_ext_icase(name, ".png") ||
+           has_ext_icase(name, ".jpg") ||
+           has_ext_icase(name, ".jpeg");
+}
+
+bool a7_files_is_audio_name(const char *name) {
+    return has_ext_icase(name, ".wav");
+}
+
 bool a7_files_is_text_name(const char *name) {
     static const char *const exts[] = {
         ".txt", ".log", ".conf", ".cfg", ".ini", ".json",
@@ -155,6 +217,85 @@ bool a7_files_is_text_name(const char *name) {
         }
     }
     return false;
+}
+
+bool a7_files_create_file(const char *dir_path, const char *name, char *out_path, size_t out_sz) {
+    if (!a7_files_is_writable_dir(dir_path) || !a7_files_is_valid_name(name)) {
+        return false;
+    }
+    char full[384];
+    a7_files_join_path(dir_path, name, full, sizeof(full));
+    if (!a7_files_is_deletable_path(full)) {
+        return false;
+    }
+    int fd = open(full, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+    if (fd < 0) {
+        return false;
+    }
+    close(fd);
+    if (out_path && out_sz > 0) {
+        snprintf(out_path, out_sz, "%s", full);
+    }
+    return true;
+}
+
+bool a7_files_create_dir(const char *dir_path, const char *name, char *out_path, size_t out_sz) {
+    if (!a7_files_is_writable_dir(dir_path) || !a7_files_is_valid_name(name)) {
+        return false;
+    }
+    char full[384];
+    a7_files_join_path(dir_path, name, full, sizeof(full));
+    if (!a7_files_is_deletable_path(full)) {
+        return false;
+    }
+    if (mkdir(full, 0755) != 0) {
+        return false;
+    }
+    if (out_path && out_sz > 0) {
+        snprintf(out_path, out_sz, "%s", full);
+    }
+    return true;
+}
+
+bool a7_files_rename(const char *old_path, const char *new_name, char *out_path, size_t out_sz) {
+    if (!a7_files_is_deletable_path(old_path) || !a7_files_is_valid_name(new_name)) {
+        return false;
+    }
+    char parent[320];
+    a7_files_parent_dir(old_path, parent, sizeof(parent));
+    char dst[384];
+    a7_files_join_path(parent, new_name, dst, sizeof(dst));
+    if (!a7_files_is_deletable_path(dst)) {
+        return false;
+    }
+    if (strcmp(old_path, dst) == 0) {
+        if (out_path && out_sz > 0) snprintf(out_path, out_sz, "%s", dst);
+        return true;
+    }
+    if (access(dst, F_OK) == 0) {
+        return false; /* Prevent accidental overwrite */
+    }
+    if (rename(old_path, dst) != 0) {
+        return false;
+    }
+    if (out_path && out_sz > 0) {
+        snprintf(out_path, out_sz, "%s", dst);
+    }
+    return true;
+}
+
+bool a7_files_delete(const char *path) {
+    if (!a7_files_is_deletable_path(path)) {
+        return false;
+    }
+    struct stat st;
+    if (lstat(path, &st) != 0) {
+        return false;
+    }
+    if (S_ISDIR(st.st_mode)) {
+        return rmdir(path) == 0;
+    }
+    return unlink(path) == 0;
 }
 
 size_t a7_files_list(const char *dir_path, a7_file_entry_t *out, size_t cap) {
@@ -234,6 +375,103 @@ size_t a7_files_read_text_preview(const char *path, char *out, size_t out_sz) {
     return w;
 }
 
+bool a7_files_write_text(const char *path, const char *text, size_t len) {
+    if (!a7_files_is_deletable_path(path) || (!text && len > 0)) {
+        return false;
+    }
+    char tmp[400];
+    int tn = snprintf(tmp, sizeof(tmp), "%s.a7tmp", path);
+    if (tn <= 0 || (size_t)tn >= sizeof(tmp)) {
+        return false;
+    }
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) {
+        return false;
+    }
+    size_t written = 0;
+    while (written < len) {
+        ssize_t w = write(fd, text + written, len - written);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            (void)unlink(tmp);
+            return false;
+        }
+        written += (size_t)w;
+    }
+    (void)fsync(fd);
+    if (close(fd) != 0) {
+        (void)unlink(tmp);
+        return false;
+    }
+    if (rename(tmp, path) != 0) {
+        (void)unlink(tmp);
+        return false;
+    }
+    return true;
+}
+
+/* ---------------- Image Thumbnail Decoders (PNM, BMP, PNG, JPEG) ---------------- */
+
+static uint16_t pack_rgb565(uint8_t r, uint8_t g, uint8_t b) {
+    return (uint16_t)(((uint16_t)(r & 0xF8u) << 8) |
+                      ((uint16_t)(g & 0xFCu) << 3) |
+                      ((uint16_t)(b >> 3)));
+}
+
+static void fill_thumb_bg(uint16_t *dst_rgb565, int dst_w, int dst_h) {
+    uint16_t bg = pack_rgb565(0x12, 0x12, 0x14);
+    for (int i = 0; i < dst_w * dst_h; i++) {
+        dst_rgb565[i] = bg;
+    }
+}
+
+static void compute_aspect_fit(int sw, int sh, int dst_w, int dst_h,
+                               int *out_dw, int *out_dh, int *out_ox, int *out_oy) {
+    int draw_w = dst_w;
+    int draw_h = (int)(((int64_t)sh * dst_w) / sw);
+    if (draw_h > dst_h) {
+        draw_h = dst_h;
+        draw_w = (int)(((int64_t)sw * dst_h) / sh);
+    }
+    if (draw_w < 1) draw_w = 1;
+    if (draw_h < 1) draw_h = 1;
+    *out_dw = draw_w;
+    *out_dh = draw_h;
+    *out_ox = (dst_w - draw_w) / 2;
+    *out_oy = (dst_h - draw_h) / 2;
+}
+
+static void blit_packed_to_thumb(const uint8_t *raw, int sw, int sh, int bpp,
+                                 bool bgr_order, bool flip_y,
+                                 uint16_t *dst_rgb565, int dst_w, int dst_h) {
+    fill_thumb_bg(dst_rgb565, dst_w, dst_h);
+    int draw_w, draw_h, off_x, off_y;
+    compute_aspect_fit(sw, sh, dst_w, dst_h, &draw_w, &draw_h, &off_x, &off_y);
+
+    for (int dy = 0; dy < draw_h; dy++) {
+        int sy = (int)(((int64_t)dy * sh) / draw_h);
+        if (sy >= sh) sy = sh - 1;
+        int src_row_idx = flip_y ? (sh - 1 - sy) : sy;
+        uint16_t *drow = dst_rgb565 + (size_t)(off_y + dy) * (size_t)dst_w + (size_t)off_x;
+        const uint8_t *srow = raw + (size_t)src_row_idx * (size_t)sw * (size_t)bpp;
+        for (int dx = 0; dx < draw_w; dx++) {
+            int sx = (int)(((int64_t)dx * sw) / draw_w);
+            if (sx >= sw) sx = sw - 1;
+            if (bpp == 1) {
+                uint8_t yv = srow[sx];
+                drow[dx] = pack_rgb565(yv, yv, yv);
+            } else {
+                const uint8_t *p = srow + (size_t)sx * (size_t)bpp;
+                uint8_t r = bgr_order ? p[2] : p[0];
+                uint8_t g = p[1];
+                uint8_t b = bgr_order ? p[0] : p[2];
+                drow[dx] = pack_rgb565(r, g, b);
+            }
+        }
+    }
+}
+
 static bool pnm_next_token(FILE *fp, char *tok, size_t tok_sz) {
     int c;
     for (;;) {
@@ -258,12 +496,6 @@ static bool pnm_next_token(FILE *fp, char *tok, size_t tok_sz) {
     }
     tok[len] = '\0';
     return len > 0;
-}
-
-static uint16_t pack_rgb565(uint8_t r, uint8_t g, uint8_t b) {
-    return (uint16_t)(((uint16_t)(r & 0xF8u) << 8) |
-                      ((uint16_t)(g & 0xFCu) << 3) |
-                      ((uint16_t)(b >> 3)));
 }
 
 bool a7_files_load_pnm_thumb(const char *path,
@@ -318,44 +550,242 @@ bool a7_files_load_pnm_thumb(const char *path,
         return false;
     }
 
-    /* Dark surface background (#121214 -> RGB565 0x1082) */
-    uint16_t bg = pack_rgb565(0x12, 0x12, 0x14);
-    for (int i = 0; i < dst_w * dst_h; i++) {
-        dst_rgb565[i] = bg;
-    }
-
-    /* Aspect-preserving fit inside dst_w x dst_h */
-    int draw_w = dst_w;
-    int draw_h = (int)(((int64_t)sh * dst_w) / sw);
-    if (draw_h > dst_h) {
-        draw_h = dst_h;
-        draw_w = (int)(((int64_t)sw * dst_h) / sh);
-    }
-    if (draw_w < 1) draw_w = 1;
-    if (draw_h < 1) draw_h = 1;
-    int off_x = (dst_w - draw_w) / 2;
-    int off_y = (dst_h - draw_h) / 2;
-
-    for (int dy = 0; dy < draw_h; dy++) {
-        int sy = (int)(((int64_t)dy * sh) / draw_h);
-        if (sy >= sh) sy = sh - 1;
-        uint16_t *drow = dst_rgb565 + (size_t)(off_y + dy) * (size_t)dst_w + (size_t)off_x;
-        const uint8_t *srow = raw + (size_t)sy * (size_t)sw * (size_t)bpp;
-        for (int dx = 0; dx < draw_w; dx++) {
-            int sx = (int)(((int64_t)dx * sw) / draw_w);
-            if (sx >= sw) sx = sw - 1;
-            if (bpp == 1) {
-                uint8_t yv = srow[sx];
-                drow[dx] = pack_rgb565(yv, yv, yv);
-            } else {
-                const uint8_t *p = srow + (size_t)sx * 3u;
-                drow[dx] = pack_rgb565(p[0], p[1], p[2]);
-            }
-        }
-    }
-
+    blit_packed_to_thumb(raw, sw, sh, bpp, false, false, dst_rgb565, dst_w, dst_h);
     free(raw);
     if (out_src_w) *out_src_w = sw;
     if (out_src_h) *out_src_h = sh;
     return true;
+}
+
+static uint16_t bmp_le16(const uint8_t *p) {
+    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+
+static uint32_t bmp_le32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static bool load_bmp_thumb(const char *path,
+                           uint16_t *dst_rgb565, int dst_w, int dst_h,
+                           int *out_src_w, int *out_src_h) {
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return false;
+    uint8_t hdr[54];
+    if (fread(hdr, 1, sizeof(hdr), fp) != sizeof(hdr) || hdr[0] != 'B' || hdr[1] != 'M') {
+        fclose(fp);
+        return false;
+    }
+    uint32_t data_off = bmp_le32(hdr + 10);
+    int32_t w = (int32_t)bmp_le32(hdr + 18);
+    int32_t h_raw = (int32_t)bmp_le32(hdr + 22);
+    uint16_t bpp_bits = bmp_le16(hdr + 28);
+    uint32_t comp = bmp_le32(hdr + 30);
+    bool bottom_up = (h_raw > 0);
+    int32_t h = bottom_up ? h_raw : -h_raw;
+
+    if (w <= 0 || h <= 0 || w > 2048 || h > 2048 ||
+        (bpp_bits != 24 && bpp_bits != 32) || comp != 0) {
+        fclose(fp);
+        return false;
+    }
+
+    int bpp = bpp_bits / 8;
+    size_t row_stride = ((size_t)w * (size_t)bpp + 3u) & ~3u;
+    uint8_t *row = (uint8_t *)malloc(row_stride);
+    uint8_t *raw = (uint8_t *)malloc((size_t)w * (size_t)h * (size_t)bpp);
+    if (!row || !raw) {
+        free(row);
+        free(raw);
+        fclose(fp);
+        return false;
+    }
+
+    if (fseek(fp, (long)data_off, SEEK_SET) != 0) {
+        free(row);
+        free(raw);
+        fclose(fp);
+        return false;
+    }
+
+    for (int32_t y = 0; y < h; y++) {
+        if (fread(row, 1, row_stride, fp) != row_stride) {
+            free(row);
+            free(raw);
+            fclose(fp);
+            return false;
+        }
+        memcpy(raw + (size_t)y * (size_t)w * (size_t)bpp, row, (size_t)w * (size_t)bpp);
+    }
+    free(row);
+    fclose(fp);
+
+    blit_packed_to_thumb(raw, (int)w, (int)h, bpp, true, bottom_up, dst_rgb565, dst_w, dst_h);
+    free(raw);
+    if (out_src_w) *out_src_w = (int)w;
+    if (out_src_h) *out_src_h = (int)h;
+    return true;
+}
+
+#if defined(LV_CONF_INCLUDE_SIMPLE) && defined(LV_USE_LODEPNG) && LV_USE_LODEPNG
+static bool load_png_thumb(const char *path,
+                           uint16_t *dst_rgb565, int dst_w, int dst_h,
+                           int *out_src_w, int *out_src_h) {
+    struct stat st;
+    if (stat(path, &st) != 0 || st.st_size <= 0 || st.st_size > 2 * 1024 * 1024) {
+        return false;
+    }
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return false;
+    size_t sz = (size_t)st.st_size;
+    uint8_t *fbuf = (uint8_t *)malloc(sz);
+    if (!fbuf) {
+        fclose(fp);
+        return false;
+    }
+    size_t got = fread(fbuf, 1, sz, fp);
+    fclose(fp);
+    if (got != sz) {
+        free(fbuf);
+        return false;
+    }
+
+    unsigned pw = 0, ph = 0;
+    lv_draw_buf_t *decoded = NULL;
+    unsigned err = lodepng_decode32((unsigned char **)&decoded, &pw, &ph, fbuf, sz);
+    free(fbuf);
+    if (err != 0 || !decoded || pw == 0 || ph == 0) {
+        if (decoded) lv_draw_buf_destroy(decoded);
+        return false;
+    }
+
+    blit_packed_to_thumb(decoded->data, (int)pw, (int)ph, 4, false, false,
+                         dst_rgb565, dst_w, dst_h);
+    lv_draw_buf_destroy(decoded);
+    if (out_src_w) *out_src_w = (int)pw;
+    if (out_src_h) *out_src_h = (int)ph;
+    return true;
+}
+#endif
+
+#if defined(LV_CONF_INCLUDE_SIMPLE) && defined(LV_USE_TJPGD) && LV_USE_TJPGD
+typedef struct {
+    FILE     *fp;
+    uint16_t *dst;
+    int       dst_w;
+    int       dst_h;
+    int       src_w;
+    int       src_h;
+    int       draw_w;
+    int       draw_h;
+    int       off_x;
+    int       off_y;
+} jpg_stream_ctx_t;
+
+static size_t jpg_in_cb(JDEC *jd, uint8_t *buff, size_t nbyte) {
+    jpg_stream_ctx_t *ctx = (jpg_stream_ctx_t *)jd->device;
+    if (buff) {
+        return fread(buff, 1, nbyte, ctx->fp);
+    }
+    return (fseek(ctx->fp, (long)nbyte, SEEK_CUR) == 0) ? nbyte : 0;
+}
+
+static int jpg_out_cb(JDEC *jd, void *bitmap, JRECT *rect) {
+    jpg_stream_ctx_t *ctx = (jpg_stream_ctx_t *)jd->device;
+    const uint8_t *src = (const uint8_t *)bitmap;
+    int bw = (int)rect->right - (int)rect->left + 1;
+
+    int dy0 = (int)(((int64_t)rect->top * ctx->draw_h) / ctx->src_h);
+    int dy1 = (int)(((int64_t)(rect->bottom + 1) * ctx->draw_h + ctx->src_h - 1) / ctx->src_h);
+    if (dy0 < 0) dy0 = 0;
+    if (dy1 > ctx->draw_h) dy1 = ctx->draw_h;
+
+    int dx0 = (int)(((int64_t)rect->left * ctx->draw_w) / ctx->src_w);
+    int dx1 = (int)(((int64_t)(rect->right + 1) * ctx->draw_w + ctx->src_w - 1) / ctx->src_w);
+    if (dx0 < 0) dx0 = 0;
+    if (dx1 > ctx->draw_w) dx1 = ctx->draw_w;
+
+    for (int dy = dy0; dy < dy1; dy++) {
+        int sy = (int)(((int64_t)dy * ctx->src_h) / ctx->draw_h);
+        if (sy < (int)rect->top || sy > (int)rect->bottom) continue;
+        int ly = sy - (int)rect->top;
+        uint16_t *drow = ctx->dst + (size_t)(ctx->off_y + dy) * (size_t)ctx->dst_w + (size_t)ctx->off_x;
+        for (int dx = dx0; dx < dx1; dx++) {
+            int sx = (int)(((int64_t)dx * ctx->src_w) / ctx->draw_w);
+            if (sx < (int)rect->left || sx > (int)rect->right) continue;
+            int lx = sx - (int)rect->left;
+            const uint8_t *p = src + ((size_t)ly * (size_t)bw + (size_t)lx) * 3u;
+            drow[dx] = pack_rgb565(p[0], p[1], p[2]);
+        }
+    }
+    return 1;
+}
+
+static bool load_jpg_thumb(const char *path,
+                           uint16_t *dst_rgb565, int dst_w, int dst_h,
+                           int *out_src_w, int *out_src_h) {
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return false;
+
+    void *work = malloc(8192);
+    if (!work) {
+        fclose(fp);
+        return false;
+    }
+
+    jpg_stream_ctx_t ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.fp = fp;
+    ctx.dst = dst_rgb565;
+    ctx.dst_w = dst_w;
+    ctx.dst_h = dst_h;
+
+    JDEC jdec;
+    if (jd_prepare(&jdec, jpg_in_cb, work, 8192, &ctx) != JDR_OK ||
+        jdec.width == 0 || jdec.height == 0) {
+        free(work);
+        fclose(fp);
+        return false;
+    }
+
+    ctx.src_w = (int)jdec.width;
+    ctx.src_h = (int)jdec.height;
+    fill_thumb_bg(dst_rgb565, dst_w, dst_h);
+    compute_aspect_fit(ctx.src_w, ctx.src_h, dst_w, dst_h,
+                       &ctx.draw_w, &ctx.draw_h, &ctx.off_x, &ctx.off_y);
+
+    bool ok = (jd_decomp(&jdec, jpg_out_cb, 0) == JDR_OK);
+    free(work);
+    fclose(fp);
+    if (ok) {
+        if (out_src_w) *out_src_w = ctx.src_w;
+        if (out_src_h) *out_src_h = ctx.src_h;
+    }
+    return ok;
+}
+#endif
+
+bool a7_files_load_image_thumb(const char *path,
+                               uint16_t *dst_rgb565, int dst_w, int dst_h,
+                               int *out_src_w, int *out_src_h) {
+    if (!path || !dst_rgb565 || dst_w <= 0 || dst_h <= 0) {
+        return false;
+    }
+    if (a7_files_is_pnm_name(path)) {
+        return a7_files_load_pnm_thumb(path, dst_rgb565, dst_w, dst_h, out_src_w, out_src_h);
+    }
+    if (has_ext_icase(path, ".bmp")) {
+        return load_bmp_thumb(path, dst_rgb565, dst_w, dst_h, out_src_w, out_src_h);
+    }
+#if defined(LV_CONF_INCLUDE_SIMPLE) && defined(LV_USE_LODEPNG) && LV_USE_LODEPNG
+    if (has_ext_icase(path, ".png")) {
+        return load_png_thumb(path, dst_rgb565, dst_w, dst_h, out_src_w, out_src_h);
+    }
+#endif
+#if defined(LV_CONF_INCLUDE_SIMPLE) && defined(LV_USE_TJPGD) && LV_USE_TJPGD
+    if (has_ext_icase(path, ".jpg") || has_ext_icase(path, ".jpeg")) {
+        return load_jpg_thumb(path, dst_rgb565, dst_w, dst_h, out_src_w, out_src_h);
+    }
+#endif
+    return false;
 }

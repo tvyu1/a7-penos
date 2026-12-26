@@ -3,7 +3,10 @@
 #include "a7_app_shade.h"
 #include "hal_display.h"
 #include "hal_input.h"
+#include "sys_hw_parse.h"
 #include "ui/ui_anim.h"
+#include "ui/ui_back_ind.h"
+#include "ui/ui_perf_overlay.h"
 #include "ui/ui_theme.h"
 #include "ui/ui_toast.h"
 
@@ -54,17 +57,37 @@ static void on_sig_crash(int sig) {
     _exit(128 + sig);
 }
 
-static void on_app_gesture(a7_gesture_event_t ev, int32_t offset_y, void *ud) {
-    (void)ud;
+static void on_app_gesture(a7_gesture_event_t ev, int32_t offset, void *ud) {
+    a7_app_t *app = (a7_app_t *)ud;
     switch (ev) {
     case A7_GESTURE_SHADE_DRAG:
-        a7_app_shade_set_drag_y(offset_y);
+        a7_app_shade_set_drag_y(offset);
         break;
     case A7_GESTURE_SHADE_OPEN:
         a7_app_shade_open(true);
         break;
     case A7_GESTURE_SHADE_CLOSE:
         a7_app_shade_close(true);
+        break;
+    case A7_GESTURE_BACK_DRAG: {
+        bool from_right = false;
+        int32_t by = UI_H / 2;
+        if (app && app->input) {
+            hal_input_get_gesture_back(app->input, &from_right, &by);
+        }
+        ui_back_ind_update(from_right, by, offset, offset >= A7_BACK_COMMIT_DX);
+        break;
+    }
+    case A7_GESTURE_BACK_CANCEL:
+        ui_back_ind_hide();
+        break;
+    case A7_GESTURE_BACK_COMMIT:
+        ui_back_ind_hide();
+        if (a7_app_shade_is_open()) {
+            a7_app_shade_close(true);
+        } else {
+            a7_app_quit(app);
+        }
         break;
     default:
         break;
@@ -117,6 +140,21 @@ static void write_bl(int v) {
     int n = snprintf(buf, sizeof(buf), "%d\n", v);
     if (n > 0) (void)write(fd, buf, (size_t)n);
     close(fd);
+}
+
+static bool detect_stage2_slot_b(void) {
+    int fd = open("/proc/cmdline", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return true;
+    char buf[1024];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return true;
+    buf[n] = '\0';
+    char slot = '?';
+    if (a7_parse_cmdline_slot(buf, &slot)) {
+        return slot == 'b';
+    }
+    return true;
 }
 
 static void on_back_clicked(lv_event_t *e) {
@@ -267,7 +305,12 @@ a7_app_t *a7_app_init(const a7_app_config_t *cfg) {
     lv_obj_set_style_bg_opa(app->content, LV_OPA_COVER, 0);
 
     a7_app_shade_init(scr, app->disp, app->input, on_shade_exit_home, app);
+    ui_perf_overlay_init(lv_layer_top(), app->input, detect_stage2_slot_b());
+    ui_back_ind_init(lv_layer_top());
     ui_toast_init(lv_layer_top());
+    if (app->input) {
+        hal_input_set_back_enabled(app->input, true);
+    }
     app->running = true;
     return app;
 }
@@ -383,6 +426,10 @@ int a7_app_run(a7_app_t *app) {
             app->cfg.on_tick(app, now, app->cfg.user_data);
         }
 
+        if (screen_on) {
+            ui_perf_overlay_tick(now);
+        }
+
         if (screen_on && app->cfg.idle_timeout_sec > 0 &&
             now >= last_activity &&
             (now - last_activity) >= (uint64_t)app->cfg.idle_timeout_sec * 1000ULL) {
@@ -409,6 +456,8 @@ int a7_app_run(a7_app_t *app) {
 
 void a7_app_deinit(a7_app_t *app) {
     if (!app) return;
+    ui_back_ind_deinit();
+    ui_perf_overlay_deinit();
     a7_app_shade_deinit();
     ui_toast_deinit();
     if (app->input) {

@@ -1,5 +1,7 @@
 #include "ui/ui_manager.h"
 #include "ui/ui_anim.h"
+#include "ui/ui_back_ind.h"
+#include "ui/ui_perf_overlay.h"
 #include "ui/ui_shade.h"
 #include "ui/ui_theme.h"
 #include "ui/ui_toast.h"
@@ -420,13 +422,20 @@ void ui_manager_init(a7_ui_ctx_t *ctx,
     }
 
     ui_shade_init(scr, ctx);
+    ui_perf_overlay_init(lv_layer_top(), ctx ? ctx->input : NULL, sys_hw_is_stage2());
+    ui_back_ind_init(lv_layer_top());
     ui_toast_init(lv_layer_top());
+    if (ctx && ctx->input) {
+        hal_input_set_back_enabled(ctx->input, false); /* Home: allow free horizontal scroll */
+    }
 }
 
 void ui_manager_deinit(void) {
     ui_files_on_hide();
     ui_lab_on_hide();
     ui_manager_close_modal();
+    ui_back_ind_deinit();
+    ui_perf_overlay_deinit();
     ui_shade_deinit();
     ui_toast_deinit();
     lv_obj_t *scr = lv_screen_active();
@@ -529,6 +538,9 @@ void ui_manager_show_page(ui_page_id_t page) {
         } else {
             lv_obj_remove_flag(s_back_btn, LV_OBJ_FLAG_HIDDEN);
         }
+    }
+    if (s_ctx && s_ctx->input) {
+        hal_input_set_back_enabled(s_ctx->input, page != UI_PAGE_HOME);
     }
 
     if (page == UI_PAGE_WIFI) {
@@ -732,16 +744,54 @@ void ui_manager_show_power_menu(void) {
     ui_anim_modal_in(s_modal_backdrop, card);
 }
 
-void ui_manager_on_gesture(a7_gesture_event_t ev, int32_t offset_y) {
+void ui_manager_on_back(void) {
+    if (!s_ctx) {
+        return;
+    }
+    if (ui_manager_has_modal()) {
+        ui_manager_close_modal();
+        return;
+    }
+    if (ui_shade_is_open()) {
+        ui_shade_close(true);
+        return;
+    }
+    if (s_ctx->active_page == UI_PAGE_FILES) {
+        if (ui_files_on_back()) {
+            return;
+        }
+    }
+    if (s_ctx->active_page != UI_PAGE_HOME) {
+        ui_manager_show_page(UI_PAGE_HOME);
+    }
+}
+
+void ui_manager_on_gesture(a7_gesture_event_t ev, int32_t offset) {
     switch (ev) {
     case A7_GESTURE_SHADE_DRAG:
-        ui_shade_set_drag_y(offset_y);
+        ui_shade_set_drag_y(offset);
         break;
     case A7_GESTURE_SHADE_OPEN:
         ui_shade_open(true);
         break;
     case A7_GESTURE_SHADE_CLOSE:
         ui_shade_close(true);
+        break;
+    case A7_GESTURE_BACK_DRAG: {
+        bool from_right = false;
+        int32_t by = UI_H / 2;
+        if (s_ctx && s_ctx->input) {
+            hal_input_get_gesture_back(s_ctx->input, &from_right, &by);
+        }
+        ui_back_ind_update(from_right, by, offset, offset >= A7_BACK_COMMIT_DX);
+        break;
+    }
+    case A7_GESTURE_BACK_CANCEL:
+        ui_back_ind_hide();
+        break;
+    case A7_GESTURE_BACK_COMMIT:
+        ui_back_ind_hide();
+        ui_manager_on_back();
         break;
     default:
         break;

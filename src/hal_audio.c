@@ -513,7 +513,60 @@ bool a7_audio_record_wav(const char *wav_path, int duration_ms, int sample_rate)
     return a7_audio_rec_stop(rec, NULL);
 }
 
-bool a7_audio_play_wav(const char *wav_path) {
+bool a7_audio_probe_wav(const char *wav_path, a7_wav_info_t *out) {
+    if (!wav_path || wav_path[0] == '\0' || !out) {
+        return false;
+    }
+    memset(out, 0, sizeof(*out));
+    FILE *fp = fopen(wav_path, "rb");
+    if (!fp) {
+        return false;
+    }
+    uint8_t riff[12];
+    if (fread(riff, 1, sizeof(riff), fp) != sizeof(riff) ||
+        memcmp(riff, "RIFF", 4) != 0 || memcmp(riff + 8, "WAVE", 4) != 0) {
+        fclose(fp);
+        return false;
+    }
+    bool have_fmt = false, have_data = false;
+    uint16_t audio_fmt = 0;
+    while (!have_fmt || !have_data) {
+        uint8_t chdr[8];
+        if (fread(chdr, 1, sizeof(chdr), fp) != sizeof(chdr)) {
+            break;
+        }
+        uint32_t csz = read_le32(chdr + 4);
+        if (memcmp(chdr, "fmt ", 4) == 0 && csz >= 16u) {
+            uint8_t fbuf[16];
+            if (fread(fbuf, 1, sizeof(fbuf), fp) != sizeof(fbuf)) break;
+            audio_fmt = read_le16(fbuf + 0);
+            out->channels = read_le16(fbuf + 2);
+            out->sample_rate = read_le32(fbuf + 4);
+            out->bits_per_sample = read_le16(fbuf + 14);
+            have_fmt = true;
+            if (csz > 16u) (void)fseek(fp, (long)(csz - 16u), SEEK_CUR);
+        } else if (memcmp(chdr, "data", 4) == 0) {
+            out->data_bytes = csz;
+            have_data = true;
+            break;
+        } else {
+            if (fseek(fp, (long)(csz + (csz & 1u)), SEEK_CUR) != 0) break;
+        }
+    }
+    fclose(fp);
+    if (!have_fmt || audio_fmt != 1u || out->bits_per_sample != 16u ||
+        (out->channels != 1u && out->channels != 2u) ||
+        out->sample_rate < 8000u || out->sample_rate > 96000u) {
+        return false;
+    }
+    uint32_t bps = out->sample_rate * out->channels * 2u;
+    if (bps > 0u && out->data_bytes > 0u) {
+        out->duration_ms = (uint32_t)(((uint64_t)out->data_bytes * 1000ULL) / (uint64_t)bps);
+    }
+    return true;
+}
+
+bool a7_audio_play_wav_ex(const char *wav_path, const volatile bool *cancel_flag) {
     if (!wav_path || wav_path[0] == '\0') {
         return false;
     }
@@ -521,17 +574,38 @@ bool a7_audio_play_wav(const char *wav_path) {
     if (!fp) {
         return false;
     }
-    uint8_t hdr[44];
-    if (fread(hdr, 1, sizeof(hdr), fp) != sizeof(hdr) ||
-        memcmp(hdr, "RIFF", 4) != 0 || memcmp(hdr + 8, "WAVE", 4) != 0) {
+    uint8_t riff[12];
+    if (fread(riff, 1, sizeof(riff), fp) != sizeof(riff) ||
+        memcmp(riff, "RIFF", 4) != 0 || memcmp(riff + 8, "WAVE", 4) != 0) {
         fclose(fp);
         return false;
     }
-    uint16_t fmt = read_le16(hdr + 20);
-    uint16_t chans = read_le16(hdr + 22);
-    uint32_t rate = read_le32(hdr + 24);
-    uint16_t bits = read_le16(hdr + 34);
-    if (fmt != 1 || bits != 16 || (chans != 1 && chans != 2) || rate < 8000 || rate > 96000) {
+    uint16_t fmt = 0, chans = 0, bits = 0;
+    uint32_t rate = 0, data_bytes = 0;
+    bool have_fmt = false, have_data = false;
+    while (!have_fmt || !have_data) {
+        uint8_t chdr[8];
+        if (fread(chdr, 1, sizeof(chdr), fp) != sizeof(chdr)) break;
+        uint32_t csz = read_le32(chdr + 4);
+        if (memcmp(chdr, "fmt ", 4) == 0 && csz >= 16u) {
+            uint8_t fbuf[16];
+            if (fread(fbuf, 1, sizeof(fbuf), fp) != sizeof(fbuf)) break;
+            fmt = read_le16(fbuf + 0);
+            chans = read_le16(fbuf + 2);
+            rate = read_le32(fbuf + 4);
+            bits = read_le16(fbuf + 14);
+            have_fmt = true;
+            if (csz > 16u) (void)fseek(fp, (long)(csz - 16u), SEEK_CUR);
+        } else if (memcmp(chdr, "data", 4) == 0) {
+            data_bytes = csz;
+            have_data = true;
+            break;
+        } else {
+            if (fseek(fp, (long)(csz + (csz & 1u)), SEEK_CUR) != 0) break;
+        }
+    }
+    if (!have_fmt || !have_data || fmt != 1 || bits != 16 ||
+        (chans != 1 && chans != 2) || rate < 8000 || rate > 96000) {
         fclose(fp);
         return false;
     }
@@ -551,8 +625,14 @@ bool a7_audio_play_wav(const char *wav_path) {
     }
 
     bool ok = true;
-    for (;;) {
-        size_t got = fread(chunk, sizeof(int16_t) * chans, period, fp);
+    size_t remain_frames = data_bytes / (sizeof(int16_t) * chans);
+    while (remain_frames > 0) {
+        if (cancel_flag && *cancel_flag) {
+            (void)ioctl(fd, SNDRV_PCM_IOCTL_DROP);
+            break;
+        }
+        size_t want = (remain_frames < period) ? remain_frames : (size_t)period;
+        size_t got = fread(chunk, sizeof(int16_t) * chans, want, fp);
         if (got == 0) {
             break;
         }
@@ -560,8 +640,9 @@ bool a7_audio_play_wav(const char *wav_path) {
             ok = false;
             break;
         }
+        remain_frames -= got;
     }
-    if (ok) {
+    if (ok && !(cancel_flag && *cancel_flag)) {
         (void)ioctl(fd, SNDRV_PCM_IOCTL_DRAIN);
     }
 
@@ -569,6 +650,10 @@ bool a7_audio_play_wav(const char *wav_path) {
     close(fd);
     fclose(fp);
     return ok;
+}
+
+bool a7_audio_play_wav(const char *wav_path) {
+    return a7_audio_play_wav_ex(wav_path, NULL);
 }
 
 static bool run_tinymix_set(const char *ctl, const char *val) {

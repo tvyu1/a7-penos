@@ -57,6 +57,7 @@ typedef struct {
 
 bool a7_parse_proc_stat(const char *text, a7_cpu_sample_t *out);
 int  a7_calc_cpu_percent(a7_cpu_sample_t prev, a7_cpu_sample_t cur);
+bool a7_parse_rknpu_load(const char *text, int *out_pct);
 bool a7_parse_meminfo(const char *text, a7_mem_info_t *out);
 bool a7_parse_battery_uevent(const char *text, a7_battery_info_t *out);
 bool a7_parse_cmdline_slot(const char *cmdline, char *out_slot);

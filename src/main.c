@@ -10,7 +10,9 @@
 #include "a7os/scanner.h"
 #include "a7os/system.h"
 #include "ui/ui_anim.h"
+#include "ui/ui_back_ind.h"
 #include "ui/ui_manager.h"
+#include "ui/ui_perf_overlay.h"
 #include "ui/ui_shade.h"
 
 #include <errno.h>
@@ -184,15 +186,18 @@ static void on_ipc_request(const a7_ipc_req_t *req,
         a7_json_escape(ic->wifi_snap->status.ip, esc_ip, sizeof(esc_ip));
         snprintf(resp, resp_sz,
                  "{\"ok\":true,\"slot\":\"%c\",\"stage2\":%s,"
-                 "\"cpu_pct\":%d,\"ram_avail_kb\":%u,\"ram_total_kb\":%u,"
+                 "\"cpu_pct\":%d,\"npu_pct\":%d,\"npu_freq_mhz\":%d,"
+                 "\"ram_avail_kb\":%u,\"ram_total_kb\":%u,"
                  "\"bat_pct\":%d,\"charging\":%s,\"temp_deci_c\":%d,"
                  "\"brightness\":%d,\"volume\":%d,\"led\":%d,"
-                 "\"adb\":%s,\"ssh\":%s,\"log\":%s,"
+                 "\"adb\":%s,\"ssh\":%s,\"log\":%s,\"overlay\":%s,"
                  "\"wifi_connected\":%s,\"wifi_ssid\":\"%s\",\"wifi_ip\":\"%s\","
                  "\"page\":\"%s\",\"shade_open\":%s,\"anim\":%s,\"screen_on\":%s}",
                  ic->hw->slot.active_slot,
                  ic->hw->is_stage2 ? "true" : "false",
                  ic->hw->cpu_pct,
+                 ic->hw->npu_pct,
+                 ic->hw->npu_freq_mhz,
                  ic->hw->mem.mem_avail_kb,
                  ic->hw->mem.mem_total_kb,
                  ic->hw->bat.capacity_pct,
@@ -204,6 +209,7 @@ static void on_ipc_request(const a7_ipc_req_t *req,
                  ic->hw->adb_running ? "true" : "false",
                  ic->hw->ssh_running ? "true" : "false",
                  a7_log_is_enabled() ? "true" : "false",
+                 ui_perf_overlay_is_enabled() ? "true" : "false",
                  ic->wifi_snap->status.connected ? "true" : "false",
                  esc_ssid, esc_ip,
                  ui_manager_page_name(ui_manager_current_page()),
@@ -409,6 +415,15 @@ static void on_ipc_request(const a7_ipc_req_t *req,
         return;
     }
 
+    if (strcmp(req->cmd, "ui.overlay") == 0) {
+        bool next = req->has_val ? (req->val != 0) : !ui_perf_overlay_is_enabled();
+        ui_perf_overlay_set_enabled(next, true);
+        if (ic->last_refresh_ms) *ic->last_refresh_ms = 0;
+        snprintf(resp, resp_sz, "{\"ok\":true,\"overlay\":%s}",
+                 ui_perf_overlay_is_enabled() ? "true" : "false");
+        return;
+    }
+
     if (strcmp(req->cmd, "app.list") == 0) {
         a7_app_manifest_t apps[A7_MAX_EXTERNAL_APPS];
         size_t n = app_runner_scan_all(apps, A7_MAX_EXTERNAL_APPS);
@@ -606,6 +621,7 @@ int main(int argc, char **argv) {
             if (scr) {
                 lv_obj_invalidate(scr);
             }
+            ui_perf_overlay_reload_prefs();
             if (term_sig != 0) {
                 char msg[96];
                 snprintf(msg, sizeof(msg), "应用已安全回收 (信号 %d)", term_sig);
@@ -730,6 +746,7 @@ int main(int argc, char **argv) {
         }
 
         if (screen_on) {
+            ui_perf_overlay_tick(now);
             if (last_refresh_ms == 0 ||
                 (now >= last_refresh_ms && (now - last_refresh_ms) >= 1000u)) {
                 sys_hw_snapshot(&hw);

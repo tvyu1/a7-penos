@@ -25,10 +25,13 @@ typedef struct {
 } a7_hw_caps_t;
 
 typedef struct {
-    int  idle_timeout_sec;   /* 0, 30, 60, 180 */
-    bool anim_enabled;       /* true = smooth MIUIX animations */
-    int  scan_led_default;   /* 0..255 */
-    int  last_brightness;    /* 10..255 */
+    int  idle_timeout_sec;      /* 0, 30, 60, 180 */
+    bool anim_enabled;          /* true = smooth MIUIX animations */
+    int  scan_led_default;      /* 0..255 */
+    int  last_brightness;       /* 10..255 */
+    bool perf_overlay_enabled;  /* Global draggable CPU/NPU/RAM overlay */
+    int  perf_overlay_x;        /* 0..639 */
+    int  perf_overlay_y;        /* 0..171 */
 } a7_prefs_t;
 
 void a7_sys_probe_caps(a7_hw_caps_t *out);

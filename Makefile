@@ -42,8 +42,9 @@ HAL_OBJS     := $(patsubst src/%.c,$(BUILD_DIR)/app/%.o,$(HAL_C_SRCS)) \
 
 # Standalone App UI Shell SDK (liba7app.a)
 APP_SDK_SRCS := src/a7_app_runtime.c src/a7_app_shade.c src/hal_display.c src/hal_rotate.c \
-                src/hal_input.c src/hal_gesture.c src/sys_log.c \
-                src/ui/ui_anim.c src/ui/ui_toast.c \
+                src/hal_input.c src/hal_gesture.c src/sys_log.c src/sys_hw_parse.c \
+                src/ui/ui_anim.c src/ui/ui_toast.c src/ui/ui_back_ind.c \
+                src/ui/ui_perf_overlay.c \
                 src/fonts/font_cn_14.c src/fonts/font_cn_18.c src/fonts/font_cn_full_18.c
 APP_SDK_OBJS := $(patsubst src/%.c,$(BUILD_DIR)/app/%.o,$(APP_SDK_SRCS))
 

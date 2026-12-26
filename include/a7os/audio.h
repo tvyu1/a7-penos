@@ -11,10 +11,20 @@ extern "C" {
 
 typedef struct a7_audio_rec a7_audio_rec_t;
 
+typedef struct {
+    uint32_t sample_rate;
+    uint16_t channels;
+    uint16_t bits_per_sample;
+    uint32_t data_bytes;
+    uint32_t duration_ms;
+} a7_wav_info_t;
+
 /* Direct ALSA kernel PCM playback / capture & mixer helpers (zero extra deps) */
 bool a7_audio_play_beep(int freq_hz, int duration_ms);
 bool a7_audio_record_wav(const char *wav_path, int duration_ms, int sample_rate);
 bool a7_audio_play_wav(const char *wav_path);
+bool a7_audio_play_wav_ex(const char *wav_path, const volatile bool *cancel_flag);
+bool a7_audio_probe_wav(const char *wav_path, a7_wav_info_t *out);
 
 /* Streaming interruptible 16-bit mono WAV recorder (auto-downmixes stereo DMIC) */
 a7_audio_rec_t *a7_audio_rec_start(const char *wav_path, int sample_rate);

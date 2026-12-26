@@ -11,7 +11,7 @@
  *====================*/
 /* Static heap pool: 1 MiB is ample for 640x172 RGB565 shell without fragmentation */
 #define LV_USE_STDLIB_MALLOC            LV_STDLIB_BUILTIN
-#define LV_MEM_SIZE                     (1024U * 1024U)
+#define LV_MEM_SIZE                     (2048U * 1024U)
 #define LV_USE_STDLIB_STRING            LV_STDLIB_CLIB
 #define LV_USE_STDLIB_SPRINTF           LV_STDLIB_CLIB
 
@@ -116,10 +116,10 @@
 #define LV_USE_FS_ARDUINO_ESP_LITTLEFS  0
 #define LV_USE_FS_ARDUINO_SD            0
 
-#define LV_USE_LODEPNG                  0
+#define LV_USE_LODEPNG                  1
 #define LV_USE_LIBPNG                   0
 #define LV_USE_BMP                      0
-#define LV_USE_TJPGD                    0
+#define LV_USE_TJPGD                    1
 #define LV_USE_LIBJPEG_TURBO            0
 #define LV_USE_GIF                      0
 #define LV_USE_RLE                      0

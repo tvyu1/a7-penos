@@ -8,6 +8,9 @@
 typedef struct {
     int cpu_pct;
     int cpu_freq_mhz;
+    int npu_pct;        /* -1 if unavailable, 0..100 */
+    int npu_freq_mhz;   /* 0 if unavailable */
+    bool npu_on;        /* /proc/rknpu/power == "on" */
     int soc_temp_deci_c;
     a7_mem_info_t mem;
     a7_battery_info_t bat;

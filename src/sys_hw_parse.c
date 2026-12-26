@@ -100,6 +100,40 @@ int a7_calc_cpu_percent(a7_cpu_sample_t prev, a7_cpu_sample_t cur) {
     return (int)pct;
 }
 
+bool a7_parse_rknpu_load(const char *text, int *out_pct) {
+    if (!text || !out_pct) {
+        return false;
+    }
+    /* Handles single-core ("NPU load:  0%") and multi-core ("NPU load: Core0: 45%, Core1: 30%") */
+    int max_pct = -1;
+    const char *p = text;
+    while (*p != '\0') {
+        if (*p >= '0' && *p <= '9') {
+            char *endp = NULL;
+            long v = strtol(p, &endp, 10);
+            if (endp && endp != p) {
+                const char *q = endp;
+                while (*q == ' ' || *q == '\t') q++;
+                if (*q == '%') {
+                    if (v < 0) v = 0;
+                    if (v > 100) v = 100;
+                    if ((int)v > max_pct) {
+                        max_pct = (int)v;
+                    }
+                }
+                p = endp;
+                continue;
+            }
+        }
+        p++;
+    }
+    if (max_pct < 0) {
+        return false;
+    }
+    *out_pct = max_pct;
+    return true;
+}
+
 static bool parse_meminfo_field(const char *line, size_t line_len,
                                 const char *key, uint32_t *out_val) {
     size_t klen = strlen(key);

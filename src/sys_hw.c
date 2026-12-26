@@ -616,6 +616,25 @@ void sys_hw_snapshot(a7_hw_state_t *out) {
         out->cpu_freq_mhz = freq_khz / 1000;
     }
 
+    /* RKNPU utilization, frequency & power state (/proc/rknpu/*) */
+    out->npu_pct = -1;
+    out->npu_freq_mhz = 0;
+    out->npu_on = false;
+    char npu_buf[128];
+    if (read_file_text("/proc/rknpu/load", npu_buf, sizeof(npu_buf)) > 0) {
+        int npu_pct = 0;
+        if (a7_parse_rknpu_load(npu_buf, &npu_pct)) {
+            out->npu_pct = npu_pct;
+        }
+    }
+    int npu_hz = 0;
+    if (read_file_int("/proc/rknpu/freq", &npu_hz) && npu_hz > 0) {
+        out->npu_freq_mhz = npu_hz / 1000000;
+    }
+    if (read_file_text("/proc/rknpu/power", npu_buf, sizeof(npu_buf)) > 0) {
+        out->npu_on = (strncmp(npu_buf, "on", 2) == 0);
+    }
+
     /* SoC temperature (milli-C -> deci-C) */
     int temp_mc = 0;
     if (read_file_int(A7_SOC_TEMP_PATH, &temp_mc)) {

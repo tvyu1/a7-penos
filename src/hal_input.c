@@ -663,6 +663,31 @@ void hal_input_set_shade_state(a7_input_t *in, bool shade_open, bool modal_activ
     }
 }
 
+void hal_input_set_back_enabled(a7_input_t *in, bool enabled) {
+    if (!in) {
+        return;
+    }
+    a7_gesture_set_back_enabled(&in->gesture, enabled);
+}
+
+void hal_input_set_overlay_rect(a7_input_t *in, bool active,
+                                int32_t x, int32_t y, int32_t w, int32_t h) {
+    if (!in) {
+        return;
+    }
+    a7_gesture_set_ignore_rect(&in->gesture, active, x, y, w, h);
+}
+
+void hal_input_get_gesture_back(const a7_input_t *in,
+                                bool *out_from_right, int32_t *out_y) {
+    if (out_from_right) {
+        *out_from_right = in ? in->gesture.back_from_right : false;
+    }
+    if (out_y) {
+        *out_y = in ? in->gesture.back_y : (A7_SHADE_FULL_H / 2);
+    }
+}
+
 void hal_input_set_voice_raw_mode(a7_input_t *in, bool raw) {
     if (in) {
         in->voice_raw_mode = raw;

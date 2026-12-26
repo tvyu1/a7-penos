@@ -638,6 +638,85 @@ static void test_sdk_ocr_asr_and_manifest_v1(void) {
     assert(strcmp(err, "invalid_api_key") == 0);
 }
 
+static void test_v15_npu_back_overlay_and_files(void) {
+    /* 1. RKNPU /proc/rknpu/load parser */
+    int npu = -1;
+    assert(a7_parse_rknpu_load("NPU load:  0%\n", &npu) && npu == 0);
+    assert(a7_parse_rknpu_load("NPU load: 73%\n", &npu) && npu == 73);
+    assert(a7_parse_rknpu_load("NPU load: Core0: 42%, Core1: 88%\n", &npu) && npu == 88);
+    assert(!a7_parse_rknpu_load("invalid", &npu));
+
+    /* 2. Overlay prefs persistence roundtrip */
+    a7_prefs_t p;
+    a7_prefs_defaults(&p);
+    assert(!p.perf_overlay_enabled);
+    assert(a7_prefs_parse("perf_overlay_enabled=1\nperf_overlay_x=120\nperf_overlay_y=84\n", &p));
+    assert(p.perf_overlay_enabled && p.perf_overlay_x == 120 && p.perf_overlay_y == 84);
+    char pbuf[256];
+    assert(a7_prefs_format(&p, pbuf, sizeof(pbuf)) > 0);
+    a7_prefs_t p2;
+    assert(a7_prefs_parse(pbuf, &p2));
+    assert(p2.perf_overlay_enabled && p2.perf_overlay_x == 120 && p2.perf_overlay_y == 84);
+
+    /* 3. Global edge-back gesture (left & right) + overlay ignore rect */
+    a7_gesture_t g;
+    a7_gesture_init(&g);
+    int32_t off = 0;
+    bool consume = false;
+    assert(a7_gesture_feed(&g, true, 6, 80, &off, &consume) == A7_GESTURE_NONE);
+    assert(a7_gesture_feed(&g, true, 30, 82, &off, &consume) == A7_GESTURE_BACK_DRAG);
+    assert(consume && off == 24);
+    assert(a7_gesture_feed(&g, true, 66, 82, &off, &consume) == A7_GESTURE_BACK_DRAG);
+    assert(a7_gesture_feed(&g, false, 66, 82, &off, &consume) == A7_GESTURE_BACK_COMMIT);
+    assert(consume);
+
+    /* Right-edge swipe left */
+    assert(a7_gesture_feed(&g, true, 634, 90, &off, &consume) == A7_GESTURE_NONE);
+    assert(a7_gesture_feed(&g, true, 610, 90, &off, &consume) == A7_GESTURE_BACK_DRAG);
+    assert(g.back_from_right);
+    assert(a7_gesture_feed(&g, true, 570, 90, &off, &consume) == A7_GESTURE_BACK_DRAG);
+    assert(a7_gesture_feed(&g, false, 570, 90, &off, &consume) == A7_GESTURE_BACK_COMMIT);
+
+    /* Disabled on Home -> does not arm */
+    a7_gesture_set_back_enabled(&g, false);
+    assert(a7_gesture_feed(&g, true, 6, 80, &off, &consume) == A7_GESTURE_NONE);
+    assert(a7_gesture_feed(&g, true, 70, 80, &off, &consume) == A7_GESTURE_NONE);
+    assert(!consume);
+    assert(a7_gesture_feed(&g, false, 70, 80, &off, &consume) == A7_GESTURE_NONE);
+
+    /* Ignore rect shields floating overlay drags at screen edge */
+    a7_gesture_set_back_enabled(&g, true);
+    a7_gesture_set_ignore_rect(&g, true, 2, 2, 186, 42);
+    assert(a7_gesture_feed(&g, true, 10, 20, &off, &consume) == A7_GESTURE_NONE);
+    assert(a7_gesture_feed(&g, true, 90, 20, &off, &consume) == A7_GESTURE_NONE);
+    assert(!consume);
+    assert(a7_gesture_feed(&g, false, 90, 20, &off, &consume) == A7_GESTURE_NONE);
+
+    /* 4. File Manager CRUD + image/audio classification */
+    assert(a7_files_is_valid_name("hello.txt"));
+    assert(!a7_files_is_valid_name("../evil"));
+    assert(!a7_files_is_valid_name("a/b"));
+    assert(a7_files_is_writable_dir("/userdisk"));
+    assert(a7_files_is_writable_dir("/tmp"));
+    assert(!a7_files_is_writable_dir("/etc"));
+    assert(a7_files_is_image_name("photo.PNG"));
+    assert(a7_files_is_image_name("pic.jpeg"));
+    assert(a7_files_is_image_name("bmp.bmp"));
+    assert(a7_files_is_audio_name("voice.WAV"));
+    assert(!a7_files_is_audio_name("voice.txt"));
+
+    char fp1[256], fp2[256];
+    (void)a7_files_delete("/tmp/a7_ut_note.txt");
+    (void)a7_files_delete("/tmp/a7_ut_renamed.txt");
+    assert(a7_files_create_file("/tmp", "a7_ut_note.txt", fp1, sizeof(fp1)));
+    assert(a7_files_write_text(fp1, "line1\nhello", 11));
+    char rbuf[64];
+    assert(a7_files_read_text_preview(fp1, rbuf, sizeof(rbuf)) == 11);
+    assert(strcmp(rbuf, "line1\nhello") == 0);
+    assert(a7_files_rename(fp1, "a7_ut_renamed.txt", fp2, sizeof(fp2)));
+    assert(a7_files_delete(fp2));
+}
+
 int main(void) {
     test_hal_rotate_corners_and_pitch();
     test_proc_stat_and_cpu_percent();
@@ -652,6 +731,7 @@ int main(void) {
     test_prefs_and_ipc_parser();
     test_files_module();
     test_sdk_ocr_asr_and_manifest_v1();
+    test_v15_npu_back_overlay_and_files();
     printf("ALL CORE UNIT TESTS PASSED\n");
     return 0;
 }

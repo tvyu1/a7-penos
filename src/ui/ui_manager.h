@@ -69,7 +69,8 @@ void ui_manager_show_power_menu(void);
 void ui_manager_request_exit(void);
 void ui_manager_refresh_now(void);
 
-void ui_manager_on_gesture(a7_gesture_event_t ev, int32_t offset_y);
+void ui_manager_on_gesture(a7_gesture_event_t ev, int32_t offset);
+void ui_manager_on_back(void);
 void ui_manager_on_scan_key(bool pressed);
 void ui_manager_on_sleep_prepare(void);
 void ui_manager_toast(const char *text, uint32_t duration_ms);
@@ -90,6 +91,7 @@ void      ui_wifi_update(const a7_hw_state_t *hw, const a7_wifi_snapshot_t *wifi
 lv_obj_t *ui_files_create(lv_obj_t *parent, a7_ui_ctx_t *ctx);
 void      ui_files_on_show(void);
 void      ui_files_on_hide(void);
+bool      ui_files_on_back(void);
 void      ui_files_update(const a7_hw_state_t *hw, const a7_wifi_snapshot_t *wifi);
 
 lv_obj_t *ui_lab_create(lv_obj_t *parent, a7_ui_ctx_t *ctx);
