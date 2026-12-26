@@ -388,6 +388,12 @@ extract_interp() {
     "$READELF" -l "$1" 2>/dev/null | awk '/Requesting program interpreter:/ { gsub(/^.*: |\]$/, "", $0); print }'
 }
 
+# Ensure open-source runtime libs needed by native Slot B apps (e.g. BiliPen)
+# are present in /usr/lib so Step 4's closure loop also pulls their DT_NEEDED deps.
+for extra_lib in libsqlite3.so.0 libfreetype.so.6; do
+    copy_lib_chain "$extra_lib" || echo "WARN: optional $extra_lib not found in rootfs_a cache" >&2
+done
+
 pass=0
 while true; do
     pass=$((pass + 1))

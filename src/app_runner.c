@@ -302,7 +302,7 @@ int app_runner_launch_ex(const a7_app_manifest_t *app,
         (void)setrlimit(RLIMIT_CORE, &rl_core);
         struct rlimit rl_nofile = { 256, 256 };
         (void)setrlimit(RLIMIT_NOFILE, &rl_nofile);
-        struct rlimit rl_nproc = { 64, 64 };
+        struct rlimit rl_nproc = { 128, 128 };
         (void)setrlimit(RLIMIT_NPROC, &rl_nproc);
 
         (void)setenv("A7OS_IPC_SOCK", A7OS_IPC_SOCK_PATH, 1);
