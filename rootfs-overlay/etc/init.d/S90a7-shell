@@ -133,6 +133,17 @@ case "$1" in
             [ -n "$spid" ] && kill "$spid" 2>/dev/null || true
         fi
         killall a7-shell 2>/dev/null || true
+        # Wait up to 1.5s for clean shutdown, then SIGKILL any stray/hung instance
+        i=0
+        while [ "$i" -lt 15 ]; do
+            ps | grep -q "[ /]a7-shell" || break
+            sleep 0.1
+            i=$((i + 1))
+        done
+        if ps | grep -q "[ /]a7-shell"; then
+            glog "stop: a7-shell hung after SIGTERM -> sending SIGKILL"
+            killall -9 a7-shell 2>/dev/null || true
+        fi
         rm -f "$SH_PID_FILE"
         ;;
     restart)

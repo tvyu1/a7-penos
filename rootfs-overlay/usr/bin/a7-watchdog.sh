@@ -14,7 +14,9 @@ echo "$$" > "$PID_FILE"
 echo -500 > "/proc/$$/oom_score_adj" 2>/dev/null || true
 
 cleanup() {
-    rm -f "$PID_FILE"
+    if [ "$(cat "$PID_FILE" 2>/dev/null || true)" = "$$" ]; then
+        rm -f "$PID_FILE"
+    fi
     exit 0
 }
 trap cleanup TERM INT
@@ -51,8 +53,21 @@ while [ -f "$PID_FILE" ]; do
         fi
     fi
 
-    # 3. Desktop shell responsiveness check (skip when paused or external app foregrounded)
+    # 3. Desktop shell responsiveness & duplicate-orphan check
     if [ ! -f "$PAUSE_FILE" ]; then
+        # Reap any stray/orphan duplicate a7-shell instances not matching active PID
+        if [ -f /var/run/a7-shell.pid ]; then
+            active_sh=$(cat /var/run/a7-shell.pid 2>/dev/null || true)
+            if [ -n "$active_sh" ] && kill -0 "$active_sh" 2>/dev/null; then
+                for p in $(ps | awk '/[ \/]a7-shell($| )/ {print $1}'); do
+                    if [ "$p" != "$active_sh" ]; then
+                        glog "reaping stray duplicate a7-shell pid=$p (active=$active_sh)"
+                        kill -9 "$p" 2>/dev/null || true
+                    fi
+                done
+            fi
+        fi
+
         app_alive=0
         if [ -f "$APP_PID_FILE" ]; then
             apid=$(cat "$APP_PID_FILE" 2>/dev/null || true)

@@ -420,10 +420,9 @@ int a7_audio_rec_step(a7_audio_rec_t *rec, int timeout_ms, int *out_rms_pct) {
 
     size_t n = (size_t)x.result;
     if (rec->hw_chans == 2) {
+        /* RV1106 A7 uses single-mic DiffadcL; right channel is unconnected and rails to -32768 */
         for (size_t i = 0; i < n; i++) {
-            int32_t l = rec->hw_buf[i * 2];
-            int32_t r = rec->hw_buf[i * 2 + 1];
-            rec->mono_buf[i] = (int16_t)((l + r) / 2);
+            rec->mono_buf[i] = rec->hw_buf[i * 2];
         }
     } else {
         memcpy(rec->mono_buf, rec->hw_buf, n * sizeof(int16_t));
@@ -611,14 +610,35 @@ bool a7_audio_play_wav_ex(const char *wav_path, const volatile bool *cancel_flag
     }
 
     unsigned int period = 1024;
-    int fd = pcm_open_configure(A7_PCM_PLAY_DEV, O_RDWR, rate, chans, &period);
+    unsigned int hw_chans = chans;
+    unsigned int hw_rate = rate;
+    int fd = pcm_open_configure(A7_PCM_PLAY_DEV, O_RDWR, hw_rate, hw_chans, &period);
+    if (fd < 0 && hw_chans == 1u) {
+        /* RV1106 acodec I2S playback requires 2 channels; upmix mono -> stereo */
+        hw_chans = 2u;
+        fd = pcm_open_configure(A7_PCM_PLAY_DEV, O_RDWR, hw_rate, hw_chans, &period);
+    }
+    if (fd < 0 && hw_rate != 48000u) {
+        hw_rate = 48000u;
+        hw_chans = 2u;
+        fd = pcm_open_configure(A7_PCM_PLAY_DEV, O_RDWR, hw_rate, hw_chans, &period);
+    }
     if (fd < 0) {
         fclose(fp);
         return false;
     }
 
     int16_t *chunk = (int16_t *)malloc((size_t)period * chans * sizeof(int16_t));
-    if (!chunk) {
+    size_t max_out_frames = (size_t)period;
+    if (hw_rate != rate) {
+        max_out_frames = (size_t)(((uint64_t)period * hw_rate + rate - 1u) / rate) + 4u;
+    }
+    int16_t *out_buf = (hw_chans != chans || hw_rate != rate)
+                           ? (int16_t *)malloc(max_out_frames * hw_chans * sizeof(int16_t))
+                           : NULL;
+    if (!chunk || ((hw_chans != chans || hw_rate != rate) && !out_buf)) {
+        free(chunk);
+        free(out_buf);
         close(fd);
         fclose(fp);
         return false;
@@ -636,7 +656,50 @@ bool a7_audio_play_wav_ex(const char *wav_path, const volatile bool *cancel_flag
         if (got == 0) {
             break;
         }
-        if (!pcm_write_all(fd, chunk, got, chans)) {
+
+        const int16_t *send_ptr = chunk;
+        size_t send_frames = got;
+        if (out_buf) {
+            if (hw_rate == rate) {
+                /* Mono -> stereo upmix */
+                for (size_t i = 0; i < got; i++) {
+                    int16_t s = chunk[i];
+                    out_buf[i * 2u] = s;
+                    out_buf[i * 2u + 1u] = s;
+                }
+                send_frames = got;
+            } else {
+                /* Simple linear resample + channel upmix to hw_rate / hw_chans */
+                size_t out_n = (size_t)(((uint64_t)got * hw_rate) / rate);
+                if (out_n == 0) out_n = 1;
+                if (out_n > max_out_frames) out_n = max_out_frames;
+                for (size_t i = 0; i < out_n; i++) {
+                    uint64_t pos_fp = ((uint64_t)i * rate * 256ULL) / hw_rate;
+                    size_t idx0 = (size_t)(pos_fp >> 8);
+                    size_t idx1 = (idx0 + 1u < got) ? (idx0 + 1u) : (got - 1u);
+                    int32_t frac = (int32_t)(pos_fp & 0xFFu);
+                    if (chans == 1u) {
+                        int32_t s0 = chunk[idx0];
+                        int32_t s1 = chunk[idx1];
+                        int16_t s = (int16_t)(s0 + (((s1 - s0) * frac) >> 8));
+                        out_buf[i * hw_chans] = s;
+                        if (hw_chans == 2u) out_buf[i * hw_chans + 1u] = s;
+                    } else {
+                        for (unsigned int c = 0; c < hw_chans; c++) {
+                            unsigned int sc = (c < chans) ? c : 0u;
+                            int32_t s0 = chunk[idx0 * chans + sc];
+                            int32_t s1 = chunk[idx1 * chans + sc];
+                            out_buf[i * hw_chans + c] =
+                                (int16_t)(s0 + (((s1 - s0) * frac) >> 8));
+                        }
+                    }
+                }
+                send_frames = out_n;
+            }
+            send_ptr = out_buf;
+        }
+
+        if (!pcm_write_all(fd, send_ptr, send_frames, hw_chans)) {
             ok = false;
             break;
         }
@@ -646,6 +709,7 @@ bool a7_audio_play_wav_ex(const char *wav_path, const volatile bool *cancel_flag
         (void)ioctl(fd, SNDRV_PCM_IOCTL_DRAIN);
     }
 
+    free(out_buf);
     free(chunk);
     close(fd);
     fclose(fp);
@@ -687,6 +751,11 @@ bool a7_audio_set_mic_enable(bool enable) {
     const char *v = enable ? "0" : "1";
     bool a = run_tinymix_set("21", v);
     bool b = run_tinymix_set("22", v);
+    if (enable) {
+        /* Enable ADC HPF Cut-off (ctl 7 = On) to strip DC offset, and ensure clear ALC volume */
+        (void)run_tinymix_set("7", "1");
+        (void)run_tinymix_set("3", "12");
+    }
     return a || b;
 }
 

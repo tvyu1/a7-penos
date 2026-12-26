@@ -778,5 +778,6 @@ int main(int argc, char **argv) {
     sys_wifi_deinit(wifi);
     hal_input_deinit(input);
     hal_display_deinit(disp);
-    return 0;
+    fflush(NULL);
+    _exit(0);
 }
