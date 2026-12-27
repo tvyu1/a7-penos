@@ -22,11 +22,12 @@ LVGL_LIB     := $(BUILD_DIR)/liblvgl.a
 CFLAGS_COMMON := -std=c11 -O2 -Wall -Wextra -Wshadow -I. -Iinclude -Isrc -Ithird_party
 CFLAGS_ARM    := $(CFLAGS_COMMON) -MMD -MP -march=armv7-a -mfpu=neon-vfpv4 -mfloat-abi=hard \
                  --sysroot=$(SYSROOT) -I$(DEPS_INC) -I$(DEPS_INC)/libdrm \
+                 -I/mnt/e/a7kaifa/bilinext/bilipen-y09/native/third_party/headers/freetype \
                  -DLV_CONF_INCLUDE_SIMPLE -D_GNU_SOURCE
 CXXFLAGS_ARM  := -std=c++14 -O2 -Wall -Wextra -MMD -MP -I. -Iinclude -Isrc \
                  -march=armv7-a -mfpu=neon-vfpv4 -mfloat-abi=hard \
                  --sysroot=$(SYSROOT) -D_GNU_SOURCE
-LDFLAGS_ARM   := --sysroot=$(SYSROOT) -L$(SYSROOT)/usr/lib -ldrm -lpthread -lm
+LDFLAGS_ARM   := --sysroot=$(SYSROOT) -L$(SYSROOT)/usr/lib -ldrm -lpthread -lm -ldl
 LDFLAGS_SDK   := --sysroot=$(SYSROOT) -L$(SYSROOT)/usr/lib -Wl,-rpath,/userdisk/a7os/lib -lpthread -lm -ldl
 
 LVGL_SRCS := $(shell find third_party/lvgl/src -name '*.c' ! -path '*/thorvg/*' 2>/dev/null)
@@ -45,7 +46,8 @@ APP_SDK_SRCS := src/a7_app_runtime.c src/a7_app_shade.c src/hal_display.c src/ha
                 src/hal_input.c src/hal_gesture.c src/sys_log.c src/sys_hw_parse.c \
                 src/ui/ui_anim.c src/ui/ui_toast.c src/ui/ui_back_ind.c \
                 src/ui/ui_control_center.c src/ui/ui_perf_overlay.c \
-                src/fonts/font_cn_14.c src/fonts/font_cn_18.c src/fonts/font_cn_full_18.c
+                src/fonts/font_cn_14.c src/fonts/font_cn_18.c src/fonts/font_cn_full_18.c \
+                src/fonts/font_ft_fallback.c
 APP_SDK_OBJS := $(patsubst src/%.c,$(BUILD_DIR)/app/%.o,$(APP_SDK_SRCS))
 
 # Core Desktop Shell (a7-shell: pure C, lean RSS, zero libstdc++ dependency)

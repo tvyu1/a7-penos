@@ -9,6 +9,8 @@ extern "C" {
 
 LV_FONT_DECLARE(a7_font_cn_14)
 LV_FONT_DECLARE(a7_font_cn_18)
+LV_FONT_DECLARE(a7_font_ft_14)
+LV_FONT_DECLARE(a7_font_ft_18)
 
 #ifdef __cplusplus
 }
