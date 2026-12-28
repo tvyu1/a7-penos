@@ -101,6 +101,8 @@ typedef struct {
     lv_obj_t       *img_modal_info;
 
     bool            scan_recording;
+    bool            pen_down;
+    bool            pending_pen_start;
     bool            scan_led_manual;
     uint32_t        scan_frames;
     uint32_t        last_w;
@@ -490,7 +492,7 @@ static void trigger_session_finalize(demo_ctx_t *d) {
 }
 
 static void start_pen_scan(demo_ctx_t *d) {
-    if (d->ocr_busy || d->scan_recording) return;
+    if (d->scan_recording) return;
     if (d->mode != MODE_SCAN) {
         switch_mode(d, MODE_SCAN);
     }
@@ -500,9 +502,21 @@ static void start_pen_scan(demo_ctx_t *d) {
         return;
     }
 
+    /* Always light the LED immediately on pen press for 0ms tactile feedback */
     d->showing_stitched_thumb = false;
     (void)a7_scanner_set_led(255);
     sync_led_btn(d);
+
+    /* If previous stroke's NPU OCR is still finishing, queue auto-start as soon as
+     * ocr_busy clears instead of silently dropping the pen press! */
+    pthread_mutex_lock(&d->mu);
+    bool busy = d->ocr_busy;
+    pthread_mutex_unlock(&d->mu);
+    if (busy) {
+        d->pending_pen_start = true;
+        set_scan_pill(d, "接续扫词...", UI_COL_GREEN);
+        return;
+    }
 
     pthread_mutex_lock(&d->scan_mu);
     uint32_t w = d->last_w ? d->last_w : 288u;
@@ -856,10 +870,20 @@ static void on_app_key(a7_app_t *app, a7_key_event_t ev, void *ud) {
     demo_ctx_t *d = (demo_ctx_t *)ud;
     switch (ev) {
     case A7_KEY_SCAN_DOWN:
+        d->pen_down = true;
         start_pen_scan(d);
         break;
     case A7_KEY_SCAN_UP:
-        finish_pen_scan(d);
+        d->pen_down = false;
+        if (d->pending_pen_start && !d->scan_recording) {
+            d->pending_pen_start = false;
+            if (!d->scan_led_manual) {
+                (void)a7_scanner_set_led(0);
+                sync_led_btn(d);
+            }
+        } else {
+            finish_pen_scan(d);
+        }
         break;
     case A7_KEY_VOICE_DOWN:
         d->voice_key_down = true;
@@ -929,7 +953,8 @@ static void on_app_tick(a7_app_t *app, uint64_t now_ms, void *ud) {
         }
 
         /* 10s multi-line continuation countdown & auto-finalize */
-        if (!d->ocr_busy && !d->scan_recording && a7_scan_session_is_pending(d->scan_sess)) {
+        if (!d->ocr_busy && !d->scan_recording && !d->pen_down && !d->pending_pen_start &&
+            a7_scan_session_is_pending(d->scan_sess)) {
             uint32_t rem = a7_scan_session_remaining_ms(d->scan_sess, now_ms);
             if (rem == 0u) {
                 trigger_session_finalize(d);
@@ -1079,6 +1104,12 @@ static void on_app_tick(a7_app_t *app, uint64_t now_ms, void *ud) {
             }
         }
         update_status_badge(d);
+    }
+
+    /* If user pressed pen while previous OCR was busy, seamlessly begin recording now */
+    if (d->pen_down && d->pending_pen_start && !d->ocr_busy && !d->scan_recording) {
+        d->pending_pen_start = false;
+        start_pen_scan(d);
     }
 
     /* Poll ASR worker completion */

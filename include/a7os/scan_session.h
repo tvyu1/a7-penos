@@ -29,13 +29,13 @@ extern "C" {
 #define A7_SCAN_DEFAULT_WINDOW_MS     10000u
 #define A7_SCAN_DEFAULT_FIG_GAP_MS    3500u
 #define A7_SCAN_DEFAULT_SAVE_DIR      "/userdisk/a7os/scans"
-#define A7_SCAN_MAX_STROKES           16u
+#define A7_SCAN_MAX_STROKES           24u
 #define A7_TENLINE_MAX_ROWS           12u
 #define A7_TENLINE_MAX_DOC_LINES      64u
 #define A7_SCAN_MAX_STRIP_W           2400u
 #define A7_SCAN_MAX_STRIP_H           420u
-#define A7_SCAN_MAX_CANVAS_W          2400u
-#define A7_SCAN_MAX_CANVAS_H          2400u
+#define A7_SCAN_MAX_CANVAS_W          4800u
+#define A7_SCAN_MAX_CANVAS_H          4096u
 #define A7_STUDY_SCHEMA_VERSION       1
 
 typedef enum {

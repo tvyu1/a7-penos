@@ -352,10 +352,15 @@ bool a7_scan_session_end_stroke(a7_scan_session_t *sess,
         a7_scan_measure_ink_metrics(&tmp_img, &metrics);
     }
 
-    /* Reject completely blank stroke unless caller explicitly marked FIGURE */
+    /* Reject completely blank stroke or accidental micro-touch (<25 frames & <280px wide
+     * with <=1 char) unless caller explicitly marked FIGURE. */
     bool has_text = (ores.raw_text[0] != '\0');
     bool has_visual = (gray != NULL && (metrics.ink_ratio >= 0.010f || metrics.edge_ratio >= 0.015f));
-    if (!has_text && !has_visual && requested != A7_STRIP_KIND_FIGURE) {
+    uint32_t fcnt = ores.frame_count > 0 ? ores.frame_count : sess->cur_frames;
+    bool micro_tap = (requested == A7_STRIP_KIND_AUTO && sess->count > 0 &&
+                      fcnt > 0 && fcnt < 25u && sw < 280u &&
+                      utf8_visible_len(ores.raw_text) <= 1u);
+    if ((!has_text && !has_visual && requested != A7_STRIP_KIND_FIGURE) || micro_tap) {
         free(gray);
         return false;
     }
