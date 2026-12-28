@@ -16,6 +16,7 @@ typedef enum {
     A7_ASR_PROVIDER_OPENAI_COMPAT = 0, /* OpenAI / Whisper / SiliconFlow / Groq / LAN server */
     A7_ASR_PROVIDER_HOOK          = 1, /* Custom executable receiving <wav_path> */
     A7_ASR_PROVIDER_LOCAL_ONLY    = 2, /* Record & save only (no network upload) */
+    A7_ASR_PROVIDER_YOUDAO_WS     = 3, /* Native Slot-A Youdao WebSocket ASR (zero API key) */
 } a7_asr_provider_t;
 
 typedef struct {
@@ -25,8 +26,10 @@ typedef struct {
     char model[96];
     char language[16];
     char hook_cmd[160];
+    char device_sn[40];
     int  timeout_sec;
     bool insecure_tls;
+    bool auto_gain;
 } a7_asr_config_t;
 
 typedef struct {

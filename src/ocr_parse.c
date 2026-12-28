@@ -134,6 +134,32 @@ static bool extract_json_string_by_key(const char *json, const char *key,
     return false;
 }
 
+const char *a7_ocr_format_name(a7_ocr_format_t fmt) {
+    switch (fmt) {
+    case A7_OCR_FORMAT_LATEX:    return "latex";
+    case A7_OCR_FORMAT_MARKDOWN: return "markdown";
+    case A7_OCR_FORMAT_PLAIN:
+    default:                     return "plain";
+    }
+}
+
+bool a7_ocr_format_parse(const char *s, a7_ocr_format_t *out) {
+    if (!s || !out) return false;
+    if (strcmp(s, "latex") == 0 || strcmp(s, "tex") == 0) {
+        *out = A7_OCR_FORMAT_LATEX;
+        return true;
+    }
+    if (strcmp(s, "markdown") == 0 || strcmp(s, "md") == 0) {
+        *out = A7_OCR_FORMAT_MARKDOWN;
+        return true;
+    }
+    if (strcmp(s, "plain") == 0 || strcmp(s, "text") == 0) {
+        *out = A7_OCR_FORMAT_PLAIN;
+        return true;
+    }
+    return false;
+}
+
 void a7_ocr_config_defaults(a7_ocr_config_t *out) {
     if (!out) {
         return;
@@ -143,9 +169,16 @@ void a7_ocr_config_defaults(a7_ocr_config_t *out) {
     snprintf(out->model_dir, sizeof(out->model_dir), "%s", A7OS_OCR_DEFAULT_MODEL);
     snprintf(out->lib_dir, sizeof(out->lib_dir), "%s", A7OS_OCR_DEFAULT_LIB);
     snprintf(out->hook_cmd, sizeof(out->hook_cmd), "/userdisk/a7os/bin/ocr_hook.sh");
+    snprintf(out->save_dir, sizeof(out->save_dir), "/userdisk/a7os/scans");
     out->timeout_sec = 15;
+    out->multi_line_window_ms = 10000;
+    out->figure_gap_ms = 3500;
     out->right_hand = true;
     out->insecure_tls = false;
+    out->multi_line = false;
+    out->math_mode = false;
+    out->format = A7_OCR_FORMAT_PLAIN;
+    out->save_stitched_img = true;
 }
 
 static void trim_inplace(char *s) {
@@ -228,6 +261,36 @@ bool a7_ocr_config_parse(const char *text, a7_ocr_config_t *out) {
                 any = true;
             } else if (strcmp(k, "insecure_tls") == 0) {
                 out->insecure_tls = (strcmp(v, "1") == 0 || strcmp(v, "true") == 0);
+                any = true;
+            } else if (strcmp(k, "multi_line") == 0) {
+                out->multi_line = (strcmp(v, "1") == 0 || strcmp(v, "true") == 0);
+                any = true;
+            } else if (strcmp(k, "multi_line_window_ms") == 0) {
+                int wv = (int)strtol(v, NULL, 10);
+                if (wv >= 2000 && wv <= 30000) {
+                    out->multi_line_window_ms = wv;
+                    any = true;
+                }
+            } else if (strcmp(k, "figure_gap_ms") == 0) {
+                int gv = (int)strtol(v, NULL, 10);
+                if (gv >= 500 && gv <= 15000) {
+                    out->figure_gap_ms = gv;
+                    any = true;
+                }
+            } else if (strcmp(k, "math_mode") == 0) {
+                out->math_mode = (strcmp(v, "1") == 0 || strcmp(v, "true") == 0);
+                any = true;
+            } else if (strcmp(k, "format") == 0 || strcmp(k, "math_format") == 0) {
+                a7_ocr_format_t f = A7_OCR_FORMAT_PLAIN;
+                if (a7_ocr_format_parse(v, &f)) {
+                    out->format = f;
+                    any = true;
+                }
+            } else if (strcmp(k, "save_stitched_img") == 0) {
+                out->save_stitched_img = (strcmp(v, "0") != 0 && strcmp(v, "false") != 0);
+                any = true;
+            } else if (strcmp(k, "save_dir") == 0 && v[0] != '\0') {
+                snprintf(out->save_dir, sizeof(out->save_dir), "%s", v);
                 any = true;
             }
         }

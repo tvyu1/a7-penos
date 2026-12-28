@@ -14,6 +14,8 @@ using fn_start_t = int (*)(int, int, bool);
 using fn_push_raw_t = int (*)(unsigned char *, std::string &, bool);
 using fn_end_t = void (*)(void);
 using fn_get_result_t = std::string (*)(bool, bool, int *, int *);
+using fn_get_img_t = int (*)(unsigned char **, int *, int *, int);
+using fn_toggle_t = void (*)(void);
 
 struct NpuBridgeState {
     void *rknn_handle = nullptr;
@@ -24,6 +26,11 @@ struct NpuBridgeState {
     fn_push_raw_t push_raw = nullptr;
     fn_end_t end = nullptr;
     fn_get_result_t get_result = nullptr;
+    fn_get_img_t get_img = nullptr;
+    fn_toggle_t enable_hw = nullptr;
+    fn_toggle_t disable_hw = nullptr;
+    fn_toggle_t enable_cqa = nullptr;
+    fn_toggle_t disable_cqa = nullptr;
     bool loaded = false;
 };
 
@@ -109,6 +116,11 @@ extern "C" bool a7_npu_ocr_load(const char *lib_dir, const char *model_dir,
     g_npu.push_raw = reinterpret_cast<fn_push_raw_t>(dlsym(g_npu.stitch_handle, "ydstitch_push_rawdata_new"));
     g_npu.end = reinterpret_cast<fn_end_t>(dlsym(g_npu.stitch_handle, "ydstitch_end"));
     g_npu.get_result = reinterpret_cast<fn_get_result_t>(dlsym(g_npu.stitch_handle, "ydstitch_get_ocr_result"));
+    g_npu.get_img = reinterpret_cast<fn_get_img_t>(dlsym(g_npu.stitch_handle, "ydstitch_get_img"));
+    g_npu.enable_hw = reinterpret_cast<fn_toggle_t>(dlsym(g_npu.stitch_handle, "ydstitch_enable_handwritten"));
+    g_npu.disable_hw = reinterpret_cast<fn_toggle_t>(dlsym(g_npu.stitch_handle, "ydstitch_disable_handwritten"));
+    g_npu.enable_cqa = reinterpret_cast<fn_toggle_t>(dlsym(g_npu.stitch_handle, "ydstitch_enable_choiceqa"));
+    g_npu.disable_cqa = reinterpret_cast<fn_toggle_t>(dlsym(g_npu.stitch_handle, "ydstitch_disable_choiceqa"));
 
     if (!g_npu.load_ocr || !g_npu.start || !g_npu.push_raw || !g_npu.end || !g_npu.get_result) {
         set_err(err_buf, err_sz, "missing required ydstitch_* symbols");
@@ -151,6 +163,11 @@ extern "C" void a7_npu_ocr_unload(void) {
     g_npu.push_raw = nullptr;
     g_npu.end = nullptr;
     g_npu.get_result = nullptr;
+    g_npu.get_img = nullptr;
+    g_npu.enable_hw = nullptr;
+    g_npu.disable_hw = nullptr;
+    g_npu.enable_cqa = nullptr;
+    g_npu.disable_cqa = nullptr;
 }
 
 extern "C" bool a7_npu_ocr_is_loaded(void) {
@@ -203,4 +220,59 @@ extern "C" bool a7_npu_ocr_get_result(bool multi_line,
         snprintf(out_text, text_sz, "%s", res.c_str());
     }
     return (err_out == 0) && !res.empty();
+}
+
+extern "C" bool a7_npu_ocr_get_stitched_img(uint8_t **out_gray, uint32_t *out_w, uint32_t *out_h) {
+    if (out_gray) *out_gray = nullptr;
+    if (out_w) *out_w = 0;
+    if (out_h) *out_h = 0;
+    if (!g_npu.loaded || !g_npu.get_img || !out_gray || !out_w || !out_h) {
+        return false;
+    }
+
+    unsigned char *ptr = nullptr;
+    int w = 0;
+    int h = 0;
+    int ok = g_npu.get_img(&ptr, &w, &h, 0);
+    if (!ok || !ptr || w <= 0 || h <= 0 || w > 8192 || h > 2048) {
+        return false;
+    }
+
+    /* Deep copy because libYoudaoStitch reuses its internal cv::Mat on next scan */
+    size_t nbytes = static_cast<size_t>(w) * static_cast<size_t>(h);
+    uint8_t *copy = static_cast<uint8_t *>(malloc(nbytes));
+    if (!copy) {
+        return false;
+    }
+    memcpy(copy, ptr, nbytes);
+    *out_gray = copy;
+    *out_w = static_cast<uint32_t>(w);
+    *out_h = static_cast<uint32_t>(h);
+    return true;
+}
+
+extern "C" bool a7_npu_ocr_set_handwritten(bool enable) {
+    if (!g_npu.loaded) return false;
+    if (enable && g_npu.enable_hw) {
+        g_npu.enable_hw();
+        return true;
+    }
+    if (!enable && g_npu.disable_hw) {
+        g_npu.disable_hw();
+        return true;
+    }
+    return false;
+}
+
+extern "C" bool a7_npu_ocr_set_choiceqa(bool enable) {
+    if (!g_npu.loaded) return false;
+    if (enable && g_npu.enable_cqa) {
+        g_npu.enable_cqa();
+        return true;
+    }
+    if (!enable && g_npu.disable_cqa) {
+        g_npu.disable_cqa();
+        return true;
+    }
+    return false;
 }

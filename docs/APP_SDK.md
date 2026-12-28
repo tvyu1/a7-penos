@@ -59,9 +59,10 @@ A7-PenOS 为有道词典笔 A7（RV1106 / ARMv7 uClibc / 640×172 横屏）提�
 | --- | --- |
 | `a7os/app.h` | `a7_app_init` / `a7_app_run` / `a7_app_content` / `a7_app_topbar_center` / `a7_app_set_status` / `a7_app_toast` / `a7_app_open_shade` / `a7_app_close_shade` |
 | `a7os/scanner.h` | SC2356 V4L2 灰度帧采集（自动配置官方窗口/曝光/增益/翻转）、白光补光灯开关、RGB565 缩略图转换、PGM 导出 |
-| `a7os/ocr.h` | 离线 RV1106 NPU 滑动多帧扫词（`a7_ocr_scan_begin/push_y8/finish`，建议独立高帧率采集线程喂帧）、单帧识别与云端/Hook 扩展 |
+| `a7os/ocr.h` | 离线 RV1106 NPU 滑动多帧扫词（`a7_ocr_scan_begin/push_y8/finish`）、长条拼图导出（`a7_ocr_take_last_stitched_y8`）、可开关多行与数学格式配置 |
+| `a7os/scan_session.h` | **学习/搜题扫描会话 SDK（v2）**：10s 多行续扫状态机、数学规整/LaTeX/Markdown 转换、连续正文+右对齐下部配图画布拼接、无损 PNG 与 JSON Study Bundle 导出（详见 [SCAN_STUDY_SDK.md](SCAN_STUDY_SDK.md)） |
 | `a7os/audio.h` | ALSA 流式 16kHz 单声道 WAV 录音（含实时 RMS 电平）、WAV 播放、蜂鸣提示音 |
-| `a7os/asr.h` | 可配置 OpenAI/Whisper 兼容 HTTP/HTTPS API 与自定义 Hook 语音转写 |
+| `a7os/asr.h` | **原生有道云端 WebSocket ASR（`youdao_ws`，默认免 Key 开箱可用）** + OpenAI/Whisper 兼容 HTTP/HTTPS API 与自定义 Hook 降级 |
 | `a7os/ipc_client.h` | `a7_ipc_call()` 向 `a7-shell` 发送单行 JSON IPC 请求 |
 
 ---
@@ -84,16 +85,18 @@ right_hand=1
 ### 3.2 语音识别 ASR 配置
 配置文件位于 `/userdata/a7os/asr.conf`（首次运行自动生成）：
 ```ini
-provider=openai_compat  # openai_compat | hook | local_only
+provider=youdao_ws      # youdao_ws（默认A槽原生免Key） | openai_compat | hook | local_only
+device_sn=              # 留空自动读取设备 SN
+auto_gain=1             # 轻量化自适应软件增益与限幅
 url=https://api.siliconflow.cn/v1/audio/transcriptions
-api_key=sk-xxxx
+api_key=
 model=FunAudioLLM/SenseVoiceSmall
 language=zh
 timeout_sec=15
 insecure_tls=0
 ```
-- **局域网联调（无需云端 Key）**：在电脑运行 `python3 tools/lan_asr_server.py --port 8089`，将设备 `asr.conf` 的 `url` 设为 `http://<电脑局域网IP>:8089/v1/audio/transcriptions` 即可。
-- **自定义引擎 Hook**：将 `provider=hook` 并把可执行脚本放到 `/userdisk/a7os/bin/asr_hook.sh`，脚本接收 `$1`（WAV 路径）并向标准输出打印 UTF-8 识别文本。
+- **开箱即用**：默认 `provider=youdao_ws` 复用有道词典笔原生 WebSocket 语音通道（零 A 槽 `.so` 依赖，峰值内存 ~3.9 MiB，中英混合秒回）。
+- **局域网/自定义降级**：可切换 `openai_compat`（含 `tools/lan_asr_server.py`）或 `hook`（`/userdisk/a7os/bin/asr_hook.sh`）。
 
 ---
 

@@ -1,17 +1,25 @@
 /*
  * A7-PenOS Example App: 扫词语音示例 (demo-scan-voice)
  *
- * Demonstrates the A7-PenOS App SDK (liba7app + liba7hal):
+ * Demonstrates the A7-PenOS App SDK v2 (liba7app + liba7hal):
  *  - Universal HyperOS/MIUIX pull-down shade (top-edge drag or tap status badge)
- *  - Mode 1 (扫词): Dedicated 100fps calibrated SC2356 capture thread feeding
- *                   official RV1106 NPU libYoudaoStitch.so + single-frame OCR.
- *  - Mode 2 (语音): ALSA 16kHz mono streaming WAV recording + live RMS meter
- *                   + physical Voice key Push-To-Talk (>=300ms) + configurable ASR + playback.
+ *  - Mode 1 (扫词 / 搜题采集):
+ *      * 100fps calibrated SC2356 capture thread feeding official RV1106 NPU
+ *        libYoudaoStitch.so + optical strip stitching
+ *      * Toggleable Multi-Line scanning (10s continuation window with countdown)
+ *      * Toggleable Math scanning & format (关 / 数学纯 / LaTeX / Markdown)
+ *      * Auto & explicit "标配图" (discontinuous figure placed right-aligned below text)
+ *      * Live stitched image thumbnail & fullscreen viewer + auto PNG/JSON study bundle
+ *  - Mode 2 (语音):
+ *      * ALSA 16kHz mono streaming WAV recording + live RMS meter
+ *      * Physical Voice key Push-To-Talk (>=300ms) + Native Slot-A Youdao WS ASR
+ *        (zero API key out-of-the-box) + configurable OpenAI/Hook fallback + playback.
  */
 #include "a7os/app.h"
 #include "a7os/asr.h"
 #include "a7os/audio.h"
 #include "a7os/ocr.h"
+#include "a7os/scan_session.h"
 #include "a7os/scanner.h"
 #include "ui/ui_anim.h"
 #include "ui/ui_theme.h"
@@ -26,6 +34,8 @@
 
 #define DEMO_THUMB_W       114
 #define DEMO_THUMB_H       114
+#define DEMO_MODAL_IMG_W   600
+#define DEMO_MODAL_IMG_H   126
 #define DEMO_WAV_PATH      "/tmp/a7_demo_voice.wav"
 #define DEMO_MAX_REC_MS    15000u
 #define DEMO_PTT_HOLD_MS   300u
@@ -54,19 +64,39 @@ typedef struct {
     bool            cap_thread_active;
     volatile bool   cap_run;
 
-    a7_scanner_t   *scanner;
-    a7_ocr_t       *ocr;
-    a7_ocr_config_t ocr_cfg;
+    a7_scanner_t      *scanner;
+    a7_ocr_t          *ocr;
+    a7_ocr_config_t    ocr_cfg;
+    a7_scan_session_t *scan_sess;
+    a7_scan_options_t  scan_opt;
+
     uint16_t        thumb_buf[DEMO_THUMB_W * DEMO_THUMB_H];
     lv_image_dsc_t  thumb_dsc;
+    uint16_t       *modal_buf;
+    lv_image_dsc_t  modal_dsc;
+    bool            showing_stitched_thumb;
+
     lv_obj_t       *scan_img;
     lv_obj_t       *scan_hint;
     lv_obj_t       *scan_pill;
     lv_obj_t       *scan_pill_lbl;
     lv_obj_t       *scan_meta_lbl;
     lv_obj_t       *scan_res_lbl;
+    lv_obj_t       *btn_multi;
+    lv_obj_t       *lbl_multi;
+    lv_obj_t       *btn_math;
+    lv_obj_t       *lbl_math;
+    lv_obj_t       *btn_fig;
+    lv_obj_t       *lbl_fig;
+    lv_obj_t       *btn_primary;
+    lv_obj_t       *lbl_primary;
     lv_obj_t       *scan_led_btn;
     lv_obj_t       *scan_led_lbl;
+
+    /* Fullscreen stitched image preview modal */
+    lv_obj_t       *img_modal;
+    lv_obj_t       *img_modal_pic;
+    lv_obj_t       *img_modal_info;
 
     bool            scan_recording;
     bool            scan_led_manual;
@@ -77,6 +107,10 @@ typedef struct {
     size_t          last_y8_cap;
     bool            preview_dirty;
     uint64_t        last_preview_ms;
+
+    /* Last finalized study payload (for thumbnail/modal viewing) */
+    a7_study_payload_t last_payload;
+    bool               has_payload;
 
     /* Voice UI & state */
     a7_asr_config_t asr_cfg;
@@ -97,11 +131,16 @@ typedef struct {
     lv_obj_t       *voice_meta_lbl;
     lv_obj_t       *voice_res_lbl;
 
-    /* Background worker coordination (OCR / ASR / Playback) */
+    /* Background worker coordination (OCR / Finalize / ASR / Playback) */
     pthread_mutex_t mu;
     bool            ocr_busy;
-    bool            ocr_done;
-    a7_ocr_result_t ocr_res;
+    bool            stroke_done;
+    bool            stroke_ok;
+    a7_scan_stroke_t last_stroke_sum;
+    bool            final_done;
+    a7_study_payload_t pending_payload;
+    bool            single_done;
+    a7_ocr_result_t single_res;
 
     bool            asr_busy;
     bool            asr_done;
@@ -112,12 +151,59 @@ typedef struct {
 
 static demo_ctx_t g_demo;
 
+static const char *math_btn_text(const a7_scan_options_t *opt) {
+    if (!opt->math_mode) return "数学:关";
+    switch (opt->format) {
+    case A7_OCR_FORMAT_LATEX:    return "数:TeX";
+    case A7_OCR_FORMAT_MARKDOWN: return "数:MD";
+    case A7_OCR_FORMAT_PLAIN:
+    default:                     return "数:纯";
+    }
+}
+
+static void persist_scan_options(demo_ctx_t *d) {
+    d->ocr_cfg.multi_line = d->scan_opt.multi_line;
+    d->ocr_cfg.multi_line_window_ms = (int)d->scan_opt.window_ms;
+    d->ocr_cfg.math_mode = d->scan_opt.math_mode;
+    d->ocr_cfg.format = d->scan_opt.format;
+    d->ocr_cfg.save_stitched_img = d->scan_opt.save_images;
+    a7_scan_session_set_options(d->scan_sess, &d->scan_opt);
+    (void)a7_ocr_config_save(A7OS_OCR_CONF_PATH, &d->ocr_cfg);
+}
+
+static void sync_scan_controls(demo_ctx_t *d) {
+    if (d->btn_multi && d->lbl_multi) {
+        lv_obj_set_style_bg_color(d->btn_multi,
+                                  UI_COLOR(d->scan_opt.multi_line ? UI_COL_BLUE : UI_COL_SURFACE_HI), 0);
+        lv_label_set_text(d->lbl_multi, d->scan_opt.multi_line ? "多行:开" : "多行:关");
+    }
+    if (d->btn_math && d->lbl_math) {
+        lv_obj_set_style_bg_color(d->btn_math,
+                                  UI_COLOR(d->scan_opt.math_mode ? UI_COL_INDIGO : UI_COL_SURFACE_HI), 0);
+        lv_label_set_text(d->lbl_math, math_btn_text(&d->scan_opt));
+    }
+    if (d->btn_fig && d->lbl_fig) {
+        bool fig_next = (a7_scan_session_get_next_kind(d->scan_sess) == A7_STRIP_KIND_FIGURE);
+        lv_obj_set_style_bg_color(d->btn_fig,
+                                  UI_COLOR(fig_next ? UI_COL_ORANGE : UI_COL_SURFACE_HI), 0);
+        lv_label_set_text(d->lbl_fig, fig_next ? "下条:图" : "标配图");
+    }
+    if (d->btn_primary && d->lbl_primary) {
+        bool pending = a7_scan_session_is_pending(d->scan_sess);
+        lv_obj_set_style_bg_color(d->btn_primary,
+                                  UI_COLOR(pending ? UI_COL_GREEN : UI_COL_BLUE), 0);
+        lv_label_set_text(d->lbl_primary, pending ? "完成拼接" : "单帧");
+    }
+}
+
 static void update_status_badge(demo_ctx_t *d) {
     if (d->mode == MODE_SCAN) {
         if (d->ocr_busy) {
             a7_app_set_status(d->app, "识别中", UI_COL_BLUE);
         } else if (d->scan_recording) {
             a7_app_set_status(d->app, "扫词中", UI_COL_GREEN);
+        } else if (a7_scan_session_is_pending(d->scan_sess)) {
+            a7_app_set_status(d->app, "多行续扫", UI_COL_ORANGE);
         } else if (d->ocr_cfg.provider == A7_OCR_PROVIDER_NPU_LOCAL) {
             if (a7_ocr_is_npu_ready(d->ocr)) {
                 a7_app_set_status(d->app, "NPU就绪", UI_COL_GREEN);
@@ -132,6 +218,8 @@ static void update_status_badge(demo_ctx_t *d) {
             a7_app_set_status(d->app, "转写中", UI_COL_BLUE);
         } else if (d->voice_recording) {
             a7_app_set_status(d->app, "录音中", UI_COL_RED);
+        } else if (d->asr_cfg.provider == A7_ASR_PROVIDER_YOUDAO_WS) {
+            a7_app_set_status(d->app, "有道ASR", UI_COL_GREEN);
         } else if (a7_asr_config_is_ready(&d->asr_cfg)) {
             a7_app_set_status(d->app, "ASR就绪", UI_COL_GREEN);
         } else {
@@ -145,7 +233,7 @@ static void sync_led_btn(demo_ctx_t *d) {
     if (!d->scan_led_btn || !d->scan_led_lbl) return;
     lv_obj_set_style_bg_color(d->scan_led_btn,
                               UI_COLOR(on ? 0xD48806u : UI_COL_SURFACE_HI), 0);
-    lv_label_set_text(d->scan_led_lbl, on ? "补光:开" : "补光:关");
+    lv_label_set_text(d->scan_led_lbl, on ? "灯:开" : "灯:关");
 }
 
 static void set_scan_pill(demo_ctx_t *d, const char *txt, uint32_t bg) {
@@ -183,12 +271,12 @@ static void *scanner_capture_thread(void *arg) {
         is_rec = d->scan_recording && !d->ocr_busy;
 
         if (is_rec && d->scan_frames < DEMO_MAX_SCAN_FRM) {
-            (void)a7_ocr_scan_push_y8(d->ocr, f.data, f.stride);
+            (void)a7_scan_session_push_y8(d->scan_sess, f.data, f.stride);
             d->scan_frames++;
         }
 
         uint64_t now = a7_app_now_ms();
-        uint64_t pv_gap = is_rec ? 90u : 55u;
+        uint64_t pv_gap = is_rec ? 90u : 60u;
         if (now >= d->last_preview_ms + pv_gap) {
             size_t need = (size_t)f.width * (size_t)f.height;
             if (d->last_y8_cap < need) {
@@ -218,7 +306,7 @@ static void *scanner_capture_thread(void *arg) {
         a7_scanner_release(d->scanner, &f);
 
         if (!is_rec) {
-            usleep(40000); /* Idle preview ~20fps to keep CPU cool */
+            usleep(40000); /* Idle preview ~20fps */
         }
     }
     return NULL;
@@ -280,15 +368,46 @@ static void switch_mode(demo_ctx_t *d, demo_mode_t m) {
 
 /* ---------------- Worker Threads ---------------- */
 
-static void *ocr_finish_worker(void *arg) {
+static void *stroke_finish_worker(void *arg) {
     demo_ctx_t *d = (demo_ctx_t *)arg;
-    a7_ocr_result_t res;
-    (void)a7_ocr_scan_finish(d->ocr, &res);
+    a7_scan_stroke_t sum;
+    memset(&sum, 0, sizeof(sum));
+    bool ok = a7_scan_session_end_stroke(d->scan_sess, a7_app_now_ms(), &sum);
+
+    bool do_final = ok && (!d->scan_opt.multi_line ||
+                           a7_scan_session_stroke_count(d->scan_sess) >= A7_SCAN_MAX_STROKES);
+    a7_study_payload_t pl;
+    memset(&pl, 0, sizeof(pl));
+    if (do_final) {
+        (void)a7_scan_session_finalize(d->scan_sess, &pl);
+    }
 
     pthread_mutex_lock(&d->mu);
-    d->ocr_res = res;
     d->ocr_busy = false;
-    d->ocr_done = true;
+    if (do_final) {
+        a7_study_payload_free(&d->pending_payload);
+        d->pending_payload = pl;
+        d->final_done = true;
+    } else {
+        d->last_stroke_sum = sum;
+        d->stroke_ok = ok;
+        d->stroke_done = true;
+    }
+    pthread_mutex_unlock(&d->mu);
+    return NULL;
+}
+
+static void *session_finalize_worker(void *arg) {
+    demo_ctx_t *d = (demo_ctx_t *)arg;
+    a7_study_payload_t pl;
+    memset(&pl, 0, sizeof(pl));
+    (void)a7_scan_session_finalize(d->scan_sess, &pl);
+
+    pthread_mutex_lock(&d->mu);
+    a7_study_payload_free(&d->pending_payload);
+    d->pending_payload = pl;
+    d->ocr_busy = false;
+    d->final_done = true;
     pthread_mutex_unlock(&d->mu);
     return NULL;
 }
@@ -303,15 +422,16 @@ typedef struct {
 static void *ocr_single_worker(void *arg) {
     single_ocr_job_t *job = (single_ocr_job_t *)arg;
     demo_ctx_t *d = job->d;
+    a7_ocr_set_options(d->ocr, d->scan_opt.multi_line, d->scan_opt.math_mode, d->scan_opt.format);
     a7_ocr_result_t res;
     (void)a7_ocr_recognize_y8(d->ocr, job->buf, job->w, job->h, job->w, &res);
     free(job->buf);
     free(job);
 
     pthread_mutex_lock(&d->mu);
-    d->ocr_res = res;
+    d->single_res = res;
     d->ocr_busy = false;
-    d->ocr_done = true;
+    d->single_done = true;
     pthread_mutex_unlock(&d->mu);
     return NULL;
 }
@@ -343,6 +463,24 @@ static void *play_worker(void *arg) {
 
 /* ---------------- Scan Actions ---------------- */
 
+static void trigger_session_finalize(demo_ctx_t *d) {
+    if (d->ocr_busy || d->scan_recording || !a7_scan_session_is_pending(d->scan_sess)) return;
+    pthread_mutex_lock(&d->mu);
+    d->ocr_busy = true;
+    pthread_mutex_unlock(&d->mu);
+    set_scan_pill(d, "合成拼图...", UI_COL_BLUE);
+    update_status_badge(d);
+
+    pthread_t th;
+    if (pthread_create(&th, NULL, session_finalize_worker, d) == 0) {
+        pthread_detach(th);
+    } else {
+        pthread_mutex_lock(&d->mu);
+        d->ocr_busy = false;
+        pthread_mutex_unlock(&d->mu);
+    }
+}
+
 static void start_pen_scan(demo_ctx_t *d) {
     if (d->ocr_busy || d->scan_recording) return;
     if (d->mode != MODE_SCAN) {
@@ -354,13 +492,14 @@ static void start_pen_scan(demo_ctx_t *d) {
         return;
     }
 
+    d->showing_stitched_thumb = false;
     (void)a7_scanner_set_led(255);
     sync_led_btn(d);
 
     pthread_mutex_lock(&d->scan_mu);
     uint32_t w = d->last_w ? d->last_w : 288u;
     uint32_t h = d->last_h ? d->last_h : 360u;
-    bool ok = a7_ocr_scan_begin(d->ocr, w, h, d->ocr_cfg.right_hand);
+    bool ok = a7_scan_session_begin_stroke(d->scan_sess, w, h);
     if (ok) {
         d->scan_frames = 0;
         d->scan_recording = true;
@@ -397,11 +536,11 @@ static void finish_pen_scan(demo_ctx_t *d) {
         sync_led_btn(d);
     }
 
-    set_scan_pill(d, "识别中...", UI_COL_BLUE);
+    set_scan_pill(d, "拼接识别...", UI_COL_BLUE);
     update_status_badge(d);
 
     pthread_t th;
-    if (pthread_create(&th, NULL, ocr_finish_worker, d) == 0) {
+    if (pthread_create(&th, NULL, stroke_finish_worker, d) == 0) {
         pthread_detach(th);
     } else {
         pthread_mutex_lock(&d->mu);
@@ -412,9 +551,14 @@ static void finish_pen_scan(demo_ctx_t *d) {
     }
 }
 
-static void on_single_ocr_clicked(lv_event_t *e) {
+static void on_primary_scan_clicked(lv_event_t *e) {
     demo_ctx_t *d = (demo_ctx_t *)lv_event_get_user_data(e);
     if (d->ocr_busy || d->scan_recording) return;
+
+    if (a7_scan_session_is_pending(d->scan_sess)) {
+        trigger_session_finalize(d);
+        return;
+    }
 
     pthread_mutex_lock(&d->scan_mu);
     if (!d->last_y8 || d->last_w == 0 || d->last_h == 0) {
@@ -457,6 +601,52 @@ static void on_single_ocr_clicked(lv_event_t *e) {
     }
 }
 
+static void on_multi_toggle_clicked(lv_event_t *e) {
+    demo_ctx_t *d = (demo_ctx_t *)lv_event_get_user_data(e);
+    if (d->scan_recording || d->ocr_busy) return;
+    d->scan_opt.multi_line = !d->scan_opt.multi_line;
+    persist_scan_options(d);
+    sync_scan_controls(d);
+    a7_app_toast(d->app,
+                 d->scan_opt.multi_line ? "多行模式:开 (10秒内连续扫/配图右对齐)" : "已切回单行速扫",
+                 1600);
+}
+
+static void on_math_toggle_clicked(lv_event_t *e) {
+    demo_ctx_t *d = (demo_ctx_t *)lv_event_get_user_data(e);
+    if (d->scan_recording || d->ocr_busy) return;
+    /* Cycle: Off -> Plain Math -> LaTeX -> Markdown -> Off */
+    if (!d->scan_opt.math_mode) {
+        d->scan_opt.math_mode = true;
+        d->scan_opt.format = A7_OCR_FORMAT_PLAIN;
+    } else if (d->scan_opt.format == A7_OCR_FORMAT_PLAIN) {
+        d->scan_opt.format = A7_OCR_FORMAT_LATEX;
+    } else if (d->scan_opt.format == A7_OCR_FORMAT_LATEX) {
+        d->scan_opt.format = A7_OCR_FORMAT_MARKDOWN;
+    } else {
+        d->scan_opt.math_mode = false;
+        d->scan_opt.format = A7_OCR_FORMAT_PLAIN;
+    }
+    persist_scan_options(d);
+    sync_scan_controls(d);
+    char msg[64];
+    snprintf(msg, sizeof(msg), "数学扫描: %s", math_btn_text(&d->scan_opt));
+    a7_app_toast(d->app, msg, 1300);
+}
+
+static void on_fig_mark_clicked(lv_event_t *e) {
+    demo_ctx_t *d = (demo_ctx_t *)lv_event_get_user_data(e);
+    if (d->scan_recording || d->ocr_busy) return;
+    bool cur = (a7_scan_session_get_next_kind(d->scan_sess) == A7_STRIP_KIND_FIGURE);
+    if (!cur && !d->scan_opt.multi_line) {
+        d->scan_opt.multi_line = true;
+        persist_scan_options(d);
+    }
+    a7_scan_session_set_next_kind(d->scan_sess, cur ? A7_STRIP_KIND_AUTO : A7_STRIP_KIND_FIGURE);
+    sync_scan_controls(d);
+    a7_app_toast(d->app, cur ? "已恢复自动识别行/图" : "下一条将作为配图拼接至右对齐下部", 1500);
+}
+
 static void on_led_clicked(lv_event_t *e) {
     demo_ctx_t *d = (demo_ctx_t *)lv_event_get_user_data(e);
     bool next = !(a7_scanner_get_led() > 0);
@@ -467,10 +657,46 @@ static void on_led_clicked(lv_event_t *e) {
 
 static void on_scan_clear_clicked(lv_event_t *e) {
     demo_ctx_t *d = (demo_ctx_t *)lv_event_get_user_data(e);
+    if (d->ocr_busy || d->scan_recording) return;
+    a7_scan_session_reset(d->scan_sess);
+    d->showing_stitched_thumb = false;
+    sync_scan_controls(d);
+    set_scan_pill(d, "等待压笔", UI_COL_SURFACE_HI);
     if (d->scan_res_lbl) {
-        lv_label_set_text(d->scan_res_lbl, "按压笔头匀速滑动纸面文字，或点下方「单帧识别」");
+        lv_label_set_text(d->scan_res_lbl, "按压笔头扫纸面文字/公式；多行模式下10秒内可续扫与附扫配图");
         lv_obj_set_style_text_color(d->scan_res_lbl, UI_COLOR(UI_COL_MUTED), 0);
     }
+    update_status_badge(d);
+}
+
+static void on_img_modal_close(lv_event_t *e) {
+    demo_ctx_t *d = (demo_ctx_t *)lv_event_get_user_data(e);
+    if (d->img_modal) lv_obj_add_flag(d->img_modal, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void on_view_card_clicked(lv_event_t *e) {
+    demo_ctx_t *d = (demo_ctx_t *)lv_event_get_user_data(e);
+    if (!d->has_payload || !d->last_payload.stitched_img.data || !d->modal_buf || !d->img_modal) {
+        a7_app_toast(d->app, "暂无已拼接图片，请先压笔滑动扫描", 1400);
+        return;
+    }
+    a7_scan_gray_to_rgb565_fit(d->last_payload.stitched_img.data,
+                               d->last_payload.stitched_img.w,
+                               d->last_payload.stitched_img.h,
+                               d->modal_buf, DEMO_MODAL_IMG_W, DEMO_MODAL_IMG_H,
+                               0x10A2u);
+    lv_obj_invalidate(d->img_modal_pic);
+    if (d->img_modal_info) {
+        lv_label_set_text_fmt(d->img_modal_info,
+                              "拼图 %ux%u · %u行+%u图 · %s（轻点关闭）",
+                              d->last_payload.stitched_img.w,
+                              d->last_payload.stitched_img.h,
+                              d->last_payload.text_line_count,
+                              d->last_payload.figure_count,
+                              d->last_payload.image_png_path[0] ? d->last_payload.image_png_path : "仅内存");
+    }
+    lv_obj_remove_flag(d->img_modal, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_move_foreground(d->img_modal);
 }
 
 /* ---------------- Voice Actions ---------------- */
@@ -615,7 +841,11 @@ static void on_app_key(a7_app_t *app, a7_key_event_t ev, void *ud) {
         if (d->voice_key_ptt_started) {
             stop_voice_rec_and_recognize(d);
         } else if (d->voice_key_down && !d->voice_recording && !d->scan_recording) {
-            a7_app_quit(app);
+            if (d->img_modal && !lv_obj_has_flag(d->img_modal, LV_OBJ_FLAG_HIDDEN)) {
+                lv_obj_add_flag(d->img_modal, LV_OBJ_FLAG_HIDDEN);
+            } else {
+                a7_app_quit(app);
+            }
         }
         d->voice_key_down = false;
         d->voice_key_ptt_started = false;
@@ -638,7 +868,7 @@ static void on_app_tick(a7_app_t *app, uint64_t now_ms, void *ud) {
         start_voice_rec(d);
     }
 
-    /* Update LVGL viewfinder thumbnail from 100fps capture thread without blocking it */
+    /* Update viewfinder thumbnail (unless displaying finalized stitched preview) */
     if (d->mode == MODE_SCAN) {
         bool refresh_pv = false;
         bool is_rec = false;
@@ -647,7 +877,8 @@ static void on_app_tick(a7_app_t *app, uint64_t now_ms, void *ud) {
         pthread_mutex_lock(&d->scan_mu);
         is_rec = d->scan_recording;
         frames = d->scan_frames;
-        if (d->preview_dirty && d->last_y8 && d->last_w > 0 && d->last_h > 0) {
+        if (!d->showing_stitched_thumb && d->preview_dirty &&
+            d->last_y8 && d->last_w > 0 && d->last_h > 0) {
             a7_scanner_y8_to_rgb565_thumb(d->last_y8, d->last_w, d->last_h, d->last_w,
                                           d->thumb_buf, DEMO_THUMB_W, DEMO_THUMB_H);
             d->preview_dirty = false;
@@ -665,6 +896,18 @@ static void on_app_tick(a7_app_t *app, uint64_t now_ms, void *ud) {
                 char pbuf[32];
                 snprintf(pbuf, sizeof(pbuf), "扫词 %u帧", frames);
                 set_scan_pill(d, pbuf, UI_COL_GREEN);
+            }
+        }
+
+        /* 10s multi-line continuation countdown & auto-finalize */
+        if (!d->ocr_busy && !d->scan_recording && a7_scan_session_is_pending(d->scan_sess)) {
+            uint32_t rem = a7_scan_session_remaining_ms(d->scan_sess, now_ms);
+            if (rem == 0u) {
+                trigger_session_finalize(d);
+            } else {
+                char pbuf[32];
+                snprintf(pbuf, sizeof(pbuf), "续扫 %u.%us", rem / 1000u, (rem % 1000u) / 100u);
+                set_scan_pill(d, pbuf, UI_COL_ORANGE);
             }
         }
     }
@@ -686,31 +929,116 @@ static void on_app_tick(a7_app_t *app, uint64_t now_ms, void *ud) {
         }
     }
 
-    /* Poll OCR worker completion */
-    bool got_ocr = false;
-    a7_ocr_result_t ores;
+    /* Poll intermediate multi-line stroke completion */
+    bool got_stroke = false;
+    bool stroke_ok = false;
+    a7_scan_stroke_t ssum;
     pthread_mutex_lock(&d->mu);
-    if (d->ocr_done) {
-        ores = d->ocr_res;
-        d->ocr_done = false;
-        got_ocr = true;
+    if (d->stroke_done) {
+        ssum = d->last_stroke_sum;
+        stroke_ok = d->stroke_ok;
+        d->stroke_done = false;
+        got_stroke = true;
     }
     pthread_mutex_unlock(&d->mu);
 
-    if (got_ocr) {
-        set_scan_pill(d, "等待压笔", UI_COL_SURFACE_HI);
+    if (got_stroke) {
+        sync_scan_controls(d);
+        uint32_t cnt = a7_scan_session_stroke_count(d->scan_sess);
+        if (stroke_ok) {
+            if (d->scan_meta_lbl) {
+                lv_label_set_text_fmt(d->scan_meta_lbl,
+                                      "多行续扫中 · 已扫%u条(%s %ux%u) · 10s内继续或点完成",
+                                      cnt, a7_strip_kind_name(ssum.kind), ssum.img.w, ssum.img.h);
+            }
+            if (d->scan_res_lbl) {
+                const char *txt = ssum.fmt_text[0] ? ssum.fmt_text :
+                                  (ssum.raw_text[0] ? ssum.raw_text : "[已捕获配图，将右对齐至下部]");
+                lv_label_set_text(d->scan_res_lbl, txt);
+                lv_obj_set_style_text_color(d->scan_res_lbl, UI_COLOR(UI_COL_TEXT), 0);
+            }
+        } else {
+            a7_app_toast(d->app, "本次扫描为空，已忽略", 1200);
+        }
+        update_status_badge(d);
+    }
+
+    /* Poll finalized study payload */
+    bool got_final = false;
+    a7_study_payload_t pl;
+    memset(&pl, 0, sizeof(pl));
+    pthread_mutex_lock(&d->mu);
+    if (d->final_done) {
+        pl = d->pending_payload;
+        memset(&d->pending_payload, 0, sizeof(d->pending_payload));
+        d->final_done = false;
+        got_final = true;
+    }
+    pthread_mutex_unlock(&d->mu);
+
+    if (got_final) {
+        a7_study_payload_free(&d->last_payload);
+        d->last_payload = pl;
+        d->has_payload = pl.ok;
+        sync_scan_controls(d);
+
+        if (pl.stitched_img.data && pl.stitched_img.w > 0 && pl.stitched_img.h > 0) {
+            a7_scan_gray_to_rgb565_fit(pl.stitched_img.data, pl.stitched_img.w, pl.stitched_img.h,
+                                       d->thumb_buf, DEMO_THUMB_W, DEMO_THUMB_H, 0x10A2u);
+            d->showing_stitched_thumb = true;
+            if (d->scan_hint) lv_obj_add_flag(d->scan_hint, LV_OBJ_FLAG_HIDDEN);
+            if (d->scan_img) {
+                lv_obj_remove_flag(d->scan_img, LV_OBJ_FLAG_HIDDEN);
+                lv_obj_invalidate(d->scan_img);
+            }
+            set_scan_pill(d, "点看拼图", UI_COL_BLUE);
+        } else {
+            set_scan_pill(d, "等待压笔", UI_COL_SURFACE_HI);
+        }
+
         if (d->scan_meta_lbl) {
-            lv_label_set_text_fmt(d->scan_meta_lbl, "%s · %u帧 · %ums",
-                                  ores.provider_name[0] ? ores.provider_name : "OCR",
-                                  ores.frame_count, ores.elapsed_ms);
+            lv_label_set_text_fmt(d->scan_meta_lbl,
+                                  "%s · %u行+%u图 · %ux%u · %ums",
+                                  a7_ocr_format_name(pl.format),
+                                  pl.text_line_count, pl.figure_count,
+                                  pl.stitched_img.w, pl.stitched_img.h, pl.elapsed_ms);
         }
         if (d->scan_res_lbl) {
-            if (ores.ok && ores.text[0] != '\0') {
-                lv_label_set_text(d->scan_res_lbl, ores.text);
+            if (pl.ok && pl.formatted_text[0] != '\0') {
+                lv_label_set_text(d->scan_res_lbl, pl.formatted_text);
                 lv_obj_set_style_text_color(d->scan_res_lbl, UI_COLOR(UI_COL_TEXT), 0);
             } else {
-                lv_label_set_text(d->scan_res_lbl,
-                                  ores.error[0] ? ores.error : "未识别到文字，请重试");
+                lv_label_set_text(d->scan_res_lbl, pl.error[0] ? pl.error : "未识别到文字，请重试");
+                lv_obj_set_style_text_color(d->scan_res_lbl, UI_COLOR(UI_COL_ORANGE), 0);
+            }
+        }
+        update_status_badge(d);
+    }
+
+    /* Poll single-frame OCR completion */
+    bool got_single = false;
+    a7_ocr_result_t sres;
+    pthread_mutex_lock(&d->mu);
+    if (d->single_done) {
+        sres = d->single_res;
+        d->single_done = false;
+        got_single = true;
+    }
+    pthread_mutex_unlock(&d->mu);
+
+    if (got_single) {
+        set_scan_pill(d, "等待压笔", UI_COL_SURFACE_HI);
+        if (d->scan_meta_lbl) {
+            lv_label_set_text_fmt(d->scan_meta_lbl, "%s(%s) · 单帧 · %ums",
+                                  sres.provider_name[0] ? sres.provider_name : "OCR",
+                                  a7_ocr_format_name(sres.format), sres.elapsed_ms);
+        }
+        if (d->scan_res_lbl) {
+            if (sres.ok && sres.text[0] != '\0') {
+                lv_label_set_text(d->scan_res_lbl, sres.text);
+                lv_obj_set_style_text_color(d->scan_res_lbl, UI_COLOR(UI_COL_TEXT), 0);
+            } else {
+                lv_label_set_text(d->scan_res_lbl, sres.error[0] ? sres.error : "未识别到文字");
                 lv_obj_set_style_text_color(d->scan_res_lbl, UI_COLOR(UI_COL_ORANGE), 0);
             }
         }
@@ -740,8 +1068,7 @@ static void on_app_tick(a7_app_t *app, uint64_t now_ms, void *ud) {
                 lv_label_set_text(d->voice_res_lbl, ares.text);
                 lv_obj_set_style_text_color(d->voice_res_lbl, UI_COLOR(UI_COL_TEXT), 0);
             } else {
-                lv_label_set_text(d->voice_res_lbl,
-                                  ares.error[0] ? ares.error : "识别失败");
+                lv_label_set_text(d->voice_res_lbl, ares.error[0] ? ares.error : "识别失败");
                 lv_obj_set_style_text_color(d->voice_res_lbl, UI_COLOR(UI_COL_ORANGE), 0);
             }
         }
@@ -754,9 +1081,10 @@ static void on_app_tick(a7_app_t *app, uint64_t now_ms, void *ud) {
 static lv_obj_t *make_action_btn(lv_obj_t *parent, const char *txt, uint32_t bg,
                                  lv_event_cb_t cb, void *ud, lv_obj_t **out_lbl) {
     lv_obj_t *btn = lv_button_create(parent);
-    lv_obj_set_height(btn, 30);
+    lv_obj_set_height(btn, 28);
     lv_obj_set_flex_grow(btn, 1);
-    ui_style_button(btn, bg, UI_COL_TEXT, 15);
+    ui_style_button(btn, bg, UI_COL_TEXT, 14);
+    lv_obj_set_style_pad_hor(btn, 4, 0);
     ui_anim_bind_press_feedback(btn);
     lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, ud);
     lv_obj_t *lbl = lv_label_create(btn);
@@ -789,7 +1117,7 @@ static void build_ui(demo_ctx_t *d) {
 
     lv_obj_t *body = a7_app_content(d->app);
 
-    /* ===== Page 1: Scan OCR ===== */
+    /* ===== Page 1: Scan OCR & Study Capture ===== */
     memset(&d->thumb_dsc, 0, sizeof(d->thumb_dsc));
     d->thumb_dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
     d->thumb_dsc.header.cf = LV_COLOR_FORMAT_RGB565;
@@ -799,29 +1127,42 @@ static void build_ui(demo_ctx_t *d) {
     d->thumb_dsc.data_size = sizeof(d->thumb_buf);
     d->thumb_dsc.data = (const uint8_t *)d->thumb_buf;
 
+    d->modal_buf = (uint16_t *)calloc((size_t)DEMO_MODAL_IMG_W * DEMO_MODAL_IMG_H, sizeof(uint16_t));
+    memset(&d->modal_dsc, 0, sizeof(d->modal_dsc));
+    d->modal_dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
+    d->modal_dsc.header.cf = LV_COLOR_FORMAT_RGB565;
+    d->modal_dsc.header.w = DEMO_MODAL_IMG_W;
+    d->modal_dsc.header.h = DEMO_MODAL_IMG_H;
+    d->modal_dsc.header.stride = DEMO_MODAL_IMG_W * 2;
+    d->modal_dsc.data_size = (uint32_t)(DEMO_MODAL_IMG_W * DEMO_MODAL_IMG_H * 2);
+    d->modal_dsc.data = (const uint8_t *)d->modal_buf;
+
     d->page_scan = lv_obj_create(body);
     ui_style_clear_container(d->page_scan);
     lv_obj_set_pos(d->page_scan, 0, 0);
     lv_obj_set_size(d->page_scan, UI_W, UI_CONTENT_H);
-    lv_obj_set_style_pad_hor(d->page_scan, 10, 0);
+    lv_obj_set_style_pad_hor(d->page_scan, 8, 0);
     lv_obj_set_style_pad_ver(d->page_scan, 6, 0);
-    lv_obj_set_style_pad_column(d->page_scan, 10, 0);
+    lv_obj_set_style_pad_column(d->page_scan, 8, 0);
     lv_obj_set_flex_flow(d->page_scan, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(d->page_scan, LV_FLEX_ALIGN_CENTER,
                           LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
 
     lv_obj_t *view_card = lv_obj_create(d->page_scan);
-    ui_style_card(view_card, 18);
+    ui_style_card(view_card, 16);
     lv_obj_remove_flag(view_card, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(view_card, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_set_size(view_card, 126, 132);
     lv_obj_set_style_pad_all(view_card, 6, 0);
     lv_obj_set_style_clip_corner(view_card, true, 0);
+    lv_obj_add_event_cb(view_card, on_view_card_clicked, LV_EVENT_CLICKED, d);
 
     d->scan_img = lv_image_create(view_card);
     lv_image_set_src(d->scan_img, &d->thumb_dsc);
     lv_obj_set_size(d->scan_img, DEMO_THUMB_W, DEMO_THUMB_H);
     lv_obj_center(d->scan_img);
     lv_obj_add_flag(d->scan_img, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_remove_flag(d->scan_img, LV_OBJ_FLAG_CLICKABLE);
 
     d->scan_hint = lv_label_create(view_card);
     lv_label_set_text(d->scan_hint, "扫描头\n就绪中");
@@ -837,7 +1178,8 @@ static void build_ui(demo_ctx_t *d) {
     lv_obj_set_style_bg_color(d->scan_pill, UI_COLOR(UI_COL_SURFACE_HI), 0);
     lv_obj_set_style_bg_opa(d->scan_pill, LV_OPA_COVER, 0);
     lv_obj_set_style_radius(d->scan_pill, 10, 0);
-    lv_obj_set_style_pad_hor(d->scan_pill, 8, 0);
+    lv_obj_set_style_pad_hor(d->scan_pill, 7, 0);
+    lv_obj_remove_flag(d->scan_pill, LV_OBJ_FLAG_CLICKABLE);
     d->scan_pill_lbl = lv_label_create(d->scan_pill);
     lv_label_set_text(d->scan_pill_lbl, "等待压笔");
     lv_obj_set_style_text_font(d->scan_pill_lbl, UI_FONT_14, 0);
@@ -845,53 +1187,86 @@ static void build_ui(demo_ctx_t *d) {
     lv_obj_center(d->scan_pill_lbl);
 
     lv_obj_t *scan_right = lv_obj_create(d->page_scan);
-    ui_style_card(scan_right, 18);
+    ui_style_card(scan_right, 16);
     lv_obj_remove_flag(scan_right, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_size(scan_right, 484, 132);
-    lv_obj_set_style_pad_hor(scan_right, 12, 0);
-    lv_obj_set_style_pad_ver(scan_right, 8, 0);
+    lv_obj_set_size(scan_right, 490, 132);
+    lv_obj_set_style_pad_hor(scan_right, 10, 0);
+    lv_obj_set_style_pad_ver(scan_right, 6, 0);
     lv_obj_set_flex_flow(scan_right, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_flex_align(scan_right, LV_FLEX_ALIGN_SPACE_BETWEEN,
                           LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
 
     d->scan_meta_lbl = lv_label_create(scan_right);
-    lv_obj_set_width(d->scan_meta_lbl, 460);
+    lv_obj_set_width(d->scan_meta_lbl, 470);
+    lv_label_set_long_mode(d->scan_meta_lbl, LV_LABEL_LONG_DOT);
     lv_label_set_text(d->scan_meta_lbl,
                       a7_ocr_is_npu_ready(d->ocr)
-                          ? "官方离线 NPU OCR · 100fps 校准拼接"
+                          ? "离线NPU · 长条拼接 · 多行10s续扫与数学格式可开关"
                           : "NPU 模型未就绪（运行 deploy_ocr_assets.ps1）");
     lv_obj_set_style_text_font(d->scan_meta_lbl, UI_FONT_14, 0);
     lv_obj_set_style_text_color(d->scan_meta_lbl, UI_COLOR(UI_COL_BLUE), 0);
 
     lv_obj_t *scan_box = lv_obj_create(scan_right);
     ui_style_clear_container(scan_box);
-    lv_obj_set_size(scan_box, 460, 58);
+    lv_obj_set_size(scan_box, 470, 62);
     lv_obj_set_style_bg_color(scan_box, UI_COLOR(UI_COL_BG), 0);
     lv_obj_set_style_bg_opa(scan_box, LV_OPA_COVER, 0);
-    lv_obj_set_style_radius(scan_box, 12, 0);
-    lv_obj_set_style_pad_all(scan_box, 8, 0);
+    lv_obj_set_style_radius(scan_box, 10, 0);
+    lv_obj_set_style_pad_all(scan_box, 6, 0);
     lv_obj_add_flag(scan_box, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_scroll_dir(scan_box, LV_DIR_VER);
 
     d->scan_res_lbl = lv_label_create(scan_box);
-    lv_obj_set_width(d->scan_res_lbl, 440);
+    lv_obj_set_width(d->scan_res_lbl, 454);
     lv_label_set_long_mode(d->scan_res_lbl, LV_LABEL_LONG_WRAP);
-    lv_label_set_text(d->scan_res_lbl, "按压笔头匀速滑动纸面文字，或点下方「单帧识别」");
+    lv_label_set_text(d->scan_res_lbl, "压笔扫纸面文字/公式；多行模式下10秒内可续扫与附扫配图");
     lv_obj_set_style_text_font(d->scan_res_lbl, &a7_font_cn_full_18, 0);
     lv_obj_set_style_text_color(d->scan_res_lbl, UI_COLOR(UI_COL_MUTED), 0);
 
     lv_obj_t *scan_btns = lv_obj_create(scan_right);
     ui_style_clear_container(scan_btns);
-    lv_obj_set_size(scan_btns, 460, 30);
+    lv_obj_set_size(scan_btns, 470, 28);
     lv_obj_set_flex_flow(scan_btns, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(scan_btns, LV_FLEX_ALIGN_CENTER,
                           LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_set_style_pad_column(scan_btns, 8, 0);
+    lv_obj_set_style_pad_column(scan_btns, 5, 0);
 
-    (void)make_action_btn(scan_btns, "单帧识别", UI_COL_BLUE, on_single_ocr_clicked, d, NULL);
-    d->scan_led_btn = make_action_btn(scan_btns, "补光:关", UI_COL_SURFACE_HI,
+    d->btn_multi = make_action_btn(scan_btns, "多行:关", UI_COL_SURFACE_HI,
+                                   on_multi_toggle_clicked, d, &d->lbl_multi);
+    d->btn_math = make_action_btn(scan_btns, "数学:关", UI_COL_SURFACE_HI,
+                                  on_math_toggle_clicked, d, &d->lbl_math);
+    d->btn_fig = make_action_btn(scan_btns, "标配图", UI_COL_SURFACE_HI,
+                                 on_fig_mark_clicked, d, &d->lbl_fig);
+    d->btn_primary = make_action_btn(scan_btns, "单帧", UI_COL_BLUE,
+                                     on_primary_scan_clicked, d, &d->lbl_primary);
+    d->scan_led_btn = make_action_btn(scan_btns, "灯:关", UI_COL_SURFACE_HI,
                                       on_led_clicked, d, &d->scan_led_lbl);
     (void)make_action_btn(scan_btns, "清空", UI_COL_BTN_SEC, on_scan_clear_clicked, d, NULL);
+    sync_scan_controls(d);
+
+    /* Fullscreen stitched image modal overlay */
+    d->img_modal = lv_obj_create(lv_screen_active());
+    ui_style_clear_container(d->img_modal);
+    lv_obj_set_pos(d->img_modal, 0, 0);
+    lv_obj_set_size(d->img_modal, UI_W, UI_H);
+    lv_obj_set_style_bg_color(d->img_modal, UI_COLOR(0x0B0D12u), 0);
+    lv_obj_set_style_bg_opa(d->img_modal, LV_OPA_COVER, 0);
+    lv_obj_add_flag(d->img_modal, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(d->img_modal, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_event_cb(d->img_modal, on_img_modal_close, LV_EVENT_CLICKED, d);
+
+    d->img_modal_info = lv_label_create(d->img_modal);
+    lv_obj_set_pos(d->img_modal_info, 12, 6);
+    lv_obj_set_width(d->img_modal_info, UI_W - 24);
+    lv_label_set_long_mode(d->img_modal_info, LV_LABEL_LONG_DOT);
+    lv_obj_set_style_text_font(d->img_modal_info, UI_FONT_14, 0);
+    lv_obj_set_style_text_color(d->img_modal_info, UI_COLOR(UI_COL_BLUE), 0);
+
+    d->img_modal_pic = lv_image_create(d->img_modal);
+    lv_image_set_src(d->img_modal_pic, &d->modal_dsc);
+    lv_obj_set_pos(d->img_modal_pic, (UI_W - DEMO_MODAL_IMG_W) / 2, 34);
+    lv_obj_set_size(d->img_modal_pic, DEMO_MODAL_IMG_W, DEMO_MODAL_IMG_H);
+    lv_obj_remove_flag(d->img_modal_pic, LV_OBJ_FLAG_CLICKABLE);
 
     /* ===== Page 2: Voice ASR ===== */
     d->page_voice = lv_obj_create(body);
@@ -954,9 +1329,11 @@ static void build_ui(demo_ctx_t *d) {
     lv_obj_set_width(d->voice_meta_lbl, 398);
     lv_label_set_long_mode(d->voice_meta_lbl, LV_LABEL_LONG_DOT);
     lv_label_set_text(d->voice_meta_lbl,
-                      a7_asr_config_is_ready(&d->asr_cfg)
-                          ? "ASR 已就绪 · 16kHz 单声道 WAV"
-                          : "仅录音模式 · 编辑 /userdata/a7os/asr.conf 接入API");
+                      d->asr_cfg.provider == A7_ASR_PROVIDER_YOUDAO_WS
+                          ? "原生有道云端 ASR 已就绪 · 16kHz 中英双语免Key"
+                          : (a7_asr_config_is_ready(&d->asr_cfg)
+                                 ? "ASR 已就绪 · 16kHz 单声道 WAV"
+                                 : "仅录音模式 · 编辑 /userdata/a7os/asr.conf"));
     lv_obj_set_style_text_font(d->voice_meta_lbl, UI_FONT_14, 0);
     lv_obj_set_style_text_color(d->voice_meta_lbl, UI_COLOR(UI_COL_BLUE), 0);
 
@@ -979,7 +1356,7 @@ static void build_ui(demo_ctx_t *d) {
 
     lv_obj_t *voice_btns = lv_obj_create(voice_right);
     ui_style_clear_container(voice_btns);
-    lv_obj_set_size(voice_btns, 398, 30);
+    lv_obj_set_size(voice_btns, 398, 28);
     lv_obj_set_flex_flow(voice_btns, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(voice_btns, LV_FLEX_ALIGN_CENTER,
                           LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
@@ -1009,6 +1386,8 @@ int main(int argc, char **argv) {
     (void)a7_ocr_config_ensure_template(A7OS_OCR_CONF_PATH);
     (void)a7_ocr_config_load(A7OS_OCR_CONF_PATH, &g_demo.ocr_cfg);
     g_demo.ocr = a7_ocr_init(&g_demo.ocr_cfg);
+    a7_scan_options_from_ocr_cfg(&g_demo.ocr_cfg, &g_demo.scan_opt);
+    g_demo.scan_sess = a7_scan_session_create(g_demo.ocr, &g_demo.scan_opt);
 
     (void)a7_asr_config_ensure_template(A7OS_ASR_CONF_PATH);
     (void)a7_asr_config_load(A7OS_ASR_CONF_PATH, &g_demo.asr_cfg);
@@ -1027,6 +1406,7 @@ int main(int argc, char **argv) {
     g_demo.app = a7_app_init(&cfg);
     if (!g_demo.app) {
         fprintf(stderr, "demo-scan-voice: a7_app_init failed\n");
+        a7_scan_session_destroy(g_demo.scan_sess);
         a7_ocr_deinit(g_demo.ocr);
         return 1;
     }
@@ -1045,6 +1425,10 @@ int main(int argc, char **argv) {
     }
     stop_scanner(&g_demo);
     (void)a7_scanner_set_led(0);
+    a7_study_payload_free(&g_demo.last_payload);
+    a7_study_payload_free(&g_demo.pending_payload);
+    a7_scan_session_destroy(g_demo.scan_sess);
+    free(g_demo.modal_buf);
     free(g_demo.last_y8);
     a7_ocr_deinit(g_demo.ocr);
     a7_app_deinit(g_demo.app);

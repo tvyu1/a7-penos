@@ -1,5 +1,6 @@
 #include "a7os/asr.h"
 #include "asr_parse.h"
+#include "asr_youdao_ws.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -99,9 +100,12 @@ bool a7_asr_config_ensure_template(const char *path) {
     if (!fp) return false;
     fprintf(fp,
             "# A7-PenOS ASR (Speech-to-Text) Configuration\n"
-            "# provider: openai_compat | hook | local_only\n"
-            "provider=openai_compat\n"
-            "# Works with SiliconFlow / Groq / OpenAI or LAN tools/lan_asr_server.py\n"
+            "# provider: youdao_ws (default native Slot-A cloud ASR) | openai_compat | hook | local_only\n"
+            "provider=youdao_ws\n"
+            "# Optional: override device SN (auto-detected from cmdline/MAC if empty)\n"
+            "device_sn=\n"
+            "auto_gain=1\n"
+            "# Fallback OpenAI / Whisper / SiliconFlow / LAN server (when provider=openai_compat)\n"
             "url=https://api.siliconflow.cn/v1/audio/transcriptions\n"
             "api_key=\n"
             "model=FunAudioLLM/SenseVoiceSmall\n"
@@ -139,6 +143,10 @@ bool a7_asr_recognize_wav(const a7_asr_config_t *cfg,
         snprintf(out->error, sizeof(out->error),
                  "当前为仅录音模式，可点回放试听或编辑 /userdata/a7os/asr.conf");
         return false;
+    }
+
+    if (local.provider == A7_ASR_PROVIDER_YOUDAO_WS) {
+        return a7_asr_youdao_ws_recognize_wav(&local, wav_path, out);
     }
 
     uint64_t t0 = asr_now_ms();

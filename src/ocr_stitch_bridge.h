@@ -22,6 +22,12 @@ bool a7_npu_ocr_get_result(bool multi_line,
                            char *out_text, size_t text_sz,
                            int *out_err_code);
 
+/* Deep-copy the optical stitched grayscale strip from libYoudaoStitch.so (ydstitch_get_img).
+ * Caller owns *out_gray and must free() it. */
+bool a7_npu_ocr_get_stitched_img(uint8_t **out_gray, uint32_t *out_w, uint32_t *out_h);
+bool a7_npu_ocr_set_handwritten(bool enable);
+bool a7_npu_ocr_set_choiceqa(bool enable);
+
 #ifdef __cplusplus
 }
 #endif

@@ -9,6 +9,7 @@
 #include "a7os/scanner.h"
 #include "a7os/audio.h"
 #include "a7os/ocr.h"
+#include "a7os/scan_session.h"
 #include "a7os/asr.h"
 #include "a7os/system.h"
 #include "ocr_parse.h"
@@ -628,6 +629,9 @@ static void test_sdk_ocr_asr_and_manifest_v1(void) {
     /* 5. ASR config & JSON response parsing */
     a7_asr_config_t acfg;
     a7_asr_config_defaults(&acfg);
+    assert(acfg.provider == A7_ASR_PROVIDER_YOUDAO_WS);
+    assert(a7_asr_config_is_ready(&acfg));  /* Native Youdao WS works out-of-the-box without key */
+    assert(a7_asr_config_parse("provider=openai_compat\nurl=https://api.siliconflow.cn/v1/audio/transcriptions\napi_key=\n", &acfg));
     assert(!a7_asr_config_is_ready(&acfg)); /* HTTPS cloud with empty key -> not ready */
     assert(a7_asr_config_parse("provider=openai_compat\nurl=http://192.168.1.10:8089/v1/audio/transcriptions\nlanguage=zh\n", &acfg));
     assert(a7_asr_config_is_ready(&acfg));  /* Local HTTP LAN server works without key */
@@ -733,6 +737,206 @@ static void test_v15_npu_back_overlay_and_files(void) {
     assert(strcmp(mstr, "-rwxr-xr-x") == 0);
 }
 
+/* Minimal host stubs for hal_ocr symbols referenced by scan_session.c */
+void a7_ocr_set_options(a7_ocr_t *ocr, bool multi_line, bool math_mode, a7_ocr_format_t fmt) {
+    (void)ocr; (void)multi_line; (void)math_mode; (void)fmt;
+}
+bool a7_ocr_scan_begin(a7_ocr_t *ocr, uint32_t width, uint32_t height, bool right_hand) {
+    (void)ocr; (void)width; (void)height; (void)right_hand; return false;
+}
+int a7_ocr_scan_push_y8(a7_ocr_t *ocr, const uint8_t *y8, uint32_t stride) {
+    (void)ocr; (void)y8; (void)stride; return -1;
+}
+bool a7_ocr_scan_finish(a7_ocr_t *ocr, a7_ocr_result_t *out) {
+    (void)ocr; (void)out; return false;
+}
+bool a7_ocr_take_last_stitched_y8(a7_ocr_t *ocr, uint8_t **g, uint32_t *w, uint32_t *h) {
+    (void)ocr; (void)g; (void)w; (void)h; return false;
+}
+
+static uint8_t *make_synthetic_strip(uint32_t w, uint32_t h, uint8_t bg, uint8_t ink, bool draw_box) {
+    uint8_t *buf = (uint8_t *)malloc((size_t)w * (size_t)h);
+    assert(buf != NULL);
+    memset(buf, bg, (size_t)w * (size_t)h);
+    if (draw_box) {
+        for (uint32_t y = 6; y + 6 < h; y++) {
+            for (uint32_t x = 6; x + 6 < w; x++) {
+                if (x == 6 || x == w - 7 || y == 6 || y == h - 7 || x == y) {
+                    buf[(size_t)y * w + x] = ink;
+                }
+            }
+        }
+    } else {
+        /* Draw horizontal text-like dashes */
+        for (uint32_t y = h / 3; y < (h * 2) / 3; y += 3) {
+            for (uint32_t x = 8; x + 8 < w; x++) {
+                if (((x / 4) & 1u) == 0) buf[(size_t)y * w + x] = ink;
+            }
+        }
+    }
+    return buf;
+}
+
+static void test_v2_multiline_math_stitch_and_youdao_asr(void) {
+    /* 1. Extended OCR config (multi_line, 10s window, math_mode, format) */
+    a7_ocr_config_t ocfg;
+    a7_ocr_config_defaults(&ocfg);
+    assert(!ocfg.multi_line);
+    assert(ocfg.multi_line_window_ms == 10000);
+    assert(!ocfg.math_mode);
+    assert(ocfg.format == A7_OCR_FORMAT_PLAIN);
+    assert(ocfg.save_stitched_img);
+
+    assert(a7_ocr_config_parse(
+        "multi_line=1\nmulti_line_window_ms=10000\nmath_mode=1\nformat=latex\n"
+        "figure_gap_ms=3200\nsave_dir=/tmp/a7_ut_scans\n", &ocfg));
+    assert(ocfg.multi_line);
+    assert(ocfg.multi_line_window_ms == 10000);
+    assert(ocfg.math_mode);
+    assert(ocfg.format == A7_OCR_FORMAT_LATEX);
+    assert(ocfg.figure_gap_ms == 3200);
+
+    /* 2. Math detection, normalization & LaTeX/Markdown formatting */
+    assert(a7_scan_text_has_math("x^2 + 2x - 3 = 0"));
+    assert(a7_scan_text_has_math("已知△ABC中∠C=90°"));
+    assert(!a7_scan_text_has_math("Hello world dictionary"));
+
+    char buf[512];
+    assert(a7_scan_math_normalize("3 x 4 <= 20，5一2＝3", buf, sizeof(buf)));
+    assert(strstr(buf, "3 × 4 ≤ 20") != NULL);
+    assert(strstr(buf, "5-2=3") != NULL);
+
+    assert(a7_scan_math_to_latex("已知 x^2 + 1/2 = √(y+1)，求 x 的值", buf, sizeof(buf), true));
+    assert(strstr(buf, "已知 ") != NULL);
+    assert(strstr(buf, "$x^{2} + \\frac{1}{2} = \\sqrt{y+1}$") != NULL);
+    assert(strstr(buf, "求 $x$ 的值") != NULL);
+
+    bool hm = false;
+    assert(a7_scan_format_line("x^2 + 1/2 = 3", true, A7_OCR_FORMAT_MARKDOWN, buf, sizeof(buf), &hm));
+    assert(hm);
+    assert(strncmp(buf, "$$", 2) == 0 && strstr(buf, "\\frac{1}{2}") != NULL);
+
+    /* Math toggle OFF leaves text untouched */
+    assert(a7_scan_format_line("1/2 + x^2 = 3", false, A7_OCR_FORMAT_LATEX, buf, sizeof(buf), &hm));
+    assert(strcmp(buf, "1/2 + x^2 = 3") == 0);
+
+    /* 3. Pure-C multi-frame optical strip stitcher */
+    const uint32_t world_w = 220, world_h = 48, frame_w = 80;
+    uint8_t *world = (uint8_t *)malloc((size_t)world_w * world_h);
+    assert(world != NULL);
+    memset(world, 240, (size_t)world_w * world_h);
+    for (uint32_t y = 8; y < world_h - 8; y++) {
+        for (uint32_t x = 10; x < world_w - 10; x++) {
+            /* Rich non-periodic vertical bars so SAD shift is unique */
+            if (((x * 7 + y * 3) % 29) < 4 || (x % 17 == 0) || (x % 23 == 0)) {
+                world[(size_t)y * world_w + x] = 30;
+            }
+        }
+    }
+    a7_strip_stitcher_t *st = a7_strip_stitcher_create(frame_w, world_h, true);
+    assert(st != NULL);
+    for (uint32_t off = 0; off + frame_w <= world_w; off += 14) {
+        assert(a7_strip_stitcher_push_y8(st, world + off, world_w));
+    }
+    a7_gray_img_t stitched = {0};
+    assert(a7_strip_stitcher_finish(st, &stitched));
+    assert(stitched.w >= 190 && stitched.w <= 240 && stitched.h == world_h);
+    a7_gray_img_free(&stitched);
+    a7_strip_stitcher_destroy(st);
+    free(world);
+
+    /* 4. 10s Multi-line session + right-aligned lower figure composition + PNG & JSON export */
+    a7_scan_options_t sopt;
+    a7_scan_options_defaults(&sopt);
+    sopt.multi_line = true;
+    sopt.window_ms = 10000u;
+    sopt.math_mode = true;
+    sopt.format = A7_OCR_FORMAT_LATEX;
+    sopt.save_images = true;
+    snprintf(sopt.save_dir, sizeof(sopt.save_dir), "/tmp/a7_ut_study");
+
+    a7_scan_session_t *sess = a7_scan_session_create(NULL, &sopt);
+    assert(sess != NULL);
+
+    uint8_t *line1 = make_synthetic_strip(320, 44, 246, 25, false);
+    uint8_t *line2 = make_synthetic_strip(260, 44, 246, 25, false);
+    uint8_t *fig1  = make_synthetic_strip(140, 96, 246, 20, true);
+
+    assert(a7_scan_session_add_strip(sess, line1, 320, 44, "已知△ABC中∠C=90°", A7_STRIP_KIND_AUTO, 1000));
+    assert(a7_scan_session_remaining_ms(sess, 4000) == 7000);
+    assert(!a7_scan_session_should_finalize(sess, 9999));
+
+    assert(a7_scan_session_add_strip(sess, line2, 260, 44, "若x^2+2x-3=0，求1/2x", A7_STRIP_KIND_AUTO, 3200));
+    /* Auto-classify diagram with empty OCR text & strong geometry ink as FIGURE */
+    assert(a7_scan_session_add_strip(sess, fig1, 140, 96, "", A7_STRIP_KIND_AUTO, 7500));
+    assert(a7_scan_session_stroke_count(sess) == 3);
+    assert(!a7_scan_session_should_finalize(sess, 17499));
+    assert(a7_scan_session_should_finalize(sess, 17500)); /* 10s after last stroke (7500 + 10000) */
+
+    a7_study_payload_t pl;
+    assert(a7_scan_session_finalize(sess, &pl));
+    assert(pl.ok);
+    assert(pl.text_line_count == 2);
+    assert(pl.figure_count == 1);
+    assert(pl.has_math);
+    assert(strstr(pl.latex_text, "\\triangle") != NULL);
+    assert(strstr(pl.latex_text, "\\frac{1}{2x}") != NULL);
+
+    /* Verify exact geometric invariant:
+     * Figure placed BELOW continuous text block and RIGHT-ALIGNED to continuous text block! */
+    assert(pl.text_bbox.w > 0 && pl.figure_bbox.w > 0);
+    assert(pl.figure_bbox.y > pl.text_bbox.y + pl.text_bbox.h);
+    assert(pl.figure_bbox.x + pl.figure_bbox.w == pl.text_bbox.x + pl.text_bbox.w);
+    assert(pl.figure_bbox.x > pl.text_bbox.x); /* Narrower figure shifted flush right */
+
+    /* Verify exported PNG signature and JSON study bundle */
+    assert(pl.image_png_path[0] != '\0');
+    assert(pl.bundle_json_path[0] != '\0');
+    FILE *pfp = fopen(pl.image_png_path, "rb");
+    assert(pfp != NULL);
+    uint8_t sig[8] = {0};
+    assert(fread(sig, 1, 8, pfp) == 8);
+    fclose(pfp);
+    assert(sig[0] == 137 && sig[1] == 'P' && sig[2] == 'N' && sig[3] == 'G');
+
+    FILE *jfp = fopen(pl.bundle_json_path, "rb");
+    assert(jfp != NULL);
+    char jtxt[2048] = {0};
+    size_t jn = fread(jtxt, 1, sizeof(jtxt) - 1, jfp);
+    fclose(jfp);
+    assert(jn > 100);
+    assert(strstr(jtxt, "\"schema_version\": 1") != NULL);
+    assert(strstr(jtxt, "\"figure_bbox\"") != NULL);
+    assert(strstr(jtxt, "\"kind\": \"figure\"") != NULL);
+
+    (void)remove(pl.image_png_path);
+    (void)remove(pl.bundle_json_path);
+    a7_study_payload_free(&pl);
+    a7_scan_session_destroy(sess);
+    free(line1);
+    free(line2);
+    free(fig1);
+
+    /* 5. Native Youdao WS ASR message parser */
+    char atxt[256] = {0}, aerr[128] = {0};
+    bool is_fin = false, is_end = false;
+    int ecode = -1;
+    assert(a7_asr_parse_youdao_ws_msg(
+        "{\"action\":\"asrAudioResult\",\"asrAudioResult\":{\"content\":\"你好世界\",\"newSegment\":false}}",
+        atxt, sizeof(atxt), &is_fin, &is_end, &ecode, aerr, sizeof(aerr)));
+    assert(!is_fin && !is_end && strcmp(atxt, "你好世界") == 0);
+
+    assert(a7_asr_parse_youdao_ws_msg(
+        "{\"action\":\"asrAudioAllResult\",\"asrAudioAllResult\":{\"content\":\"你好。测试完成。\"}}",
+        atxt, sizeof(atxt), &is_fin, &is_end, &ecode, aerr, sizeof(aerr)));
+    assert(is_fin && !is_end && strcmp(atxt, "你好。测试完成。") == 0);
+
+    assert(a7_asr_parse_youdao_ws_msg(
+        "{\"action\":\"end\",\"end\":{\"code\":0,\"msg\":\"succ\"}}",
+        atxt, sizeof(atxt), &is_fin, &is_end, &ecode, aerr, sizeof(aerr)));
+    assert(is_end && ecode == 0);
+}
+
 int main(void) {
     test_hal_rotate_corners_and_pitch();
     test_proc_stat_and_cpu_percent();
@@ -748,6 +952,7 @@ int main(void) {
     test_files_module();
     test_sdk_ocr_asr_and_manifest_v1();
     test_v15_npu_back_overlay_and_files();
+    test_v2_multiline_math_stitch_and_youdao_asr();
     printf("ALL CORE UNIT TESTS PASSED\n");
     return 0;
 }

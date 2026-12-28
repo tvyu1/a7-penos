@@ -1,4 +1,5 @@
 #include "a7os/ocr.h"
+#include "a7os/scan_session.h"
 #include "ocr_parse.h"
 #include "ocr_stitch_bridge.h"
 
@@ -15,17 +16,21 @@
 #define A7_CA_CERT_PATH "/etc/ssl/certs/ca-certificates.crt"
 
 struct a7_ocr {
-    a7_ocr_config_t cfg;
-    bool            npu_ready;
-    bool            session_active;
-    uint32_t        session_w;
-    uint32_t        session_h;
-    uint32_t        frame_count;
-    uint64_t        session_start_ms;
-    uint8_t        *pack_buf;
-    size_t          pack_cap;
-    char            last_err[160];
-    char            last_frame_pgm[128];
+    a7_ocr_config_t      cfg;
+    bool                 npu_ready;
+    bool                 session_active;
+    uint32_t             session_w;
+    uint32_t             session_h;
+    uint32_t             frame_count;
+    uint64_t             session_start_ms;
+    uint8_t             *pack_buf;
+    size_t               pack_cap;
+    a7_strip_stitcher_t *sw_stitcher;
+    uint8_t             *last_stitched_y8;
+    uint32_t             last_stitched_w;
+    uint32_t             last_stitched_h;
+    char                 last_err[160];
+    char                 last_frame_pgm[128];
 };
 
 static uint64_t ocr_now_ms(void) {
@@ -188,30 +193,72 @@ bool a7_ocr_config_load(const char *path, a7_ocr_config_t *out) {
     return a7_ocr_config_parse(buf, out);
 }
 
+bool a7_ocr_config_save(const char *path, const a7_ocr_config_t *cfg) {
+    if (!cfg) return false;
+    const char *p = (path && path[0]) ? path : A7OS_OCR_CONF_PATH;
+    (void)mkdir("/userdata/a7os", 0755);
+    FILE *fp = fopen(p, "wb");
+    if (!fp) return false;
+    fprintf(fp,
+            "# A7-PenOS OCR & Multi-Line / Math Scan Configuration\n"
+            "# provider: npu_local (default offline RV1106 NPU) | http_api | hook\n"
+            "provider=%s\n"
+            "model_dir=%s\n"
+            "lib_dir=%s\n"
+            "right_hand=%d\n"
+            "# Toggleable multi-line scanning & 10s continuation window\n"
+            "multi_line=%d\n"
+            "multi_line_window_ms=%d\n"
+            "figure_gap_ms=%d\n"
+            "# Toggleable math recognition & output format: plain | latex | markdown\n"
+            "math_mode=%d\n"
+            "format=%s\n"
+            "# Auto-save stitched strip/multi-line PNG & study bundle\n"
+            "save_stitched_img=%d\n"
+            "save_dir=%s\n"
+            "# Optional HTTP OCR endpoint (multipart field: file)\n"
+            "url=%s\n"
+            "api_key=%s\n"
+            "model=%s\n"
+            "timeout_sec=%d\n"
+            "insecure_tls=%d\n"
+            "# Optional hook script receiving <image_path> and printing UTF-8 text\n"
+            "hook_cmd=%s\n",
+            a7_ocr_provider_name(cfg->provider),
+            cfg->model_dir[0] ? cfg->model_dir : A7OS_OCR_DEFAULT_MODEL,
+            cfg->lib_dir[0] ? cfg->lib_dir : A7OS_OCR_DEFAULT_LIB,
+            cfg->right_hand ? 1 : 0,
+            cfg->multi_line ? 1 : 0,
+            cfg->multi_line_window_ms >= 2000 ? cfg->multi_line_window_ms : 10000,
+            cfg->figure_gap_ms >= 500 ? cfg->figure_gap_ms : 3500,
+            cfg->math_mode ? 1 : 0,
+            a7_ocr_format_name(cfg->format),
+            cfg->save_stitched_img ? 1 : 0,
+            cfg->save_dir[0] ? cfg->save_dir : A7_SCAN_DEFAULT_SAVE_DIR,
+            cfg->url,
+            cfg->api_key,
+            cfg->model,
+            cfg->timeout_sec > 0 ? cfg->timeout_sec : 15,
+            cfg->insecure_tls ? 1 : 0,
+            cfg->hook_cmd[0] ? cfg->hook_cmd : "/userdisk/a7os/bin/ocr_hook.sh");
+    return fclose(fp) == 0;
+}
+
 bool a7_ocr_config_ensure_template(const char *path) {
     const char *p = (path && path[0]) ? path : A7OS_OCR_CONF_PATH;
     if (access(p, F_OK) == 0) {
         return true;
     }
-    (void)mkdir("/userdata/a7os", 0755);
-    FILE *fp = fopen(p, "wb");
-    if (!fp) return false;
-    fprintf(fp,
-            "# A7-PenOS OCR Configuration\n"
-            "# provider: npu_local (default offline RV1106 NPU) | http_api | hook\n"
-            "provider=npu_local\n"
-            "model_dir=/userdisk/a7os/models/ocr\n"
-            "lib_dir=/userdisk/a7os/lib\n"
-            "right_hand=1\n"
-            "# Optional HTTP OCR endpoint (multipart field: file)\n"
-            "url=\n"
-            "api_key=\n"
-            "model=\n"
-            "timeout_sec=15\n"
-            "insecure_tls=0\n"
-            "# Optional hook script receiving <pgm_path> and printing UTF-8 text\n"
-            "hook_cmd=/userdisk/a7os/bin/ocr_hook.sh\n");
-    return fclose(fp) == 0;
+    a7_ocr_config_t def;
+    a7_ocr_config_defaults(&def);
+    return a7_ocr_config_save(p, &def);
+}
+
+void a7_ocr_set_options(a7_ocr_t *ocr, bool multi_line, bool math_mode, a7_ocr_format_t fmt) {
+    if (!ocr) return;
+    ocr->cfg.multi_line = multi_line;
+    ocr->cfg.math_mode = math_mode;
+    ocr->cfg.format = fmt;
 }
 
 a7_ocr_t *a7_ocr_init(const a7_ocr_config_t *cfg) {
@@ -238,6 +285,11 @@ void a7_ocr_deinit(a7_ocr_t *ocr) {
         a7_npu_ocr_unload();
         ocr->npu_ready = false;
     }
+    if (ocr->sw_stitcher) {
+        a7_strip_stitcher_destroy(ocr->sw_stitcher);
+        ocr->sw_stitcher = NULL;
+    }
+    free(ocr->last_stitched_y8);
     free(ocr->pack_buf);
     free(ocr);
 }
@@ -272,6 +324,15 @@ bool a7_ocr_scan_begin(a7_ocr_t *ocr, uint32_t width, uint32_t height, bool righ
     ocr->session_start_ms = ocr_now_ms();
     ocr->last_frame_pgm[0] = '\0';
 
+    free(ocr->last_stitched_y8);
+    ocr->last_stitched_y8 = NULL;
+    ocr->last_stitched_w = 0;
+    ocr->last_stitched_h = 0;
+    if (ocr->sw_stitcher) {
+        a7_strip_stitcher_destroy(ocr->sw_stitcher);
+        ocr->sw_stitcher = NULL;
+    }
+
     if (ocr->cfg.provider == A7_OCR_PROVIDER_NPU_LOCAL) {
         if (!ocr->npu_ready) {
             ocr->npu_ready = a7_npu_ocr_load(ocr->cfg.lib_dir, ocr->cfg.model_dir,
@@ -284,6 +345,8 @@ bool a7_ocr_scan_begin(a7_ocr_t *ocr, uint32_t width, uint32_t height, bool righ
             snprintf(ocr->last_err, sizeof(ocr->last_err), "ydstitch_start failed");
             return false;
         }
+    } else {
+        ocr->sw_stitcher = a7_strip_stitcher_create(width, height, right_hand);
     }
 
     ocr->session_active = true;
@@ -309,6 +372,9 @@ int a7_ocr_scan_push_y8(a7_ocr_t *ocr, const uint8_t *y8, uint32_t stride) {
     ocr->frame_count++;
     if (ocr->cfg.provider == A7_OCR_PROVIDER_NPU_LOCAL) {
         return a7_npu_ocr_push_y8(ocr->pack_buf);
+    }
+    if (ocr->sw_stitcher) {
+        (void)a7_strip_stitcher_push_y8(ocr->sw_stitcher, ocr->pack_buf, w);
     }
     return 0;
 }
@@ -418,9 +484,42 @@ bool a7_ocr_scan_finish(a7_ocr_t *ocr, a7_ocr_result_t *out) {
 
     if (ocr->cfg.provider == A7_OCR_PROVIDER_NPU_LOCAL) {
         a7_npu_ocr_end();
+
+        /* Capture optical stitched strip from libYoudaoStitch.so before/around recognition */
+        uint8_t *sg = NULL;
+        uint32_t sw = 0, sh = 0;
+        if (a7_npu_ocr_get_stitched_img(&sg, &sw, &sh)) {
+            ocr->last_stitched_y8 = sg;
+            ocr->last_stitched_w = sw;
+            ocr->last_stitched_h = sh;
+        }
+
         int err_code = 0;
-        bool ok = a7_npu_ocr_get_result(false, out->text, sizeof(out->text), &err_code);
-        a7_ocr_clean_text(out->text);
+        bool ok = a7_npu_ocr_get_result(ocr->cfg.multi_line, out->raw_text, sizeof(out->raw_text), &err_code);
+        a7_ocr_clean_text(out->raw_text);
+
+        /* Retry getting stitched img after get_ocr_result if it wasn't populated yet */
+        if (!ocr->last_stitched_y8 && a7_npu_ocr_get_stitched_img(&sg, &sw, &sh)) {
+            ocr->last_stitched_y8 = sg;
+            ocr->last_stitched_w = sw;
+            ocr->last_stitched_h = sh;
+        }
+        /* Final fallback: keep last raw frame so callers always have an image */
+        if (!ocr->last_stitched_y8 && ocr->pack_buf && ocr->session_w > 0 && ocr->session_h > 0) {
+            size_t nb = (size_t)ocr->session_w * (size_t)ocr->session_h;
+            ocr->last_stitched_y8 = (uint8_t *)malloc(nb);
+            if (ocr->last_stitched_y8) {
+                memcpy(ocr->last_stitched_y8, ocr->pack_buf, nb);
+                ocr->last_stitched_w = ocr->session_w;
+                ocr->last_stitched_h = ocr->session_h;
+            }
+        }
+
+        out->format = ocr->cfg.format;
+        if (out->raw_text[0] != '\0') {
+            (void)a7_scan_format_line(out->raw_text, ocr->cfg.math_mode, ocr->cfg.format,
+                                      out->text, sizeof(out->text), &out->has_math);
+        }
         out->elapsed_ms = (uint32_t)(ocr_now_ms() - t0);
         out->ok = ok && (out->text[0] != '\0');
         if (!out->ok) {
@@ -430,15 +529,70 @@ bool a7_ocr_scan_finish(a7_ocr_t *ocr, a7_ocr_result_t *out) {
         return out->ok;
     }
 
-    /* External provider uses latest captured frame saved as PGM */
-    const char *tmp_pgm = "/tmp/a7_ocr_last.pgm";
-    if (!write_pgm_file(tmp_pgm, ocr->pack_buf, ocr->session_w, ocr->session_h, ocr->session_w)) {
-        snprintf(out->error, sizeof(out->error), "failed to save temp pgm");
-        return false;
+    /* External provider uses stitched strip PNG/PGM when available, else latest frame */
+    if (ocr->sw_stitcher) {
+        a7_gray_img_t sw_img = {0};
+        if (a7_strip_stitcher_finish(ocr->sw_stitcher, &sw_img)) {
+            ocr->last_stitched_y8 = sw_img.data;
+            ocr->last_stitched_w = sw_img.w;
+            ocr->last_stitched_h = sw_img.h;
+        }
+        a7_strip_stitcher_destroy(ocr->sw_stitcher);
+        ocr->sw_stitcher = NULL;
     }
-    bool ok = recognize_file_external(ocr, tmp_pgm, out);
+    if (!ocr->last_stitched_y8 && ocr->pack_buf && ocr->session_w > 0 && ocr->session_h > 0) {
+        size_t nb = (size_t)ocr->session_w * (size_t)ocr->session_h;
+        ocr->last_stitched_y8 = (uint8_t *)malloc(nb);
+        if (ocr->last_stitched_y8) {
+            memcpy(ocr->last_stitched_y8, ocr->pack_buf, nb);
+            ocr->last_stitched_w = ocr->session_w;
+            ocr->last_stitched_h = ocr->session_h;
+        }
+    }
+
+    const char *tmp_img = "/tmp/a7_ocr_last.png";
+    bool saved = false;
+    if (ocr->last_stitched_y8 && ocr->last_stitched_w > 0 && ocr->last_stitched_h > 0) {
+        saved = a7_scan_save_png_y8(tmp_img, ocr->last_stitched_y8,
+                                    ocr->last_stitched_w, ocr->last_stitched_h);
+    }
+    if (!saved) {
+        tmp_img = "/tmp/a7_ocr_last.pgm";
+        if (!write_pgm_file(tmp_img, ocr->pack_buf, ocr->session_w, ocr->session_h, ocr->session_w)) {
+            snprintf(out->error, sizeof(out->error), "failed to save temp image");
+            return false;
+        }
+    }
+
+    bool ok = recognize_file_external(ocr, tmp_img, out);
+    if (ok && out->text[0] != '\0') {
+        snprintf(out->raw_text, sizeof(out->raw_text), "%s", out->text);
+        out->format = ocr->cfg.format;
+        (void)a7_scan_format_line(out->raw_text, ocr->cfg.math_mode, ocr->cfg.format,
+                                  out->text, sizeof(out->text), &out->has_math);
+    }
     out->elapsed_ms = (uint32_t)(ocr_now_ms() - t0);
     return ok;
+}
+
+bool a7_ocr_take_last_stitched_y8(a7_ocr_t *ocr,
+                                  uint8_t **out_gray,
+                                  uint32_t *out_w,
+                                  uint32_t *out_h) {
+    if (out_gray) *out_gray = NULL;
+    if (out_w) *out_w = 0;
+    if (out_h) *out_h = 0;
+    if (!ocr || !ocr->last_stitched_y8 || ocr->last_stitched_w == 0 || ocr->last_stitched_h == 0 ||
+        !out_gray || !out_w || !out_h) {
+        return false;
+    }
+    *out_gray = ocr->last_stitched_y8;
+    *out_w = ocr->last_stitched_w;
+    *out_h = ocr->last_stitched_h;
+    ocr->last_stitched_y8 = NULL;
+    ocr->last_stitched_w = 0;
+    ocr->last_stitched_h = 0;
+    return true;
 }
 
 bool a7_ocr_recognize_y8(a7_ocr_t *ocr,

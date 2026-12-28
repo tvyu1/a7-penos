@@ -142,6 +142,7 @@ const char *a7_asr_provider_name(a7_asr_provider_t provider) {
     case A7_ASR_PROVIDER_OPENAI_COMPAT: return "openai_compat";
     case A7_ASR_PROVIDER_HOOK:          return "hook";
     case A7_ASR_PROVIDER_LOCAL_ONLY:    return "local_only";
+    case A7_ASR_PROVIDER_YOUDAO_WS:     return "youdao_ws";
     default:                            return "unknown";
     }
 }
@@ -149,7 +150,7 @@ const char *a7_asr_provider_name(a7_asr_provider_t provider) {
 void a7_asr_config_defaults(a7_asr_config_t *out) {
     if (!out) return;
     memset(out, 0, sizeof(*out));
-    out->provider = A7_ASR_PROVIDER_OPENAI_COMPAT;
+    out->provider = A7_ASR_PROVIDER_YOUDAO_WS;
     snprintf(out->url, sizeof(out->url),
              "https://api.siliconflow.cn/v1/audio/transcriptions");
     snprintf(out->model, sizeof(out->model), "FunAudioLLM/SenseVoiceSmall");
@@ -157,6 +158,7 @@ void a7_asr_config_defaults(a7_asr_config_t *out) {
     snprintf(out->hook_cmd, sizeof(out->hook_cmd), "%s", A7OS_ASR_DEFAULT_HOOK);
     out->timeout_sec = 15;
     out->insecure_tls = false;
+    out->auto_gain = true;
 }
 
 bool a7_asr_config_parse(const char *text, a7_asr_config_t *out) {
@@ -186,7 +188,9 @@ bool a7_asr_config_parse(const char *text, a7_asr_config_t *out) {
             trim_inplace(k);
             trim_inplace(v);
             if (strcmp(k, "provider") == 0) {
-                if (strcmp(v, "hook") == 0) {
+                if (strcmp(v, "youdao_ws") == 0 || strcmp(v, "youdao") == 0 || strcmp(v, "stock") == 0) {
+                    out->provider = A7_ASR_PROVIDER_YOUDAO_WS;
+                } else if (strcmp(v, "hook") == 0) {
                     out->provider = A7_ASR_PROVIDER_HOOK;
                 } else if (strcmp(v, "local_only") == 0 || strcmp(v, "local") == 0) {
                     out->provider = A7_ASR_PROVIDER_LOCAL_ONLY;
@@ -209,6 +213,9 @@ bool a7_asr_config_parse(const char *text, a7_asr_config_t *out) {
             } else if (strcmp(k, "hook_cmd") == 0 && v[0] != '\0') {
                 snprintf(out->hook_cmd, sizeof(out->hook_cmd), "%s", v);
                 any = true;
+            } else if (strcmp(k, "device_sn") == 0) {
+                snprintf(out->device_sn, sizeof(out->device_sn), "%s", v);
+                any = true;
             } else if (strcmp(k, "timeout_sec") == 0) {
                 int tv = (int)strtol(v, NULL, 10);
                 if (tv >= 2 && tv <= 120) {
@@ -217,6 +224,9 @@ bool a7_asr_config_parse(const char *text, a7_asr_config_t *out) {
                 }
             } else if (strcmp(k, "insecure_tls") == 0) {
                 out->insecure_tls = (strcmp(v, "1") == 0 || strcmp(v, "true") == 0);
+                any = true;
+            } else if (strcmp(k, "auto_gain") == 0) {
+                out->auto_gain = (strcmp(v, "0") != 0 && strcmp(v, "false") != 0);
                 any = true;
             }
         }
@@ -229,6 +239,9 @@ bool a7_asr_config_parse(const char *text, a7_asr_config_t *out) {
 
 bool a7_asr_config_is_ready(const a7_asr_config_t *cfg) {
     if (!cfg) return false;
+    if (cfg->provider == A7_ASR_PROVIDER_YOUDAO_WS) {
+        return true;
+    }
     if (cfg->provider == A7_ASR_PROVIDER_LOCAL_ONLY) {
         return false;
     }
@@ -282,5 +295,62 @@ bool a7_asr_parse_json_response(const char *json,
             snprintf(out_err, err_sz, "invalid ASR JSON response");
         }
     }
+    return false;
+}
+
+bool a7_asr_parse_youdao_ws_msg(const char *json,
+                                char *out_text, size_t text_sz,
+                                bool *out_is_final,
+                                bool *out_is_end,
+                                int  *out_end_code,
+                                char *out_err, size_t err_sz) {
+    if (out_is_final) *out_is_final = false;
+    if (out_is_end) *out_is_end = false;
+    if (out_end_code) *out_end_code = 0;
+    if (!json || json[0] == '\0') return false;
+
+    char action[48] = {0};
+    if (!extract_json_str(json, "action", action, sizeof(action))) {
+        return false;
+    }
+
+    if (strcmp(action, "asrAudioAllResult") == 0) {
+        if (out_is_final) *out_is_final = true;
+        if (out_text && text_sz > 0 && extract_json_str(json, "content", out_text, text_sz)) {
+            a7_asr_clean_text(out_text);
+            return true;
+        }
+        return false;
+    }
+
+    if (strcmp(action, "asrAudioResult") == 0) {
+        if (out_text && text_sz > 0 && extract_json_str(json, "content", out_text, text_sz)) {
+            a7_asr_clean_text(out_text);
+            return true;
+        }
+        return false;
+    }
+
+    if (strcmp(action, "end") == 0) {
+        if (out_is_end) *out_is_end = true;
+        const char *cp = strstr(json, "\"code\"");
+        int code = 0;
+        if (cp) {
+            cp += 6;
+            while (*cp && (is_ws(*cp) || *cp == ':')) cp++;
+            code = (int)strtol(cp, NULL, 10);
+        }
+        if (out_end_code) *out_end_code = code;
+        if (code != 0 && out_err && err_sz > 0) {
+            char msg[128] = {0};
+            if (extract_json_str(json, "msg", msg, sizeof(msg)) && msg[0] != '\0') {
+                snprintf(out_err, err_sz, "云端错误(%d): %s", code, msg);
+            } else {
+                snprintf(out_err, err_sz, "云端错误码 %d", code);
+            }
+        }
+        return true;
+    }
+
     return false;
 }
