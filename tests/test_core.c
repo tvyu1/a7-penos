@@ -820,30 +820,57 @@ static void test_v2_multiline_math_stitch_and_youdao_asr(void) {
     assert(a7_scan_format_line("1/2 + x^2 = 3", false, A7_OCR_FORMAT_LATEX, buf, sizeof(buf), &hm));
     assert(strcmp(buf, "1/2 + x^2 = 3") == 0);
 
-    /* 3. Pure-C multi-frame optical strip stitcher */
-    const uint32_t world_w = 220, world_h = 48, frame_w = 80;
+    /* 3. Pure-C 2D FFT Phase-Correlation strip stitcher:
+     *    Test long dynamic canvas growth (>1024px), vertical hand jitter,
+     *    and fixed right-edge LED glare hotspot rejection (simulating SC2356 288x120). */
+    const uint32_t world_w = 1480, world_h = 120, frame_w = 200;
     uint8_t *world = (uint8_t *)malloc((size_t)world_w * world_h);
-    assert(world != NULL);
+    uint8_t *fbuf = (uint8_t *)malloc((size_t)frame_w * world_h);
+    assert(world != NULL && fbuf != NULL);
     memset(world, 240, (size_t)world_w * world_h);
-    for (uint32_t y = 8; y < world_h - 8; y++) {
-        for (uint32_t x = 10; x < world_w - 10; x++) {
-            /* Rich non-periodic vertical bars so SAD shift is unique */
-            if (((x * 7 + y * 3) % 29) < 4 || (x % 17 == 0) || (x % 23 == 0)) {
-                world[(size_t)y * world_w + x] = 30;
+    for (uint32_t y = 16; y < world_h - 16; y++) {
+        for (uint32_t x = 16; x < world_w - 16; x++) {
+            /* Rich non-periodic pseudo-text strokes */
+            uint32_t h1 = (x * 13u + y * 7u + (x / 19u) * 31u) % 41u;
+            if (h1 < 5u || ((x % 29u) == 0 && (y % 7u) < 4u)) {
+                world[(size_t)y * world_w + x] = 28;
             }
         }
     }
     a7_strip_stitcher_t *st = a7_strip_stitcher_create(frame_w, world_h, true);
     assert(st != NULL);
-    for (uint32_t off = 0; off + frame_w <= world_w; off += 14) {
-        assert(a7_strip_stitcher_push_y8(st, world + off, world_w));
+    int step_idx = 0;
+    for (uint32_t off = 0; off + frame_w <= world_w; off += 18, step_idx++) {
+        int dy = (step_idx % 4 == 1) ? 2 : ((step_idx % 4 == 3) ? -2 : 0);
+        for (uint32_t y = 0; y < world_h; y++) {
+            int sy = (int)y + dy;
+            if (sy < 0) sy = 0;
+            if (sy >= (int)world_h) sy = (int)world_h - 1;
+            memcpy(fbuf + (size_t)y * frame_w, world + (size_t)sy * world_w + off, frame_w);
+            /* Inject bright static LED specular hotspot on right 22% of frame */
+            for (uint32_t gx = (frame_w * 78u) / 100u; gx < frame_w; gx++) {
+                fbuf[(size_t)y * frame_w + gx] = 255u;
+            }
+        }
+        assert(a7_strip_stitcher_push_y8(st, fbuf, frame_w));
     }
     a7_gray_img_t stitched = {0};
     assert(a7_strip_stitcher_finish(st, &stitched));
-    assert(stitched.w >= 190 && stitched.w <= 240 && stitched.h == world_h);
+    /* Fixed height = 120, dynamically elongated width > 1200 (crossed 1024 realloc!) */
+    assert(stitched.h == world_h);
+    assert(stitched.w >= 1200 && stitched.w <= 1600);
     a7_gray_img_free(&stitched);
     a7_strip_stitcher_destroy(st);
+    free(fbuf);
     free(world);
+
+    /* Dark-background (light text on dark card) bg & ink metrics test */
+    uint8_t *dark = make_synthetic_strip(200, 60, 40, 220, true);
+    a7_gray_img_t dimg = { dark, 200, 60 };
+    a7_strip_ink_metrics_t dm = {0};
+    a7_scan_measure_ink_metrics(&dimg, &dm);
+    assert(dm.paper_bg < 80 && dm.ink_ratio > 0.015f);
+    free(dark);
 
     /* 4. 10s Multi-line session + right-aligned lower figure composition + PNG & JSON export */
     a7_scan_options_t sopt;

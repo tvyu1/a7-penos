@@ -345,9 +345,12 @@ bool a7_ocr_scan_begin(a7_ocr_t *ocr, uint32_t width, uint32_t height, bool righ
             snprintf(ocr->last_err, sizeof(ocr->last_err), "ydstitch_start failed");
             return false;
         }
-    } else {
-        ocr->sw_stitcher = a7_strip_stitcher_create(width, height, right_hand);
     }
+
+    /* Always run our open-source pure-C 2D phase-correlation strip stitcher so every
+     * scan produces a clean fixed-height, dynamically-elongated strip PNG regardless
+     * of closed-source library internals. */
+    ocr->sw_stitcher = a7_strip_stitcher_create(width, height, right_hand);
 
     ocr->session_active = true;
     return true;
@@ -370,11 +373,14 @@ int a7_ocr_scan_push_y8(a7_ocr_t *ocr, const uint8_t *y8, uint32_t stride) {
     }
 
     ocr->frame_count++;
+    /* Feed pure-C 2D FFT phase-correlation stitcher every 2nd frame (~50fps at 100fps capture)
+     * so adjacent overlap has crisp 4-15px displacement while keeping single-core CPU light. */
+    if (ocr->sw_stitcher && (ocr->frame_count == 1u || (ocr->frame_count & 1u) == 1u)) {
+        (void)a7_strip_stitcher_push_y8(ocr->sw_stitcher, ocr->pack_buf, w);
+    }
+
     if (ocr->cfg.provider == A7_OCR_PROVIDER_NPU_LOCAL) {
         return a7_npu_ocr_push_y8(ocr->pack_buf);
-    }
-    if (ocr->sw_stitcher) {
-        (void)a7_strip_stitcher_push_y8(ocr->sw_stitcher, ocr->pack_buf, w);
     }
     return 0;
 }
@@ -482,29 +488,35 @@ bool a7_ocr_scan_finish(a7_ocr_t *ocr, a7_ocr_result_t *out) {
         return false;
     }
 
+    /* Always finalize our pure-C 2D phase-correlation long strip first */
+    if (ocr->sw_stitcher) {
+        a7_gray_img_t sw_img = {0};
+        if (a7_strip_stitcher_finish(ocr->sw_stitcher, &sw_img)) {
+            ocr->last_stitched_y8 = sw_img.data;
+            ocr->last_stitched_w = sw_img.w;
+            ocr->last_stitched_h = sw_img.h;
+        }
+        a7_strip_stitcher_destroy(ocr->sw_stitcher);
+        ocr->sw_stitcher = NULL;
+    }
+
     if (ocr->cfg.provider == A7_OCR_PROVIDER_NPU_LOCAL) {
         a7_npu_ocr_end();
-
-        /* Capture optical stitched strip from libYoudaoStitch.so before/around recognition */
-        uint8_t *sg = NULL;
-        uint32_t sw = 0, sh = 0;
-        if (a7_npu_ocr_get_stitched_img(&sg, &sw, &sh)) {
-            ocr->last_stitched_y8 = sg;
-            ocr->last_stitched_w = sw;
-            ocr->last_stitched_h = sh;
-        }
 
         int err_code = 0;
         bool ok = a7_npu_ocr_get_result(ocr->cfg.multi_line, out->raw_text, sizeof(out->raw_text), &err_code);
         a7_ocr_clean_text(out->raw_text);
 
-        /* Retry getting stitched img after get_ocr_result if it wasn't populated yet */
-        if (!ocr->last_stitched_y8 && a7_npu_ocr_get_stitched_img(&sg, &sw, &sh)) {
-            ocr->last_stitched_y8 = sg;
-            ocr->last_stitched_w = sw;
-            ocr->last_stitched_h = sh;
+        /* Only fall back to stock ydstitch_get_img or raw frame if pure-C stitcher produced nothing */
+        if (!ocr->last_stitched_y8) {
+            uint8_t *sg = NULL;
+            uint32_t sw = 0, sh = 0;
+            if (a7_npu_ocr_get_stitched_img(&sg, &sw, &sh)) {
+                ocr->last_stitched_y8 = sg;
+                ocr->last_stitched_w = sw;
+                ocr->last_stitched_h = sh;
+            }
         }
-        /* Final fallback: keep last raw frame so callers always have an image */
         if (!ocr->last_stitched_y8 && ocr->pack_buf && ocr->session_w > 0 && ocr->session_h > 0) {
             size_t nb = (size_t)ocr->session_w * (size_t)ocr->session_h;
             ocr->last_stitched_y8 = (uint8_t *)malloc(nb);
@@ -530,16 +542,6 @@ bool a7_ocr_scan_finish(a7_ocr_t *ocr, a7_ocr_result_t *out) {
     }
 
     /* External provider uses stitched strip PNG/PGM when available, else latest frame */
-    if (ocr->sw_stitcher) {
-        a7_gray_img_t sw_img = {0};
-        if (a7_strip_stitcher_finish(ocr->sw_stitcher, &sw_img)) {
-            ocr->last_stitched_y8 = sw_img.data;
-            ocr->last_stitched_w = sw_img.w;
-            ocr->last_stitched_h = sw_img.h;
-        }
-        a7_strip_stitcher_destroy(ocr->sw_stitcher);
-        ocr->sw_stitcher = NULL;
-    }
     if (!ocr->last_stitched_y8 && ocr->pack_buf && ocr->session_w > 0 && ocr->session_h > 0) {
         size_t nb = (size_t)ocr->session_w * (size_t)ocr->session_h;
         ocr->last_stitched_y8 = (uint8_t *)malloc(nb);
