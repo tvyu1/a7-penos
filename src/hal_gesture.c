@@ -13,14 +13,19 @@ static int32_t abs_i32(int32_t v) {
 }
 
 static bool point_in_ignore_rect(const a7_gesture_t *g, int32_t x, int32_t y) {
-    if (!g || !g->ignore_rect_active || g->ignore_w <= 0 || g->ignore_h <= 0) {
-        return false;
-    }
+    if (!g) return false;
     const int32_t pad = 6;
-    return x >= (g->ignore_x - pad) &&
-           x <= (g->ignore_x + g->ignore_w + pad) &&
-           y >= (g->ignore_y - pad) &&
-           y <= (g->ignore_y + g->ignore_h + pad);
+    if (g->ignore_rect_active && g->ignore_w > 0 && g->ignore_h > 0 &&
+        x >= (g->ignore_x - pad) && x <= (g->ignore_x + g->ignore_w + pad) &&
+        y >= (g->ignore_y - pad) && y <= (g->ignore_y + g->ignore_h + pad)) {
+        return true;
+    }
+    if (g->ignore2_active && g->ignore2_w > 0 && g->ignore2_h > 0 &&
+        x >= (g->ignore2_x - pad) && x <= (g->ignore2_x + g->ignore2_w + pad) &&
+        y >= (g->ignore2_y - pad) && y <= (g->ignore2_y + g->ignore2_h + pad)) {
+        return true;
+    }
+    return false;
 }
 
 void a7_gesture_init(a7_gesture_t *g) {
@@ -62,14 +67,25 @@ void a7_gesture_set_back_enabled(a7_gesture_t *g, bool enabled) {
 
 void a7_gesture_set_ignore_rect(a7_gesture_t *g, bool active,
                                 int32_t x, int32_t y, int32_t w, int32_t h) {
-    if (!g) {
-        return;
+    a7_gesture_set_ignore_rect_slot(g, 0, active, x, y, w, h);
+}
+
+void a7_gesture_set_ignore_rect_slot(a7_gesture_t *g, int slot, bool active,
+                                     int32_t x, int32_t y, int32_t w, int32_t h) {
+    if (!g) return;
+    if (slot == 1) {
+        g->ignore2_active = active;
+        g->ignore2_x = x;
+        g->ignore2_y = y;
+        g->ignore2_w = w;
+        g->ignore2_h = h;
+    } else {
+        g->ignore_rect_active = active;
+        g->ignore_x = x;
+        g->ignore_y = y;
+        g->ignore_w = w;
+        g->ignore_h = h;
     }
-    g->ignore_rect_active = active;
-    g->ignore_x = x;
-    g->ignore_y = y;
-    g->ignore_w = w;
-    g->ignore_h = h;
 }
 
 a7_gesture_event_t a7_gesture_feed(a7_gesture_t *g,

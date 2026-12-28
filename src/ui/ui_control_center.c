@@ -696,14 +696,15 @@ void a7_cc_init(lv_obj_t *layer_top, const a7_cc_config_t *cfg) {
 
     s_m_sub = lv_label_create(mcard);
     lv_obj_set_pos(s_m_sub, 82, 29);
-    lv_obj_set_width(s_m_sub, 146);
+    lv_obj_set_size(s_m_sub, 120, 18);
     lv_label_set_long_mode(s_m_sub, LV_LABEL_LONG_DOT);
     if (f12) lv_obj_set_style_text_font(s_m_sub, f12, 0);
     lv_obj_set_style_text_color(s_m_sub, lv_color_hex(0x9CA3AFu), 0);
 
     s_m_time = lv_label_create(mcard);
-    lv_obj_set_pos(s_m_time, 226, 29);
-    lv_obj_set_width(s_m_time, 76);
+    lv_obj_set_pos(s_m_time, 204, 29);
+    lv_obj_set_size(s_m_time, 98, 18);
+    lv_label_set_long_mode(s_m_time, LV_LABEL_LONG_CLIP);
     lv_obj_set_style_text_align(s_m_time, LV_TEXT_ALIGN_RIGHT, 0);
     if (f12) lv_obj_set_style_text_font(s_m_time, f12, 0);
     lv_obj_set_style_text_color(s_m_time, lv_color_hex(0x7C8496u), 0);

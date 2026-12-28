@@ -3,6 +3,7 @@
 #include "ui/ui_shade.h"
 #include "ui/ui_theme.h"
 #include "ui/ui_toast.h"
+#include "a7_playerd_ctl.h"
 #include "a7os/audio.h"
 #include "sys_files.h"
 #include "sys_log.h"
@@ -204,6 +205,7 @@ static void sync_audio_btn_ui(void) {
 
 static void *audio_play_thread(void *arg) {
     (void)arg;
+    (void)a7_playerd_pause_release_audio();
     (void)a7_audio_play_wav_ex(s_audio_path, &s_audio_cancel);
     s_audio_playing = false;
     return NULL;

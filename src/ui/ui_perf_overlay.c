@@ -9,7 +9,7 @@
 #include <string.h>
 #include <unistd.h>
 
-#define OVERLAY_W          186
+#define OVERLAY_W          206
 #define OVERLAY_H          42
 #define OVERLAY_REFRESH_MS 500u
 
@@ -182,6 +182,11 @@ static void on_overlay_released(lv_event_t *e) {
     }
 }
 
+static void on_overlay_close_clicked(lv_event_t *e) {
+    (void)e;
+    ui_perf_overlay_set_enabled(false, true);
+}
+
 void ui_perf_overlay_init(lv_obj_t *layer_top, a7_input_t *input, bool is_stage2) {
     ui_perf_overlay_deinit();
     s_input = input;
@@ -213,7 +218,7 @@ void ui_perf_overlay_init(lv_obj_t *layer_top, a7_input_t *input, bool is_stage2
     lv_obj_t *r1 = lv_obj_create(s_pill);
     ui_style_clear_container(r1);
     lv_obj_remove_flag(r1, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_size(r1, OVERLAY_W - 18, 16);
+    lv_obj_set_size(r1, OVERLAY_W - 44, 16);
     lv_obj_set_flex_flow(r1, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(r1, LV_FLEX_ALIGN_SPACE_BETWEEN,
                           LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
@@ -231,7 +236,7 @@ void ui_perf_overlay_init(lv_obj_t *layer_top, a7_input_t *input, bool is_stage2
     lv_obj_t *r2 = lv_obj_create(s_pill);
     ui_style_clear_container(r2);
     lv_obj_remove_flag(r2, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_size(r2, OVERLAY_W - 18, 16);
+    lv_obj_set_size(r2, OVERLAY_W - 44, 16);
     lv_obj_set_flex_flow(r2, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(r2, LV_FLEX_ALIGN_SPACE_BETWEEN,
                           LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
@@ -245,6 +250,18 @@ void ui_perf_overlay_init(lv_obj_t *layer_top, a7_input_t *input, bool is_stage2
     lv_label_set_text(s_row2_tmp, "--.-°C");
     lv_obj_set_style_text_font(s_row2_tmp, UI_FONT_14, 0);
     lv_obj_set_style_text_color(s_row2_tmp, UI_COLOR(UI_COL_MUTED), 0);
+
+    lv_obj_t *cls = lv_button_create(s_pill);
+    lv_obj_add_flag(cls, LV_OBJ_FLAG_FLOATING);
+    lv_obj_set_size(cls, 26, 26);
+    lv_obj_align(cls, LV_ALIGN_RIGHT_MID, 4, 0);
+    lv_obj_set_ext_click_area(cls, 6);
+    ui_style_button(cls, 0x334155u, UI_COL_TEXT, 13);
+    lv_obj_add_event_cb(cls, on_overlay_close_clicked, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *cls_lbl = lv_label_create(cls);
+    lv_obj_set_style_text_font(cls_lbl, UI_FONT_14, 0);
+    lv_label_set_text(cls_lbl, "×");
+    lv_obj_center(cls_lbl);
 
     ui_perf_overlay_reload_prefs();
 }

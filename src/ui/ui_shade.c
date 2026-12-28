@@ -3,6 +3,7 @@
 #include "ui/ui_perf_overlay.h"
 #include "ui/ui_theme.h"
 #include "ui/ui_toast.h"
+#include "a7_playerd_ctl.h"
 #include "sys_log.h"
 
 #include <stdio.h>
@@ -69,14 +70,49 @@ static bool on_cc_get_media(a7_cc_media_state_t *out, void *ud) {
         out->has_preview = false;
         return true;
     }
+    a7_playerd_pub_t pd;
+    if (a7_playerd_read_state(&pd) && pd.has_track && pd.state != 0u) {
+        out->kind = A7_CC_MEDIA_AUDIO;
+        out->playing = (pd.playing != 0);
+        snprintf(out->title, sizeof(out->title), "%s", pd.title[0] ? pd.title : "笔上音乐");
+        snprintf(out->subtitle, sizeof(out->subtitle), "%s",
+                 pd.artist[0] ? pd.artist : (pd.playing ? "笔上音乐 · 后台播放中" : "笔上音乐 · 已暂停"));
+        out->pos_ms = pd.pos_ms;
+        out->dur_ms = pd.dur_ms;
+        out->has_preview = (pd.has_cc_preview != 0);
+        if (out->has_preview) {
+            memcpy(out->preview_rgb565, pd.cc_preview_rgb565, sizeof(out->preview_rgb565));
+        }
+        return true;
+    }
     return false;
 }
 
 static void on_cc_media_cmd(a7_cc_media_cmd_t cmd, void *ud) {
     (void)ud;
-    if (cmd == A7_CC_MCMD_STOP || cmd == A7_CC_MCMD_TOGGLE_PLAY) {
-        ui_files_stop_audio();
+    char name[96] = {0};
+    bool playing = false;
+    if (ui_files_get_audio_state(name, sizeof(name), &playing) && playing) {
+        if (cmd == A7_CC_MCMD_STOP || cmd == A7_CC_MCMD_TOGGLE_PLAY) {
+            ui_files_stop_audio();
+        }
+        return;
     }
+    switch (cmd) {
+    case A7_CC_MCMD_TOGGLE_PLAY: (void)a7_playerd_toggle_pause(); break;
+    case A7_CC_MCMD_PREV_OR_REW: (void)a7_playerd_prev(); break;
+    case A7_CC_MCMD_NEXT_OR_FWD: (void)a7_playerd_next(); break;
+    case A7_CC_MCMD_STOP:        (void)a7_playerd_stop(); break;
+    default: break;
+    }
+}
+
+static void on_cc_volume(int vol_0_30, void *ud) {
+    (void)ud;
+    int pct = (vol_0_30 * 100 + 15) / 30;
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    (void)a7_playerd_set_volume_pct(pct);
 }
 
 void ui_shade_init(lv_obj_t *parent, a7_ui_ctx_t *ctx) {
@@ -92,6 +128,7 @@ void ui_shade_init(lv_obj_t *parent, a7_ui_ctx_t *ctx) {
     cfg.on_shade_state_changed = on_cc_state_changed;
     cfg.on_sleep = on_cc_sleep;
     cfg.on_screenshot = on_cc_screenshot;
+    cfg.on_volume_changed = on_cc_volume;
     cfg.get_overlay_enabled = on_cc_get_ov;
     cfg.set_overlay_enabled = on_cc_set_ov;
     cfg.get_debug_log = on_cc_get_log;

@@ -35,12 +35,18 @@ typedef struct {
     bool modal_active;
     bool back_enabled;
 
-    /* Floating overlay hit-box to exclude from edge gesture arming */
+    /* Floating overlay hit-boxes to exclude from edge gesture arming */
     bool    ignore_rect_active;
     int32_t ignore_x;
     int32_t ignore_y;
     int32_t ignore_w;
     int32_t ignore_h;
+
+    bool    ignore2_active;
+    int32_t ignore2_x;
+    int32_t ignore2_y;
+    int32_t ignore2_w;
+    int32_t ignore2_h;
 
     bool prev_down;
     bool armed_open;
@@ -67,6 +73,8 @@ void a7_gesture_set_state(a7_gesture_t *g, bool shade_open, bool modal_active);
 void a7_gesture_set_back_enabled(a7_gesture_t *g, bool enabled);
 void a7_gesture_set_ignore_rect(a7_gesture_t *g, bool active,
                                 int32_t x, int32_t y, int32_t w, int32_t h);
+void a7_gesture_set_ignore_rect_slot(a7_gesture_t *g, int slot, bool active,
+                                     int32_t x, int32_t y, int32_t w, int32_t h);
 
 /*
  * Feed raw touch point (x in 0..639, y in 0..171).

@@ -12,6 +12,7 @@
 #include "ui/ui_anim.h"
 #include "ui/ui_back_ind.h"
 #include "ui/ui_manager.h"
+#include "ui/ui_music_float.h"
 #include "ui/ui_perf_overlay.h"
 #include "ui/ui_control_center.h"
 #include "ui/ui_shade.h"
@@ -748,6 +749,7 @@ int main(int argc, char **argv) {
 
         if (screen_on) {
             ui_perf_overlay_tick(now);
+            ui_music_float_tick(now);
             a7_cc_tick(now);
             if (last_refresh_ms == 0 ||
                 (now >= last_refresh_ms && (now - last_refresh_ms) >= 1000u)) {

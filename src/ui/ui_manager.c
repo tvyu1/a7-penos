@@ -1,6 +1,7 @@
 #include "ui/ui_manager.h"
 #include "ui/ui_anim.h"
 #include "ui/ui_back_ind.h"
+#include "ui/ui_music_float.h"
 #include "ui/ui_perf_overlay.h"
 #include "ui/ui_shade.h"
 #include "ui/ui_theme.h"
@@ -421,6 +422,7 @@ void ui_manager_init(a7_ui_ctx_t *ctx,
         }
     }
 
+    ui_music_float_init(lv_layer_top(), ctx);
     ui_shade_init(scr, ctx);
     ui_perf_overlay_init(lv_layer_top(), ctx ? ctx->input : NULL, sys_hw_is_stage2());
     ui_back_ind_init(lv_layer_top());
@@ -437,6 +439,7 @@ void ui_manager_deinit(void) {
     ui_back_ind_deinit();
     ui_perf_overlay_deinit();
     ui_shade_deinit();
+    ui_music_float_deinit();
     ui_toast_deinit();
     lv_obj_t *scr = lv_screen_active();
     if (scr) {

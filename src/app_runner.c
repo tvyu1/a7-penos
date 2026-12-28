@@ -1,4 +1,5 @@
 #include "app_runner.h"
+#include "a7_playerd_ctl.h"
 #include "a7os/scanner.h"
 #include "a7os/system.h"
 
@@ -279,6 +280,12 @@ int app_runner_launch_ex(const a7_app_manifest_t *app,
     }
     if (!app || app->exec_path[0] != '/' || access(app->exec_path, X_OK) != 0) {
         return -1;
+    }
+
+    /* Yield tinyalsa exclusively to other audio apps (e.g. bilipen) while saving music breakpoint */
+    if (strcmp(app->id, "music") != 0 &&
+        ((app->permissions & A7_APP_PERM_AUDIO) != 0u || strcmp(app->id, "bilipen") == 0)) {
+        (void)a7_playerd_pause_release_audio();
     }
 
     hal_display_release(disp);
