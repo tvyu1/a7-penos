@@ -176,6 +176,7 @@ void a7_ocr_config_defaults(a7_ocr_config_t *out) {
     out->right_hand = true;
     out->insecure_tls = false;
     out->multi_line = false;
+    out->ten_line_mode = false;
     out->math_mode = false;
     out->format = A7_OCR_FORMAT_PLAIN;
     out->save_stitched_img = true;
@@ -264,6 +265,9 @@ bool a7_ocr_config_parse(const char *text, a7_ocr_config_t *out) {
                 any = true;
             } else if (strcmp(k, "multi_line") == 0) {
                 out->multi_line = (strcmp(v, "1") == 0 || strcmp(v, "true") == 0);
+                any = true;
+            } else if (strcmp(k, "ten_line") == 0 || strcmp(k, "ten_line_mode") == 0) {
+                out->ten_line_mode = (strcmp(v, "1") == 0 || strcmp(v, "true") == 0);
                 any = true;
             } else if (strcmp(k, "multi_line_window_ms") == 0) {
                 int wv = (int)strtol(v, NULL, 10);

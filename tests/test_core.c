@@ -741,6 +741,9 @@ static void test_v15_npu_back_overlay_and_files(void) {
 void a7_ocr_set_options(a7_ocr_t *ocr, bool multi_line, bool math_mode, a7_ocr_format_t fmt) {
     (void)ocr; (void)multi_line; (void)math_mode; (void)fmt;
 }
+void a7_ocr_set_ten_line(a7_ocr_t *ocr, bool enable) {
+    (void)ocr; (void)enable;
+}
 bool a7_ocr_scan_begin(a7_ocr_t *ocr, uint32_t width, uint32_t height, bool right_hand) {
     (void)ocr; (void)width; (void)height; (void)right_hand; return false;
 }
@@ -971,6 +974,79 @@ static void test_v2_multiline_math_stitch_and_youdao_asr(void) {
         "{\"action\":\"end\",\"end\":{\"code\":0,\"msg\":\"succ\"}}",
         atxt, sizeof(atxt), &is_fin, &is_end, &ecode, aerr, sizeof(aerr)));
     assert(is_end && ecode == 0);
+
+    /* 6. "一目十行" (Ten-line mode): multi-row segmentation (with realistic illumination
+     *    vignetting ramp), partial edge-row filtering, indentation/paragraph layout
+     *    preservation, and cross-sweep overlap deduplication */
+    const uint32_t tw = 520, th = 260;
+    uint8_t *timg = (uint8_t *)malloc((size_t)tw * th);
+    assert(timg != NULL);
+    /* Realistic illumination vignetting: brighter in middle (210), darker near edges (135) */
+    for (uint32_t y = 0; y < th; y++) {
+        for (uint32_t x = 0; x < tw; x++) {
+            int dx = (int)x - (int)(tw / 2u);
+            int dy = (int)y - (int)(th / 2u);
+            int drop = (dx * dx) / 1400 + (dy * dy) / 500;
+            if (drop > 75) drop = 75;
+            timg[(size_t)y * tw + x] = (uint8_t)(210 - drop);
+        }
+    }
+    /* Left solid black bezel (0..39) to test auto bezel skip */
+    for (uint32_t y = 0; y < th; y++) memset(timg + (size_t)y * tw, 15, 40);
+    /* Row 1: y=[18..62], x=[60..320] (base indent) */
+    for (uint32_t y = 18; y <= 62; y++)
+        for (uint32_t x = 60; x <= 320; x++)
+            if (((x / 5u) & 1u) == 0 && (y % 4u) < 3u) timg[(size_t)y * tw + x] = 30;
+    /* Row 2: y=[82..126], x=[130..440] (indented +70px -> ~2 spaces) */
+    for (uint32_t y = 82; y <= 126; y++)
+        for (uint32_t x = 130; x <= 440; x++)
+            if (((x / 5u) & 1u) == 0 && (y % 4u) < 3u) timg[(size_t)y * tw + x] = 30;
+    /* Row 3: y=[184..228], x=[60..410] (large gap=58px -> paragraph break) */
+    for (uint32_t y = 184; y <= 228; y++)
+        for (uint32_t x = 60; x <= 410; x++)
+            if (((x / 5u) & 1u) == 0 && (y % 4u) < 3u) timg[(size_t)y * tw + x] = 30;
+    /* Partial bottom-edge half-cut row: y=[248..259] (height 12px << 45px -> must be filtered!) */
+    for (uint32_t y = 248; y < th; y++)
+        for (uint32_t x = 60; x <= 380; x++)
+            if (((x / 5u) & 1u) == 0) timg[(size_t)y * tw + x] = 30;
+
+    a7_gray_img_t strip_tl = { timg, tw, th };
+    a7_text_row_t rows[A7_TENLINE_MAX_ROWS];
+    size_t nr = a7_scan_segment_text_rows(&strip_tl, rows, A7_TENLINE_MAX_ROWS);
+    assert(nr == 3);
+    assert(rows[0].x0 >= 55 && rows[0].x0 <= 65);
+    assert(rows[0].x1 >= 315 && rows[0].x1 <= 330); /* tight crop immune to right vignetting */
+    assert(rows[1].indent_px >= 60);
+    assert(rows[2].para_break);
+    free(timg);
+
+    /* Cross-sweep fuzzy overlap deduplication (sweep1=[1,2,3], sweep2=[2',3,4,5]) */
+    a7_doc_line_t doc[16];
+    memset(doc, 0, sizeof(doc));
+    a7_doc_line_t sw1[3] = {
+        { "1.不私自下水游泳；", 0, false },
+        { "2.不擅自与他人结伴游", 2, false },
+        { "3.不在无家长或教师带领的情况下游泳；", 0, false }
+    };
+    a7_doc_line_t sw2[4] = {
+        { "2.不擅自与他人结伴游泳；", 2, false }, /* fuller version replaces truncated sw1[1] */
+        { "3.不在无家长或教师带领的情况下游泳;", 0, false }, /* minor punctuation diff -> deduped */
+        { "4.不到无安全设施的水域游泳；", 0, false },
+        { "5.不到不熟悉的水域游泳；", 0, true }
+    };
+    size_t dc = a7_scan_tenline_merge_lines(doc, 0, 16, sw1, 3);
+    assert(dc == 3);
+    dc = a7_scan_tenline_merge_lines(doc, dc, 16, sw2, 4);
+    assert(dc == 5);
+    assert(strstr(doc[1].text, "结伴游泳") != NULL); /* upgraded to fuller version */
+    assert(doc[1].indent_spaces == 2);
+    assert(doc[4].para_break);
+
+    char rendered[1024];
+    bool rmath = false;
+    a7_scan_tenline_render_doc(doc, dc, false, A7_OCR_FORMAT_PLAIN, rendered, sizeof(rendered), &rmath);
+    assert(strstr(rendered, "\n  2.不擅自与他人结伴游泳") != NULL);
+    assert(strstr(rendered, "\n\n5.不到不熟悉的水域游泳") != NULL);
 }
 
 int main(void) {

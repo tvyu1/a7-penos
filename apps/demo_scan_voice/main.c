@@ -163,6 +163,7 @@ static const char *math_btn_text(const a7_scan_options_t *opt) {
 
 static void persist_scan_options(demo_ctx_t *d) {
     d->ocr_cfg.multi_line = d->scan_opt.multi_line;
+    d->ocr_cfg.ten_line_mode = d->scan_opt.ten_line_mode;
     d->ocr_cfg.multi_line_window_ms = (int)d->scan_opt.window_ms;
     d->ocr_cfg.math_mode = d->scan_opt.math_mode;
     d->ocr_cfg.format = d->scan_opt.format;
@@ -173,9 +174,16 @@ static void persist_scan_options(demo_ctx_t *d) {
 
 static void sync_scan_controls(demo_ctx_t *d) {
     if (d->btn_multi && d->lbl_multi) {
-        lv_obj_set_style_bg_color(d->btn_multi,
-                                  UI_COLOR(d->scan_opt.multi_line ? UI_COL_BLUE : UI_COL_SURFACE_HI), 0);
-        lv_label_set_text(d->lbl_multi, d->scan_opt.multi_line ? "多行:开" : "多行:关");
+        if (d->scan_opt.ten_line_mode) {
+            lv_obj_set_style_bg_color(d->btn_multi, UI_COLOR(UI_COL_GREEN), 0);
+            lv_label_set_text(d->lbl_multi, "一目十行");
+        } else if (d->scan_opt.multi_line) {
+            lv_obj_set_style_bg_color(d->btn_multi, UI_COLOR(UI_COL_BLUE), 0);
+            lv_label_set_text(d->lbl_multi, "多行:开");
+        } else {
+            lv_obj_set_style_bg_color(d->btn_multi, UI_COLOR(UI_COL_SURFACE_HI), 0);
+            lv_label_set_text(d->lbl_multi, "单行");
+        }
     }
     if (d->btn_math && d->lbl_math) {
         lv_obj_set_style_bg_color(d->btn_math,
@@ -604,12 +612,25 @@ static void on_primary_scan_clicked(lv_event_t *e) {
 static void on_multi_toggle_clicked(lv_event_t *e) {
     demo_ctx_t *d = (demo_ctx_t *)lv_event_get_user_data(e);
     if (d->scan_recording || d->ocr_busy) return;
-    d->scan_opt.multi_line = !d->scan_opt.multi_line;
+    /* Cycle: 单行 -> 多行(10s) -> 一目十行(全行识别+跨扫去重保格式) -> 单行 */
+    if (!d->scan_opt.multi_line && !d->scan_opt.ten_line_mode) {
+        d->scan_opt.multi_line = true;
+        d->scan_opt.ten_line_mode = false;
+    } else if (d->scan_opt.multi_line && !d->scan_opt.ten_line_mode) {
+        d->scan_opt.multi_line = true;
+        d->scan_opt.ten_line_mode = true;
+    } else {
+        d->scan_opt.multi_line = false;
+        d->scan_opt.ten_line_mode = false;
+    }
     persist_scan_options(d);
     sync_scan_controls(d);
-    a7_app_toast(d->app,
-                 d->scan_opt.multi_line ? "多行模式:开 (10秒内连续扫/配图右对齐)" : "已切回单行速扫",
-                 1600);
+    const char *tip = d->scan_opt.ten_line_mode
+                          ? "一目十行:开 (视野多行全识 · 自动去重保格式)"
+                          : (d->scan_opt.multi_line
+                                 ? "多行模式:开 (10秒续扫 · 配图右对齐)"
+                                 : "已切回单行速扫");
+    a7_app_toast(d->app, tip, 1600);
 }
 
 static void on_math_toggle_clicked(lv_event_t *e) {
@@ -1231,7 +1252,7 @@ static void build_ui(demo_ctx_t *d) {
                           LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_style_pad_column(scan_btns, 5, 0);
 
-    d->btn_multi = make_action_btn(scan_btns, "多行:关", UI_COL_SURFACE_HI,
+    d->btn_multi = make_action_btn(scan_btns, "单行", UI_COL_SURFACE_HI,
                                    on_multi_toggle_clicked, d, &d->lbl_multi);
     d->btn_math = make_action_btn(scan_btns, "数学:关", UI_COL_SURFACE_HI,
                                   on_math_toggle_clicked, d, &d->lbl_math);

@@ -40,6 +40,7 @@ typedef struct {
     bool right_hand;
     bool insecure_tls;
     bool multi_line;         /* Toggleable multi-line scanning mode */
+    bool ten_line_mode;      /* Toggleable "一目十行" multi-row full-FOV OCR + dedup + layout */
     bool math_mode;          /* Toggleable math normalization & formula formatting */
     a7_ocr_format_t format;  /* Output format: plain | latex | markdown */
     bool save_stitched_img;  /* Auto-save stitched strip/composite PNG */
@@ -75,6 +76,14 @@ bool        a7_ocr_is_npu_ready(const a7_ocr_t *ocr);
 const char *a7_ocr_provider_name(a7_ocr_provider_t provider);
 const char *a7_ocr_last_error(const a7_ocr_t *ocr);
 void        a7_ocr_set_options(a7_ocr_t *ocr, bool multi_line, bool math_mode, a7_ocr_format_t fmt);
+void        a7_ocr_set_ten_line(a7_ocr_t *ocr, bool enable);
+/* Recognize all visible horizontal text rows inside a stitched grayscale strip (一目十行).
+ * Filters partial-cut edge rows, preserves relative indentation & paragraph blank lines. */
+bool        a7_ocr_recognize_tenline_y8(a7_ocr_t *ocr,
+                                        const uint8_t *gray_y8,
+                                        uint32_t w,
+                                        uint32_t h,
+                                        a7_ocr_result_t *out);
 
 /* Streaming multi-frame pen-slide scanning session */
 bool a7_ocr_scan_begin(a7_ocr_t *ocr, uint32_t width, uint32_t height, bool right_hand);

@@ -66,6 +66,7 @@ void a7_scan_options_defaults(a7_scan_options_t *out) {
     if (!out) return;
     memset(out, 0, sizeof(*out));
     out->multi_line = false;
+    out->ten_line_mode = false;
     out->window_ms = A7_SCAN_DEFAULT_WINDOW_MS;
     out->figure_gap_ms = A7_SCAN_DEFAULT_FIG_GAP_MS;
     out->math_mode = false;
@@ -80,6 +81,7 @@ void a7_scan_options_from_ocr_cfg(const a7_ocr_config_t *cfg, a7_scan_options_t 
     a7_scan_options_defaults(out);
     if (!cfg || !out) return;
     out->multi_line = cfg->multi_line;
+    out->ten_line_mode = cfg->ten_line_mode;
     out->window_ms = (cfg->multi_line_window_ms >= 2000 && cfg->multi_line_window_ms <= 30000)
                          ? (uint32_t)cfg->multi_line_window_ms
                          : A7_SCAN_DEFAULT_WINDOW_MS;
@@ -145,6 +147,7 @@ void a7_scan_session_set_options(a7_scan_session_t *sess, const a7_scan_options_
     }
     if (sess->ocr) {
         a7_ocr_set_options(sess->ocr, sess->opt.multi_line, sess->opt.math_mode, sess->opt.format);
+        a7_ocr_set_ten_line(sess->ocr, sess->opt.ten_line_mode);
     }
 }
 
@@ -168,6 +171,7 @@ bool a7_scan_session_begin_stroke(a7_scan_session_t *sess, uint32_t width, uint3
 
     /* Keep OCR engine options in sync before each stroke */
     a7_ocr_set_options(sess->ocr, sess->opt.multi_line, sess->opt.math_mode, sess->opt.format);
+    a7_ocr_set_ten_line(sess->ocr, sess->opt.ten_line_mode);
     if (!a7_ocr_scan_begin(sess->ocr, width, height, sess->opt.right_hand)) {
         return false;
     }
@@ -541,6 +545,10 @@ bool a7_scan_session_finalize(a7_scan_session_t *sess, a7_study_payload_t *out) 
     uint32_t frames = 0;
     bool any_math = false;
 
+    a7_doc_line_t doc_lines[A7_TENLINE_MAX_DOC_LINES];
+    size_t doc_cnt = 0;
+    bool use_tenline_dedup = sess->opt.ten_line_mode;
+
     for (uint32_t i = 0; i < sess->count; i++) {
         const a7_scan_stroke_t *st = &sess->strokes[i];
         frames += st->frame_count;
@@ -558,23 +566,58 @@ bool a7_scan_session_finalize(a7_scan_session_t *sess, a7_study_payload_t *out) 
         } else {
             text_lines++;
             if (st->raw_text[0] != '\0') {
-                char p_line[768], l_line[768], f_line[768];
-                bool hm = false;
-                if (sess->opt.math_mode) {
-                    (void)a7_scan_math_normalize(st->raw_text, p_line, sizeof(p_line));
-                    (void)a7_scan_math_to_latex(st->raw_text, l_line, sizeof(l_line), true);
+                if (use_tenline_dedup || strchr(st->raw_text, '\n') != NULL) {
+                    /* Split multi-row stroke text preserving indentation & blank lines,
+                     * then deduplicate overlapping rows across sweeps! */
+                    a7_doc_line_t inc[A7_TENLINE_MAX_ROWS];
+                    size_t icnt = 0;
+                    const char *p = st->raw_text;
+                    bool next_para = false;
+                    while (*p && icnt < A7_TENLINE_MAX_ROWS) {
+                        const char *nl = strchr(p, '\n');
+                        size_t len = nl ? (size_t)(nl - p) : strlen(p);
+                        size_t sp = 0;
+                        while (sp < len && p[sp] == ' ') sp++;
+                        if (sp == len) {
+                            next_para = true;
+                        } else {
+                            a7_doc_line_t *dl = &inc[icnt];
+                            memset(dl, 0, sizeof(*dl));
+                            dl->indent_spaces = (uint8_t)(sp > 8u ? 8u : sp);
+                            dl->para_break = next_para;
+                            next_para = false;
+                            size_t clen = len - sp;
+                            if (clen >= sizeof(dl->text)) clen = sizeof(dl->text) - 1u;
+                            memcpy(dl->text, p + sp, clen);
+                            dl->text[clen] = '\0';
+                            icnt++;
+                        }
+                        if (!nl) break;
+                        p = nl + 1;
+                    }
+                    doc_cnt = a7_scan_tenline_merge_lines(doc_lines, doc_cnt,
+                                                          A7_TENLINE_MAX_DOC_LINES, inc, icnt);
+                    snprintf(out->strokes[i].fmt_text, sizeof(out->strokes[i].fmt_text),
+                             "%.383s", st->fmt_text[0] ? st->fmt_text : st->raw_text);
                 } else {
-                    snprintf(p_line, sizeof(p_line), "%s", st->raw_text);
-                    snprintf(l_line, sizeof(l_line), "%s", st->raw_text);
-                }
-                (void)a7_scan_format_line(st->raw_text, sess->opt.math_mode, sess->opt.format,
-                                          f_line, sizeof(f_line), &hm);
-                if (hm) any_math = true;
-                snprintf(out->strokes[i].fmt_text, sizeof(out->strokes[i].fmt_text), "%.383s", f_line);
+                    char p_line[768], l_line[768], f_line[768];
+                    bool hm = false;
+                    if (sess->opt.math_mode) {
+                        (void)a7_scan_math_normalize(st->raw_text, p_line, sizeof(p_line));
+                        (void)a7_scan_math_to_latex(st->raw_text, l_line, sizeof(l_line), true);
+                    } else {
+                        snprintf(p_line, sizeof(p_line), "%s", st->raw_text);
+                        snprintf(l_line, sizeof(l_line), "%s", st->raw_text);
+                    }
+                    (void)a7_scan_format_line(st->raw_text, sess->opt.math_mode, sess->opt.format,
+                                              f_line, sizeof(f_line), &hm);
+                    if (hm) any_math = true;
+                    snprintf(out->strokes[i].fmt_text, sizeof(out->strokes[i].fmt_text), "%.383s", f_line);
 
-                append_line(out->plain_text, sizeof(out->plain_text), p_line);
-                append_line(out->latex_text, sizeof(out->latex_text), l_line);
-                append_line(out->formatted_text, sizeof(out->formatted_text), f_line);
+                    append_line(out->plain_text, sizeof(out->plain_text), p_line);
+                    append_line(out->latex_text, sizeof(out->latex_text), l_line);
+                    append_line(out->formatted_text, sizeof(out->formatted_text), f_line);
+                }
             }
         }
 
@@ -589,6 +632,18 @@ bool a7_scan_session_finalize(a7_scan_session_t *sess, a7_study_payload_t *out) 
                 out->strokes[i].strip_png_path[0] = '\0';
             }
         }
+    }
+
+    if (doc_cnt > 0) {
+        bool hm1 = false, hm2 = false, hm3 = false;
+        a7_scan_tenline_render_doc(doc_lines, doc_cnt, sess->opt.math_mode, A7_OCR_FORMAT_PLAIN,
+                                   out->plain_text, sizeof(out->plain_text), &hm1);
+        a7_scan_tenline_render_doc(doc_lines, doc_cnt, true, A7_OCR_FORMAT_LATEX,
+                                   out->latex_text, sizeof(out->latex_text), &hm2);
+        a7_scan_tenline_render_doc(doc_lines, doc_cnt, sess->opt.math_mode, sess->opt.format,
+                                   out->formatted_text, sizeof(out->formatted_text), &hm3);
+        if (hm1 || hm3) any_math = true;
+        text_lines = (uint32_t)doc_cnt;
     }
 
     if (out->formatted_text[0] == '\0' && fig_cnt > 0) {

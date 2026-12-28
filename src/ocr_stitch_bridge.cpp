@@ -8,6 +8,22 @@
 
 namespace {
 
+struct StockCvMat {
+    int flags;
+    int dims;
+    int rows;
+    int cols;
+    uint8_t *data;
+    const uint8_t *datastart;
+    const uint8_t *dataend;
+    const uint8_t *datalimit;
+    void *allocator;
+    void *u;
+    int *size_p;
+    size_t *step_p;
+    size_t step_buf[2];
+};
+
 using fn_load_ocr_t = int (*)(const std::string &, const std::string &);
 using fn_release_ocr_t = int (*)(void);
 using fn_start_t = int (*)(int, int, bool);
@@ -15,6 +31,7 @@ using fn_push_raw_t = int (*)(unsigned char *, std::string &, bool);
 using fn_end_t = void (*)(void);
 using fn_get_result_t = std::string (*)(bool, bool, int *, int *);
 using fn_get_img_t = int (*)(unsigned char **, int *, int *, int);
+using fn_yocr_rec_t = std::string (*)(const StockCvMat &, bool &);
 using fn_toggle_t = void (*)(void);
 
 struct NpuBridgeState {
@@ -27,6 +44,7 @@ struct NpuBridgeState {
     fn_end_t end = nullptr;
     fn_get_result_t get_result = nullptr;
     fn_get_img_t get_img = nullptr;
+    fn_yocr_rec_t yocr_rec = nullptr;
     fn_toggle_t enable_hw = nullptr;
     fn_toggle_t disable_hw = nullptr;
     fn_toggle_t enable_cqa = nullptr;
@@ -117,6 +135,7 @@ extern "C" bool a7_npu_ocr_load(const char *lib_dir, const char *model_dir,
     g_npu.end = reinterpret_cast<fn_end_t>(dlsym(g_npu.stitch_handle, "ydstitch_end"));
     g_npu.get_result = reinterpret_cast<fn_get_result_t>(dlsym(g_npu.stitch_handle, "ydstitch_get_ocr_result"));
     g_npu.get_img = reinterpret_cast<fn_get_img_t>(dlsym(g_npu.stitch_handle, "ydstitch_get_img"));
+    g_npu.yocr_rec = reinterpret_cast<fn_yocr_rec_t>(dlsym(g_npu.stitch_handle, "_Z14yocr_recognizeB5cxx11RKN2cv3MatERb"));
     g_npu.enable_hw = reinterpret_cast<fn_toggle_t>(dlsym(g_npu.stitch_handle, "ydstitch_enable_handwritten"));
     g_npu.disable_hw = reinterpret_cast<fn_toggle_t>(dlsym(g_npu.stitch_handle, "ydstitch_disable_handwritten"));
     g_npu.enable_cqa = reinterpret_cast<fn_toggle_t>(dlsym(g_npu.stitch_handle, "ydstitch_enable_choiceqa"));
@@ -164,6 +183,7 @@ extern "C" void a7_npu_ocr_unload(void) {
     g_npu.end = nullptr;
     g_npu.get_result = nullptr;
     g_npu.get_img = nullptr;
+    g_npu.yocr_rec = nullptr;
     g_npu.enable_hw = nullptr;
     g_npu.disable_hw = nullptr;
     g_npu.enable_cqa = nullptr;
@@ -249,6 +269,36 @@ extern "C" bool a7_npu_ocr_get_stitched_img(uint8_t **out_gray, uint32_t *out_w,
     *out_w = static_cast<uint32_t>(w);
     *out_h = static_cast<uint32_t>(h);
     return true;
+}
+
+extern "C" bool a7_npu_ocr_recognize_line_y8(const uint8_t *gray, uint32_t w, uint32_t h,
+                                             char *out_text, size_t text_sz) {
+    if (out_text && text_sz > 0) out_text[0] = '\0';
+    if (!g_npu.loaded || !g_npu.yocr_rec || !gray || w < 8u || h < 8u || w > 4800u || h > 512u) {
+        return false;
+    }
+
+    StockCvMat mat;
+    memset(&mat, 0, sizeof(mat));
+    mat.flags = 0x42FF4000; /* CV_MAGIC_VAL | CV_CONTINUOUS_FLAG | CV_8UC1 */
+    mat.dims = 2;
+    mat.rows = static_cast<int>(h);
+    mat.cols = static_cast<int>(w);
+    mat.data = const_cast<uint8_t *>(gray);
+    mat.datastart = gray;
+    mat.dataend = gray + static_cast<size_t>(w) * static_cast<size_t>(h);
+    mat.datalimit = mat.dataend;
+    mat.size_p = &mat.rows;
+    mat.step_buf[0] = static_cast<size_t>(w);
+    mat.step_buf[1] = 1u;
+    mat.step_p = mat.step_buf;
+
+    bool flag = false;
+    std::string res = g_npu.yocr_rec(mat, flag);
+    if (out_text && text_sz > 0) {
+        snprintf(out_text, text_sz, "%s", res.c_str());
+    }
+    return !res.empty();
 }
 
 extern "C" bool a7_npu_ocr_set_handwritten(bool enable) {

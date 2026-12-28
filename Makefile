@@ -36,7 +36,7 @@ LVGL_OBJS := $(patsubst third_party/lvgl/src/%.c,$(BUILD_DIR)/lvgl/%.o,$(LVGL_SR
 # Standalone HAL & Algorithm SDK (liba7hal.a)
 HAL_C_SRCS   := src/hal_scanner.c src/hal_audio.c src/sys_prefs.c \
                 src/ocr_parse.c src/hal_ocr.c src/scan_math.c \
-                src/scan_stitch.c src/scan_session.c \
+                src/scan_stitch.c src/scan_tenline.c src/scan_session.c \
                 src/asr_parse.c src/asr_youdao_ws.c src/hal_asr.c \
                 src/a7_ipc_client.c src/sys_ipc_parse.c
 HAL_CXX_SRCS := src/ocr_stitch_bridge.cpp
@@ -55,7 +55,7 @@ APP_SDK_OBJS := $(patsubst src/%.c,$(BUILD_DIR)/app/%.o,$(APP_SDK_SRCS))
 # Core Desktop Shell (a7-shell: pure C, lean RSS, zero libstdc++ dependency)
 SHELL_EXCLUDE := src/a7_app_runtime.c src/a7_app_shade.c src/a7_ipc_client.c \
                  src/ocr_parse.c src/hal_ocr.c src/scan_math.c \
-                 src/scan_stitch.c src/scan_session.c \
+                 src/scan_stitch.c src/scan_tenline.c src/scan_session.c \
                  src/asr_parse.c src/asr_youdao_ws.c src/hal_asr.c \
                  src/fonts/font_cn_full_18.c
 SHELL_SRCS    := $(filter-out $(SHELL_EXCLUDE),$(wildcard src/*.c src/ui/*.c src/fonts/*.c))
@@ -64,7 +64,7 @@ SHELL_OBJS    := $(patsubst src/%.c,$(BUILD_DIR)/app/%.o,$(SHELL_SRCS))
 TEST_SRCS := tests/test_core.c src/hal_rotate.c src/hal_gesture.c src/hal_scanner.c \
              src/hal_audio.c src/sys_hw_parse.c src/sys_wifi_parse.c src/sys_prefs.c \
              src/sys_ipc_parse.c src/sys_files.c src/ocr_parse.c src/asr_parse.c \
-             src/scan_math.c src/scan_stitch.c src/scan_session.c
+             src/scan_math.c src/scan_stitch.c src/scan_tenline.c src/scan_session.c
 
 .PHONY: all clean test strip
 

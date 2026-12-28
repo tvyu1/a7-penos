@@ -48,6 +48,7 @@ SC2356 100fps Y8 帧流
 | --- | --- | --- |
 | `provider` | `npu_local` | `npu_local`（离线 RV1106 NPU）\| `http_api`（云端视觉/公式 OCR）\| `hook` |
 | `multi_line` | `0` | `0`=单行速扫，`1`=多行续扫（可实时开关） |
+| `ten_line` | `0` | `0`=标准居中单行识别，`1`=**一目十行模式**（识别视野内上下全部完整小字行 + 跨扫自动去重 + 保留缩进/空行排版） |
 | `multi_line_window_ms` | `10000` | 多行续扫时间窗（ms，范围 `2000..30000`，默认 10 秒） |
 | `figure_gap_ms` | `3500` | 自动判别不连续配图的停顿辅助阈值（ms） |
 | `math_mode` | `0` | `0`=关闭数学规整，`1`=启用数学纠错与公式格式转换 |
@@ -135,7 +136,8 @@ if (a7_scan_session_should_finalize(sess, now_ms)) {
 
 ### 4.2 关键辅助函数
 
-- **动态热切换开关**：`a7_scan_session_set_options(sess, &opt)`
+- **一目十行多行切分、去重与保格式**：`a7_scan_segment_text_rows()`、`a7_scan_line_similarity()`、`a7_scan_tenline_merge_lines()`、`a7_scan_tenline_render_doc()`、`a7_ocr_recognize_tenline_y8()`
+- **动态热切换开关**：`a7_scan_session_set_options(sess, &opt)`、`a7_ocr_set_ten_line(ocr, enable)`
 - **误扫撤销上一条**：`a7_scan_session_undo_last(sess)`
 - **剩余续扫倒计时**：`a7_scan_session_remaining_ms(sess, now_ms)`
 - **数学独立工具**：`a7_scan_text_has_math()`, `a7_scan_math_normalize()`, `a7_scan_math_to_latex()`, `a7_scan_format_line()`

@@ -30,6 +30,8 @@ extern "C" {
 #define A7_SCAN_DEFAULT_FIG_GAP_MS    3500u
 #define A7_SCAN_DEFAULT_SAVE_DIR      "/userdisk/a7os/scans"
 #define A7_SCAN_MAX_STROKES           16u
+#define A7_TENLINE_MAX_ROWS           12u
+#define A7_TENLINE_MAX_DOC_LINES      64u
 #define A7_SCAN_MAX_STRIP_W           2400u
 #define A7_SCAN_MAX_STRIP_H           420u
 #define A7_SCAN_MAX_CANVAS_W          2400u
@@ -151,10 +153,57 @@ void a7_scan_gray_to_rgb565_fit(const uint8_t *y8,
                                 int dst_w, int dst_h,
                                 uint16_t bg_rgb565);
 
+/* ---------------- Ten-Line (一目十行) Row Segmentation, Dedup & Layout API ---------------- */
+
+typedef struct {
+    uint32_t x0;
+    uint32_t y0;
+    uint32_t x1;
+    uint32_t y1;
+    uint32_t row_h;
+    uint32_t indent_px;     /* Left offset relative to the leftmost row in this strip */
+    uint32_t gap_above_px;  /* Vertical gap from previous detected row */
+    bool     para_break;    /* True if gap_above_px indicates a paragraph blank line */
+} a7_text_row_t;
+
+typedef struct {
+    char     text[384];     /* Recognized text (without synthetic leading indent spaces) */
+    uint8_t  indent_spaces; /* Preserved relative indentation spaces (0..8) */
+    bool     para_break;    /* Emit an empty line before this row */
+} a7_doc_line_t;
+
+/* Segment all complete horizontal text rows in a stitched strip (auto-skips dark borders
+ * and filters half-cut partial rows touching top/bottom edges). Returns row count [0..max_rows]. */
+size_t a7_scan_segment_text_rows(const a7_gray_img_t *strip,
+                                 a7_text_row_t *out_rows,
+                                 size_t max_rows);
+
+/* Normalized UTF-8 character similarity [0.0..1.0] ignoring spaces/minor punctuation */
+float a7_scan_line_similarity(const char *a, const char *b);
+
+/* Merge newly recognized rows from a ten-line sweep into an accumulating document buffer,
+ * automatically deduplicating overlapping rows across sweeps (keeping the fuller text)
+ * while preserving line breaks, indentation, and paragraph spacing. */
+size_t a7_scan_tenline_merge_lines(a7_doc_line_t *doc,
+                                   size_t doc_count,
+                                   size_t doc_cap,
+                                   const a7_doc_line_t *incoming,
+                                   size_t incoming_count);
+
+/* Format deduplicated document lines into output text (preserving indent & paragraph breaks) */
+void a7_scan_tenline_render_doc(const a7_doc_line_t *doc,
+                                size_t doc_count,
+                                bool math_mode,
+                                a7_ocr_format_t format,
+                                char *out_text,
+                                size_t out_sz,
+                                bool *out_has_math);
+
 /* ---------------- High-Level Multi-Line Scan & Study Session SDK ---------------- */
 
 typedef struct {
     bool            multi_line;         /* False: single-line immediate finish; True: 10s continuation */
+    bool            ten_line_mode;      /* True: "一目十行" full-FOV multi-row OCR + cross-sweep dedup */
     uint32_t        window_ms;          /* Default 10000 ms (clamped 2000..30000) */
     uint32_t        figure_gap_ms;      /* Pause threshold hint (default 3500 ms) */
     bool            math_mode;          /* Enable math normalization & formula conversion */

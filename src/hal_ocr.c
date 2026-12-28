@@ -206,8 +206,9 @@ bool a7_ocr_config_save(const char *path, const a7_ocr_config_t *cfg) {
             "model_dir=%s\n"
             "lib_dir=%s\n"
             "right_hand=%d\n"
-            "# Toggleable multi-line scanning & 10s continuation window\n"
+            "# Toggleable multi-line scanning, ten-line (一目十行) & 10s continuation window\n"
             "multi_line=%d\n"
+            "ten_line=%d\n"
             "multi_line_window_ms=%d\n"
             "figure_gap_ms=%d\n"
             "# Toggleable math recognition & output format: plain | latex | markdown\n"
@@ -229,6 +230,7 @@ bool a7_ocr_config_save(const char *path, const a7_ocr_config_t *cfg) {
             cfg->lib_dir[0] ? cfg->lib_dir : A7OS_OCR_DEFAULT_LIB,
             cfg->right_hand ? 1 : 0,
             cfg->multi_line ? 1 : 0,
+            cfg->ten_line_mode ? 1 : 0,
             cfg->multi_line_window_ms >= 2000 ? cfg->multi_line_window_ms : 10000,
             cfg->figure_gap_ms >= 500 ? cfg->figure_gap_ms : 3500,
             cfg->math_mode ? 1 : 0,
@@ -259,6 +261,179 @@ void a7_ocr_set_options(a7_ocr_t *ocr, bool multi_line, bool math_mode, a7_ocr_f
     ocr->cfg.multi_line = multi_line;
     ocr->cfg.math_mode = math_mode;
     ocr->cfg.format = fmt;
+}
+
+void a7_ocr_set_ten_line(a7_ocr_t *ocr, bool enable) {
+    if (!ocr) return;
+    ocr->cfg.ten_line_mode = enable;
+}
+
+static bool crop_col_is_paper(const uint8_t *src, uint32_t sw, uint32_t sh,
+                              uint32_t x, uint32_t sy0, uint32_t sy1, uint8_t bg) {
+    if (bg < 120u) return true;
+    uint32_t paper = 0, total = 0;
+    for (uint32_t y = sy0; y <= sy1 && y < sh; y += 2u) {
+        if (src[(size_t)y * sw + x] >= 95u) paper++;
+        total++;
+    }
+    return (total > 0) && (paper * 4u >= total);
+}
+
+static uint8_t *extract_padded_row_y8(const uint8_t *src, uint32_t sw, uint32_t sh,
+                                      const a7_text_row_t *r, uint8_t bg,
+                                      uint32_t *out_w, uint32_t *out_h) {
+    const uint32_t pad_x = 24u;
+    const uint32_t pad_y = 12u;
+    uint32_t sy0 = (r->y0 > 3u) ? (r->y0 - 3u) : 0u;
+    uint32_t sy1 = (r->y1 + 3u < sh) ? (r->y1 + 3u) : (sh - 1u);
+
+    /* Expand horizontally up to 4px inside paper only (never pull dark bezel into crop) */
+    uint32_t sx0 = r->x0;
+    for (uint32_t k = 0; k < 4u && sx0 > 0; k++) {
+        if (!crop_col_is_paper(src, sw, sh, sx0 - 1u, sy0, sy1, bg)) break;
+        sx0--;
+    }
+    uint32_t sx1 = r->x1;
+    for (uint32_t k = 0; k < 4u && sx1 + 1u < sw; k++) {
+        if (!crop_col_is_paper(src, sw, sh, sx1 + 1u, sy0, sy1, bg)) break;
+        sx1++;
+    }
+
+    uint32_t cw = (sx1 >= sx0) ? (sx1 - sx0 + 1u) : 0u;
+    uint32_t ch = (sy1 >= sy0) ? (sy1 - sy0 + 1u) : 0u;
+    if (cw < 8u || ch < 8u) return NULL;
+
+    /* Match padding shade to this row's local paper brightness (80th percentile)
+     * so there is no artificial brightness step next to leading characters like '1.' */
+    uint32_t hist[256] = {0};
+    uint32_t htot = 0;
+    for (uint32_t y = sy0; y <= sy1 && y < sh; y += 2u) {
+        for (uint32_t x = sx0; x <= sx1 && x < sw; x += 4u) {
+            hist[src[(size_t)y * sw + x]]++;
+            htot++;
+        }
+    }
+    uint8_t pad_bg = bg;
+    if (htot > 0) {
+        uint32_t target = (bg >= 120u) ? ((htot * 80u) / 100u) : ((htot * 20u) / 100u);
+        uint32_t acc = 0;
+        for (uint32_t v = 0; v < 256u; v++) {
+            acc += hist[v];
+            if (acc >= target) {
+                pad_bg = (uint8_t)v;
+                break;
+            }
+        }
+    }
+
+    uint32_t dw = cw + pad_x * 2u;
+    uint32_t dh = ch + pad_y * 2u;
+    uint8_t *buf = (uint8_t *)malloc((size_t)dw * (size_t)dh);
+    if (!buf) return NULL;
+    memset(buf, pad_bg, (size_t)dw * (size_t)dh);
+
+    for (uint32_t y = 0; y < ch && (sy0 + y) < sh; y++) {
+        uint32_t copy_w = cw;
+        if (sx0 + copy_w > sw) copy_w = sw - sx0;
+        memcpy(buf + (size_t)(pad_y + y) * dw + pad_x,
+               src + (size_t)(sy0 + y) * sw + sx0,
+               copy_w);
+    }
+    *out_w = dw;
+    *out_h = dh;
+    return buf;
+}
+
+bool a7_ocr_recognize_tenline_y8(a7_ocr_t *ocr,
+                                 const uint8_t *gray_y8,
+                                 uint32_t w,
+                                 uint32_t h,
+                                 a7_ocr_result_t *out) {
+    if (!ocr || !gray_y8 || w < 24u || h < 24u || !out) return false;
+    memset(out, 0, sizeof(*out));
+    snprintf(out->provider_name, sizeof(out->provider_name), "%s",
+             a7_ocr_provider_name(ocr->cfg.provider));
+    out->format = ocr->cfg.format;
+
+    if (ocr->cfg.provider != A7_OCR_PROVIDER_NPU_LOCAL) {
+        return a7_ocr_recognize_y8(ocr, gray_y8, w, h, w, out);
+    }
+
+    if (!ocr->npu_ready) {
+        ocr->npu_ready = a7_npu_ocr_load(ocr->cfg.lib_dir, ocr->cfg.model_dir,
+                                         ocr->last_err, sizeof(ocr->last_err));
+    }
+    if (!ocr->npu_ready) {
+        snprintf(out->error, sizeof(out->error), "%s",
+                 ocr->last_err[0] ? ocr->last_err : "NPU not ready");
+        return false;
+    }
+
+    uint64_t t0 = ocr_now_ms();
+    a7_gray_img_t strip = { (uint8_t *)gray_y8, w, h };
+    uint8_t bg = a7_scan_estimate_paper_bg(&strip);
+
+    a7_text_row_t rows[A7_TENLINE_MAX_ROWS];
+    size_t nrows = a7_scan_segment_text_rows(&strip, rows, A7_TENLINE_MAX_ROWS);
+    if (nrows == 0) {
+        out->elapsed_ms = (uint32_t)(ocr_now_ms() - t0);
+        snprintf(out->error, sizeof(out->error), "未检测到完整文字行");
+        return false;
+    }
+
+    /* Reference character width ~= median row height for indent quantization */
+    uint32_t sum_h = 0;
+    for (size_t i = 0; i < nrows; i++) sum_h += rows[i].row_h;
+    uint32_t avg_h = (uint32_t)(sum_h / nrows);
+    if (avg_h < 16u) avg_h = 16u;
+
+    a7_doc_line_t doc[A7_TENLINE_MAX_ROWS];
+    size_t dcnt = 0;
+
+    for (size_t i = 0; i < nrows; i++) {
+        uint32_t rw = 0, rh = 0;
+        uint8_t *crop = extract_padded_row_y8(gray_y8, w, h, &rows[i], bg, &rw, &rh);
+        if (!crop) continue;
+
+        char line_txt[384] = {0};
+        bool ok = a7_npu_ocr_recognize_line_y8(crop, rw, rh, line_txt, sizeof(line_txt));
+        free(crop);
+
+        if (!ok) continue;
+        a7_ocr_clean_text(line_txt);
+        if (line_txt[0] == '\0') continue;
+
+        a7_doc_line_t dl;
+        memset(&dl, 0, sizeof(dl));
+        snprintf(dl.text, sizeof(dl.text), "%s", line_txt);
+        if (rows[i].indent_px >= (avg_h * 9u) / 10u) {
+            uint32_t sp = (rows[i].indent_px + avg_h / 4u) / ((avg_h * 55u) / 100u);
+            if (sp > 8u) sp = 8u;
+            dl.indent_spaces = (uint8_t)sp;
+        }
+        dl.para_break = rows[i].para_break;
+
+        /* Deduplicate even within a single sweep in case of spurious split */
+        dcnt = a7_scan_tenline_merge_lines(doc, dcnt, A7_TENLINE_MAX_ROWS, &dl, 1u);
+    }
+
+    if (dcnt == 0) {
+        out->elapsed_ms = (uint32_t)(ocr_now_ms() - t0);
+        snprintf(out->error, sizeof(out->error), "一目十行未识别到有效文字");
+        return false;
+    }
+
+    /* Render layout-preserved raw_text (plain with indents & paragraph breaks)
+     * and formatted text (with math_mode / format applied per line). */
+    bool hm_unused = false;
+    a7_scan_tenline_render_doc(doc, dcnt, false, A7_OCR_FORMAT_PLAIN,
+                               out->raw_text, sizeof(out->raw_text), &hm_unused);
+    a7_scan_tenline_render_doc(doc, dcnt, ocr->cfg.math_mode, ocr->cfg.format,
+                               out->text, sizeof(out->text), &out->has_math);
+
+    out->elapsed_ms = (uint32_t)(ocr_now_ms() - t0);
+    out->ok = (out->text[0] != '\0');
+    return out->ok;
 }
 
 a7_ocr_t *a7_ocr_init(const a7_ocr_config_t *cfg) {
@@ -503,6 +678,20 @@ bool a7_ocr_scan_finish(a7_ocr_t *ocr, a7_ocr_result_t *out) {
     if (ocr->cfg.provider == A7_OCR_PROVIDER_NPU_LOCAL) {
         a7_npu_ocr_end();
 
+        /* In "一目十行" (ten_line_mode), recognize all visible complete rows inside the
+         * freshly stitched long strip via direct yocr_recognize, preserving layout! */
+        if (ocr->cfg.ten_line_mode && ocr->last_stitched_y8 &&
+            ocr->last_stitched_w >= 48u && ocr->last_stitched_h >= 48u) {
+            a7_ocr_result_t tl;
+            if (a7_ocr_recognize_tenline_y8(ocr, ocr->last_stitched_y8,
+                                            ocr->last_stitched_w, ocr->last_stitched_h, &tl)) {
+                *out = tl;
+                out->frame_count = ocr->frame_count;
+                out->elapsed_ms = (uint32_t)(ocr_now_ms() - t0);
+                return true;
+            }
+        }
+
         int err_code = 0;
         bool ok = a7_npu_ocr_get_result(ocr->cfg.multi_line, out->raw_text, sizeof(out->raw_text), &err_code);
         a7_ocr_clean_text(out->raw_text);
@@ -640,7 +829,13 @@ bool a7_ocr_recognize_pgm(a7_ocr_t *ocr, const char *pgm_path, a7_ocr_result_t *
         snprintf(out->error, sizeof(out->error), "failed to read P5 PGM: %s", pgm_path);
         return false;
     }
-    bool ok = a7_ocr_recognize_y8(ocr, buf, w, h, w, out);
+    bool ok = false;
+    if (ocr->cfg.ten_line_mode) {
+        ok = a7_ocr_recognize_tenline_y8(ocr, buf, w, h, out);
+        out->frame_count = 1;
+    } else {
+        ok = a7_ocr_recognize_y8(ocr, buf, w, h, w, out);
+    }
     free(buf);
     return ok;
 }

@@ -71,6 +71,7 @@ static void print_usage(void) {
             "  --set-config                  Persist flags below into /userdata/a7os/ocr.conf\n"
             "Options:\n"
             "  --multiline | --singleline    Toggle multi-line continuation mode\n"
+            "  --tenline | --notenline       Toggle \"一目十行\" multi-row full-FOV OCR + dedup\n"
             "  --window-ms <2000..30000>     Multi-line continuation window (default 10000)\n"
             "  --math | --nomath             Toggle math normalization & formula formatting\n"
             "  --format <plain|latex|markdown>\n"
@@ -293,6 +294,10 @@ int main(int argc, char **argv) {
             cfg.multi_line = true;
         } else if (strcmp(argv[i], "--singleline") == 0) {
             cfg.multi_line = false;
+        } else if (strcmp(argv[i], "--tenline") == 0) {
+            cfg.ten_line_mode = true;
+        } else if (strcmp(argv[i], "--notenline") == 0) {
+            cfg.ten_line_mode = false;
         } else if (strcmp(argv[i], "--window-ms") == 0 && i + 1 < argc) {
             int wv = (int)strtol(argv[++i], NULL, 10);
             if (wv >= 2000 && wv <= 30000) cfg.multi_line_window_ms = wv;
@@ -315,10 +320,11 @@ int main(int argc, char **argv) {
 
     if (strcmp(cmd, "--set-config") == 0) {
         bool ok = a7_ocr_config_save(A7OS_OCR_CONF_PATH, &cfg);
-        printf("{\"ok\":%s,\"multi_line\":%s,\"window_ms\":%d,\"math_mode\":%s,"
+        printf("{\"ok\":%s,\"multi_line\":%s,\"ten_line\":%s,\"window_ms\":%d,\"math_mode\":%s,"
                "\"format\":\"%s\",\"save_stitched_img\":%s,\"save_dir\":\"%s\"}\n",
                ok ? "true" : "false",
                cfg.multi_line ? "true" : "false",
+               cfg.ten_line_mode ? "true" : "false",
                cfg.multi_line_window_ms,
                cfg.math_mode ? "true" : "false",
                a7_ocr_format_name(cfg.format),
@@ -334,13 +340,14 @@ int main(int argc, char **argv) {
         char esc_err[256];
         a7_json_escape(ocr ? a7_ocr_last_error(ocr) : "init failed", esc_err, sizeof(esc_err));
         printf("{\"ok\":true,\"provider\":\"%s\",\"npu_dev\":%s,\"npu_ready\":%s,"
-               "\"multi_line\":%s,\"window_ms\":%d,\"math_mode\":%s,\"format\":\"%s\","
+               "\"multi_line\":%s,\"ten_line\":%s,\"window_ms\":%d,\"math_mode\":%s,\"format\":\"%s\","
                "\"save_stitched_img\":%s,\"save_dir\":\"%s\","
                "\"model_dir\":\"%s\",\"lib_dir\":\"%s\",\"error\":\"%s\"}\n",
                a7_ocr_provider_name(cfg.provider),
                npu_dev ? "true" : "false",
                npu_ok ? "true" : "false",
                cfg.multi_line ? "true" : "false",
+               cfg.ten_line_mode ? "true" : "false",
                cfg.multi_line_window_ms,
                cfg.math_mode ? "true" : "false",
                a7_ocr_format_name(cfg.format),
