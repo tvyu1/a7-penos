@@ -84,6 +84,8 @@ typedef struct {
     lv_obj_t       *scan_res_lbl;
     lv_obj_t       *btn_multi;
     lv_obj_t       *lbl_multi;
+    lv_obj_t       *btn_tenline;
+    lv_obj_t       *lbl_tenline;
     lv_obj_t       *btn_math;
     lv_obj_t       *lbl_math;
     lv_obj_t       *btn_fig;
@@ -152,7 +154,7 @@ typedef struct {
 static demo_ctx_t g_demo;
 
 static const char *math_btn_text(const a7_scan_options_t *opt) {
-    if (!opt->math_mode) return "数学:关";
+    if (!opt->math_mode) return "数:关";
     switch (opt->format) {
     case A7_OCR_FORMAT_LATEX:    return "数:TeX";
     case A7_OCR_FORMAT_MARKDOWN: return "数:MD";
@@ -174,16 +176,14 @@ static void persist_scan_options(demo_ctx_t *d) {
 
 static void sync_scan_controls(demo_ctx_t *d) {
     if (d->btn_multi && d->lbl_multi) {
-        if (d->scan_opt.ten_line_mode) {
-            lv_obj_set_style_bg_color(d->btn_multi, UI_COLOR(UI_COL_GREEN), 0);
-            lv_label_set_text(d->lbl_multi, "一目十行");
-        } else if (d->scan_opt.multi_line) {
-            lv_obj_set_style_bg_color(d->btn_multi, UI_COLOR(UI_COL_BLUE), 0);
-            lv_label_set_text(d->lbl_multi, "多行:开");
-        } else {
-            lv_obj_set_style_bg_color(d->btn_multi, UI_COLOR(UI_COL_SURFACE_HI), 0);
-            lv_label_set_text(d->lbl_multi, "单行");
-        }
+        lv_obj_set_style_bg_color(d->btn_multi,
+                                  UI_COLOR(d->scan_opt.multi_line ? UI_COL_BLUE : UI_COL_SURFACE_HI), 0);
+        lv_label_set_text(d->lbl_multi, d->scan_opt.multi_line ? "多行:开" : "多行");
+    }
+    if (d->btn_tenline && d->lbl_tenline) {
+        lv_obj_set_style_bg_color(d->btn_tenline,
+                                  UI_COLOR(d->scan_opt.ten_line_mode ? UI_COL_GREEN : UI_COL_SURFACE_HI), 0);
+        lv_label_set_text(d->lbl_tenline, d->scan_opt.ten_line_mode ? "十行:开" : "十行");
     }
     if (d->btn_math && d->lbl_math) {
         lv_obj_set_style_bg_color(d->btn_math,
@@ -194,13 +194,13 @@ static void sync_scan_controls(demo_ctx_t *d) {
         bool fig_next = (a7_scan_session_get_next_kind(d->scan_sess) == A7_STRIP_KIND_FIGURE);
         lv_obj_set_style_bg_color(d->btn_fig,
                                   UI_COLOR(fig_next ? UI_COL_ORANGE : UI_COL_SURFACE_HI), 0);
-        lv_label_set_text(d->lbl_fig, fig_next ? "下条:图" : "标配图");
+        lv_label_set_text(d->lbl_fig, fig_next ? "下:图" : "配图");
     }
     if (d->btn_primary && d->lbl_primary) {
         bool pending = a7_scan_session_is_pending(d->scan_sess);
         lv_obj_set_style_bg_color(d->btn_primary,
                                   UI_COLOR(pending ? UI_COL_GREEN : UI_COL_BLUE), 0);
-        lv_label_set_text(d->lbl_primary, pending ? "完成拼接" : "单帧");
+        lv_label_set_text(d->lbl_primary, pending ? "完成" : "单帧");
     }
 }
 
@@ -612,24 +612,32 @@ static void on_primary_scan_clicked(lv_event_t *e) {
 static void on_multi_toggle_clicked(lv_event_t *e) {
     demo_ctx_t *d = (demo_ctx_t *)lv_event_get_user_data(e);
     if (d->scan_recording || d->ocr_busy) return;
-    /* Cycle: 单行 -> 多行(10s) -> 一目十行(全行识别+跨扫去重保格式) -> 单行 */
-    if (!d->scan_opt.multi_line && !d->scan_opt.ten_line_mode) {
-        d->scan_opt.multi_line = true;
-        d->scan_opt.ten_line_mode = false;
-    } else if (d->scan_opt.multi_line && !d->scan_opt.ten_line_mode) {
-        d->scan_opt.multi_line = true;
-        d->scan_opt.ten_line_mode = true;
-    } else {
-        d->scan_opt.multi_line = false;
-        d->scan_opt.ten_line_mode = false;
-    }
+    d->scan_opt.multi_line = !d->scan_opt.multi_line;
+    persist_scan_options(d);
+    sync_scan_controls(d);
+    const char *tip = d->scan_opt.multi_line
+                          ? (d->scan_opt.ten_line_mode
+                                 ? "多行+十行共存: 10s续扫 · 自动裁重叠 · 过滤重复"
+                                 : "多行续扫:开 (10s续扫 · 自动去重 · 配图右对齐)")
+                          : (d->scan_opt.ten_line_mode
+                                 ? "多行:关 (单次一目十行全识)"
+                                 : "已切回单行速扫");
+    a7_app_toast(d->app, tip, 1600);
+}
+
+static void on_tenline_toggle_clicked(lv_event_t *e) {
+    demo_ctx_t *d = (demo_ctx_t *)lv_event_get_user_data(e);
+    if (d->scan_recording || d->ocr_busy) return;
+    d->scan_opt.ten_line_mode = !d->scan_opt.ten_line_mode;
     persist_scan_options(d);
     sync_scan_controls(d);
     const char *tip = d->scan_opt.ten_line_mode
-                          ? "一目十行:开 (视野多行全识 · 自动去重保格式)"
+                          ? (d->scan_opt.multi_line
+                                 ? "一目十行+多行: 全行识别 · 跨扫裁重叠 · 留缩进"
+                                 : "一目十行:开 (视野多行全识 · 可与多行同时开)")
                           : (d->scan_opt.multi_line
-                                 ? "多行模式:开 (10秒续扫 · 配图右对齐)"
-                                 : "已切回单行速扫");
+                                 ? "十行:关 (保留多行10s续扫)"
+                                 : "十行:关 (单行中心识别)");
     a7_app_toast(d->app, tip, 1600);
 }
 
@@ -966,7 +974,14 @@ static void on_app_tick(a7_app_t *app, uint64_t now_ms, void *ud) {
     if (got_stroke) {
         sync_scan_controls(d);
         uint32_t cnt = a7_scan_session_stroke_count(d->scan_sess);
-        if (stroke_ok) {
+        if (stroke_ok && ssum.dup_skipped) {
+            a7_app_toast(d->app, "已过滤重复扫描，可继续扫下一行", 1400);
+            if (d->scan_meta_lbl) {
+                lv_label_set_text_fmt(d->scan_meta_lbl,
+                                      "多行续扫中 · 已扫%u条(刚过滤重复) · 10s内继续或点完成",
+                                      cnt);
+            }
+        } else if (stroke_ok) {
             if (d->scan_meta_lbl) {
                 lv_label_set_text_fmt(d->scan_meta_lbl,
                                       "多行续扫中 · 已扫%u条(%s %ux%u) · 10s内继续或点完成",
@@ -1250,13 +1265,15 @@ static void build_ui(demo_ctx_t *d) {
     lv_obj_set_flex_flow(scan_btns, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(scan_btns, LV_FLEX_ALIGN_CENTER,
                           LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_set_style_pad_column(scan_btns, 5, 0);
+    lv_obj_set_style_pad_column(scan_btns, 4, 0);
 
-    d->btn_multi = make_action_btn(scan_btns, "单行", UI_COL_SURFACE_HI,
+    d->btn_multi = make_action_btn(scan_btns, "多行", UI_COL_SURFACE_HI,
                                    on_multi_toggle_clicked, d, &d->lbl_multi);
-    d->btn_math = make_action_btn(scan_btns, "数学:关", UI_COL_SURFACE_HI,
+    d->btn_tenline = make_action_btn(scan_btns, "十行", UI_COL_SURFACE_HI,
+                                     on_tenline_toggle_clicked, d, &d->lbl_tenline);
+    d->btn_math = make_action_btn(scan_btns, "数:关", UI_COL_SURFACE_HI,
                                   on_math_toggle_clicked, d, &d->lbl_math);
-    d->btn_fig = make_action_btn(scan_btns, "标配图", UI_COL_SURFACE_HI,
+    d->btn_fig = make_action_btn(scan_btns, "配图", UI_COL_SURFACE_HI,
                                  on_fig_mark_clicked, d, &d->lbl_fig);
     d->btn_primary = make_action_btn(scan_btns, "单帧", UI_COL_BLUE,
                                      on_primary_scan_clicked, d, &d->lbl_primary);

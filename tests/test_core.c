@@ -756,6 +756,9 @@ bool a7_ocr_scan_finish(a7_ocr_t *ocr, a7_ocr_result_t *out) {
 bool a7_ocr_take_last_stitched_y8(a7_ocr_t *ocr, uint8_t **g, uint32_t *w, uint32_t *h) {
     (void)ocr; (void)g; (void)w; (void)h; return false;
 }
+size_t a7_ocr_get_last_row_boxes(const a7_ocr_t *ocr, a7_ocr_row_box_t *b, size_t m) {
+    (void)ocr; (void)b; (void)m; return 0;
+}
 
 static uint8_t *make_synthetic_strip(uint32_t w, uint32_t h, uint8_t bg, uint8_t ink, bool draw_box) {
     uint8_t *buf = (uint8_t *)malloc((size_t)w * (size_t)h);
@@ -1047,6 +1050,68 @@ static void test_v2_multiline_math_stitch_and_youdao_asr(void) {
     a7_scan_tenline_render_doc(doc, dc, false, A7_OCR_FORMAT_PLAIN, rendered, sizeof(rendered), &rmath);
     assert(strstr(rendered, "\n  2.不擅自与他人结伴游泳") != NULL);
     assert(strstr(rendered, "\n\n5.不到不熟悉的水域游泳") != NULL);
+
+    /* 7. LCS fuzzy dedup for fast-sweep dropped-char duplicates WITHOUT merging distinct siblings */
+    float sim_dup = a7_scan_line_similarity("4.不到无安全设施、无救援人员的水域游冰；",
+                                            "4.不到无安全设施、无援员水游；");
+    float sim_sib = a7_scan_line_similarity("4.不到无安全设施、无救援人员的水域游泳；",
+                                            "5.不到不熟悉的水域游泳；");
+    assert(sim_dup >= 0.80f);
+    assert(sim_sib < 0.65f);
+
+    /* 8. Multi-line + Ten-line coexistence: vertical overlap crop-dedup + duplicate sweep filter */
+    a7_scan_options_t coopt;
+    a7_scan_options_defaults(&coopt);
+    coopt.multi_line = true;
+    coopt.ten_line_mode = true;
+    coopt.save_images = false;
+    a7_scan_session_t *cosess = a7_scan_session_create(NULL, &coopt);
+    assert(cosess != NULL);
+
+    /* Create two 400x240 strips sharing Row 2 (2 rows each) + a 3rd exact duplicate strip */
+    uint8_t *s1 = (uint8_t *)malloc(400u * 240u);
+    uint8_t *s2 = (uint8_t *)malloc(400u * 240u);
+    assert(s1 && s2);
+    memset(s1, 225, 400u * 240u);
+    memset(s2, 225, 400u * 240u);
+    for (uint32_t y = 0; y < 240; y++) {
+        memset(s1 + (size_t)y * 400u, 20, 40); /* Left black bezel */
+        memset(s2 + (size_t)y * 400u, 20, 40);
+    }
+    /* s1 rows: y=[30..85] and y=[115..170]; s2 rows: y=[30..85] (dup) and y=[115..170] (new) */
+    for (uint32_t y = 30; y <= 85; y++) {
+        for (uint32_t x = 70; x <= 340; x++) {
+            if (((x / 5u) & 1u) == 0 && (y % 4u) < 3u) {
+                s1[(size_t)y * 400u + x] = 30;
+                s2[(size_t)y * 400u + x] = 30;
+            }
+        }
+    }
+    for (uint32_t y = 115; y <= 170; y++) {
+        for (uint32_t x = 70; x <= 340; x++) {
+            if (((x / 5u) & 1u) == 0 && (y % 4u) < 3u) {
+                s1[(size_t)y * 400u + x] = 30;
+                s2[(size_t)y * 400u + x] = 30;
+            }
+        }
+    }
+    assert(a7_scan_session_add_strip(cosess, s1, 400, 240, "1.第一行内容\n2.第二行完整内容", A7_STRIP_KIND_TEXT, 1000));
+    assert(a7_scan_session_add_strip(cosess, s2, 400, 240, "2.第二行完整内容\n3.第三行新增内容", A7_STRIP_KIND_TEXT, 2000));
+    /* 3rd stroke is a complete duplicate of stroke 2 -> must be filtered out! */
+    assert(a7_scan_session_add_strip(cosess, s2, 400, 240, "2.第二行完整内容\n3.第三行新增内容", A7_STRIP_KIND_TEXT, 3000));
+
+    a7_study_payload_t copl;
+    assert(a7_scan_session_finalize(cosess, &copl));
+    assert(copl.ok);
+    assert(copl.text_line_count == 3);
+    /* Composed height must be MUCH shorter than naive 3*240=720px because dup row & dup stroke are cropped! */
+    assert(copl.stitched_img.h > 180 && copl.stitched_img.h < 320);
+    /* Left 40px black bezel must be stripped so width < 400 */
+    assert(copl.stitched_img.w < 380);
+    a7_study_payload_free(&copl);
+    a7_scan_session_destroy(cosess);
+    free(s1);
+    free(s2);
 }
 
 int main(void) {

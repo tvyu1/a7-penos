@@ -105,6 +105,20 @@ bool a7_ocr_recognize_y8(a7_ocr_t *ocr,
                          a7_ocr_result_t *out);
 bool a7_ocr_recognize_pgm(a7_ocr_t *ocr, const char *pgm_path, a7_ocr_result_t *out);
 
+typedef struct {
+    uint32_t x0;
+    uint32_t y0;
+    uint32_t x1;
+    uint32_t y1;
+    uint32_t indent_px;
+    bool     para_break;
+} a7_ocr_row_box_t;
+
+/* Query intact row boxes corresponding to each output line of the last ten-line OCR run */
+size_t a7_ocr_get_last_row_boxes(const a7_ocr_t *ocr,
+                                 a7_ocr_row_box_t *out_boxes,
+                                 size_t max_boxes);
+
 #ifdef __cplusplus
 }
 #endif

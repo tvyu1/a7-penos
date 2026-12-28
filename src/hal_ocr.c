@@ -29,6 +29,8 @@ struct a7_ocr {
     uint8_t             *last_stitched_y8;
     uint32_t             last_stitched_w;
     uint32_t             last_stitched_h;
+    a7_ocr_row_box_t     last_row_boxes[A7_TENLINE_MAX_ROWS];
+    size_t               last_row_box_count;
     char                 last_err[160];
     char                 last_frame_pgm[128];
 };
@@ -388,7 +390,9 @@ bool a7_ocr_recognize_tenline_y8(a7_ocr_t *ocr,
     if (avg_h < 16u) avg_h = 16u;
 
     a7_doc_line_t doc[A7_TENLINE_MAX_ROWS];
+    a7_ocr_row_box_t kept_boxes[A7_TENLINE_MAX_ROWS];
     size_t dcnt = 0;
+    ocr->last_row_box_count = 0;
 
     for (size_t i = 0; i < nrows; i++) {
         uint32_t rw = 0, rh = 0;
@@ -414,7 +418,16 @@ bool a7_ocr_recognize_tenline_y8(a7_ocr_t *ocr,
         dl.para_break = rows[i].para_break;
 
         /* Deduplicate even within a single sweep in case of spurious split */
+        size_t prev_cnt = dcnt;
         dcnt = a7_scan_tenline_merge_lines(doc, dcnt, A7_TENLINE_MAX_ROWS, &dl, 1u);
+        if (dcnt > prev_cnt && prev_cnt < A7_TENLINE_MAX_ROWS) {
+            kept_boxes[prev_cnt].x0 = rows[i].x0;
+            kept_boxes[prev_cnt].y0 = rows[i].y0;
+            kept_boxes[prev_cnt].x1 = rows[i].x1;
+            kept_boxes[prev_cnt].y1 = rows[i].y1;
+            kept_boxes[prev_cnt].indent_px = rows[i].indent_px;
+            kept_boxes[prev_cnt].para_break = rows[i].para_break;
+        }
     }
 
     if (dcnt == 0) {
@@ -422,6 +435,9 @@ bool a7_ocr_recognize_tenline_y8(a7_ocr_t *ocr,
         snprintf(out->error, sizeof(out->error), "一目十行未识别到有效文字");
         return false;
     }
+
+    memcpy(ocr->last_row_boxes, kept_boxes, dcnt * sizeof(a7_ocr_row_box_t));
+    ocr->last_row_box_count = dcnt;
 
     /* Render layout-preserved raw_text (plain with indents & paragraph breaks)
      * and formatted text (with math_mode / format applied per line). */
@@ -434,6 +450,15 @@ bool a7_ocr_recognize_tenline_y8(a7_ocr_t *ocr,
     out->elapsed_ms = (uint32_t)(ocr_now_ms() - t0);
     out->ok = (out->text[0] != '\0');
     return out->ok;
+}
+
+size_t a7_ocr_get_last_row_boxes(const a7_ocr_t *ocr,
+                                 a7_ocr_row_box_t *out_boxes,
+                                 size_t max_boxes) {
+    if (!ocr || !out_boxes || max_boxes == 0 || ocr->last_row_box_count == 0) return 0;
+    size_t n = (ocr->last_row_box_count < max_boxes) ? ocr->last_row_box_count : max_boxes;
+    memcpy(out_boxes, ocr->last_row_boxes, n * sizeof(a7_ocr_row_box_t));
+    return n;
 }
 
 a7_ocr_t *a7_ocr_init(const a7_ocr_config_t *cfg) {
@@ -653,6 +678,7 @@ bool a7_ocr_scan_finish(a7_ocr_t *ocr, a7_ocr_result_t *out) {
     }
 
     ocr->session_active = false;
+    ocr->last_row_box_count = 0;
     snprintf(out->provider_name, sizeof(out->provider_name), "%s",
              a7_ocr_provider_name(ocr->cfg.provider));
     out->frame_count = ocr->frame_count;

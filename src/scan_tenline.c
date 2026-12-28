@@ -297,7 +297,7 @@ size_t a7_scan_segment_text_rows(const a7_gray_img_t *strip,
         uint32_t bh = bands[i].y1 - bands[i].y0 + 1u;
         if (bh < 12u) continue;
         all_hs[ah_cnt++] = bh;
-        if (bands[i].y0 > content_y0 + 3u && bands[i].y1 + 4u <= content_y1) {
+        if (bands[i].y0 > content_y0 + 24u && bands[i].y1 + 24u < content_y1) {
             interior_hs[ih_cnt++] = bh;
         }
     }
@@ -319,11 +319,39 @@ size_t a7_scan_segment_text_rows(const a7_gray_img_t *strip,
         uint32_t bh = y1 - y0 + 1u;
         if (bh < 12u) continue;
 
-        /* Drop partial-cut edge rows (e.g. bottom half-row sliced by FOV edge) */
-        bool touches_top = (y0 <= content_y0 + 3u);
-        bool touches_bot = (y1 + 3u >= content_y1);
-        if ((touches_top || touches_bot) && ref_h >= 20u && bh < (ref_h * 65u) / 100u) {
+        /* Drop partial-cut edge rows (sliced by top/bottom FOV boundary).
+         * Per-column deskew can shift the physical sensor cutoff up to ~28px inward
+         * from the strip's top/bottom border, so check any band within 28px of edge. */
+        bool touches_top = (y0 <= content_y0 + 4u);
+        bool touches_bot = (y1 + 4u >= content_y1);
+        bool near_top = (y0 <= content_y0 + 28u);
+        bool near_bot = (y1 + 28u >= content_y1);
+        if ((near_top || near_bot) && ah_cnt >= 2u && ref_h >= 20u && bh < (ref_h * 68u) / 100u) {
             continue;
+        }
+        if ((touches_top || touches_bot) && ih_cnt >= 1u && ref_h >= 20u) {
+            if (bh < (ref_h * 78u) / 100u) {
+                continue;
+            }
+            uint32_t row_peak = 0;
+            for (uint32_t y = y0; y <= y1; y++) {
+                if (prof[y] > row_peak) row_peak = prof[y];
+            }
+            uint32_t edge_e = 0;
+            if (touches_top) {
+                for (uint32_t y = content_y0; y <= content_y0 + 2u && y <= y1; y++) {
+                    if (prof[y] > edge_e) edge_e = prof[y];
+                }
+            }
+            if (touches_bot) {
+                uint32_t ey0 = (content_y1 >= 2u) ? (content_y1 - 2u) : 0u;
+                for (uint32_t y = ey0; y <= content_y1 && y >= y0; y++) {
+                    if (prof[y] > edge_e) edge_e = prof[y];
+                }
+            }
+            if (row_peak > 0 && edge_e * 100u >= row_peak * 32u) {
+                continue;
+            }
         }
 
         /* Refine per-row valid paper bounds (handles slightly tilted bezels)
@@ -486,27 +514,37 @@ float a7_scan_line_similarity(const char *a, const char *b) {
     }
 
     size_t maxl = (la > lb) ? la : lb;
-    float lev_sim = 1.0f - (float)prev[lb] / (float)maxl;
+    float best_sim = 1.0f - (float)prev[lb] / (float)maxl;
 
-    /* Also check containment (when one sweep captured a partial prefix/suffix of the same line) */
+    /* Compute LCS (Longest Common Subsequence) to catch duplicate lines even when
+     * one fast sweep dropped a few internal characters (e.g. "无救援人员的水域游" vs "无援员水游"). */
     size_t minl = (la < lb) ? la : lb;
     if (minl >= 4u) {
-        const uint32_t *shorter = (la <= lb) ? ca : cb;
-        const uint32_t *longer  = (la <= lb) ? cb : ca;
-        size_t best_match = 0;
-        for (size_t off = 0; off + minl <= maxl; off++) {
-            size_t m = 0;
-            for (size_t k = 0; k < minl; k++) {
-                if (shorter[k] == longer[off + k]) m++;
+        uint16_t lprev[161], lcur[161];
+        memset(lprev, 0, (lb + 1u) * sizeof(uint16_t));
+        for (size_t i = 1; i <= la; i++) {
+            lcur[0] = 0;
+            for (size_t j = 1; j <= lb; j++) {
+                if (ca[i - 1] == cb[j - 1]) {
+                    lcur[j] = (uint16_t)(lprev[j - 1] + 1u);
+                } else {
+                    lcur[j] = (lprev[j] >= lcur[j - 1]) ? lprev[j] : lcur[j - 1];
+                }
             }
-            if (m > best_match) best_match = m;
+            memcpy(lprev, lcur, (lb + 1u) * sizeof(uint16_t));
         }
-        float cont_sim = (float)best_match / (float)minl;
-        if (cont_sim >= 0.85f && cont_sim > lev_sim) {
-            return cont_sim;
+        uint16_t lcs = lprev[lb];
+        float dice_lcs = (2.0f * (float)lcs) / (float)(la + lb);
+        float cont_lcs = (float)lcs / (float)minl;
+        if (dice_lcs > best_sim) best_sim = dice_lcs;
+        /* Only promote containment LCS when lengths are reasonably comparable (avoid matching
+         * a short generic phrase into an unrelated long sentence). */
+        if (minl >= 5u && cont_lcs >= 0.85f && (minl * 2u >= maxl)) {
+            float boosted = 0.5f * cont_lcs + 0.5f * dice_lcs;
+            if (boosted > best_sim) best_sim = boosted;
         }
     }
-    return lev_sim;
+    return best_sim;
 }
 
 static size_t norm_char_len(const char *s) {
@@ -555,17 +593,18 @@ size_t a7_scan_tenline_merge_lines(a7_doc_line_t *doc,
     }
 
     /* Step 2: Append remaining incoming lines while guarding against near-duplicate lines
-     * already present in the recent window (last 6 lines of doc). */
+     * already present in the recent window (last 8 lines of doc). */
     for (size_t i = best_ov; i < incoming_count; i++) {
         if (incoming[i].text[0] == '\0') continue;
 
         size_t dup_idx = (size_t)-1;
-        size_t win_start = (doc_count > 6u) ? (doc_count - 6u) : 0u;
+        float best_dup = 0.0f;
+        size_t win_start = (doc_count > 8u) ? (doc_count - 8u) : 0u;
         for (size_t j = win_start; j < doc_count; j++) {
             float s = a7_scan_line_similarity(doc[j].text, incoming[i].text);
-            if (s >= 0.78f) {
+            if (s >= 0.72f && s > best_dup) {
+                best_dup = s;
                 dup_idx = j;
-                break;
             }
         }
 

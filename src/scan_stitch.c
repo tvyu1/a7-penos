@@ -334,10 +334,21 @@ static float match_frames_pyramid_zncc(const uint8_t *prev_ds, const uint8_t *cu
     if (ds_r <= ds_l + 16u) { ds_l = 0; ds_r = dw; }
     uint32_t ds_safe_w = ds_r - ds_l;
 
-    int tw = (int)(ds_safe_w * 46u / 100u);
-    if (tw < 20) tw = 20;
-    if (tw > 52) tw = 52;
+    /* Use narrower asymmetric template shifted toward the trailing edge of motion so
+     * fast sweeps up to ~130 px/frame stay well inside [ds_l, ds_r] without clipping! */
+    int tw = (int)(ds_safe_w * 34u / 100u);
+    if (tw < 18) tw = 18;
+    if (tw > 38) tw = 38;
     int tx = (int)ds_l + ((int)ds_safe_w - tw) / 2;
+    if (has_vel && vel_x_hint >= 3.0f) {
+        /* Moving right -> content shifts left -> place template near right edge */
+        tx = (int)ds_r - tw - 2;
+    } else if (has_vel && vel_x_hint <= -3.0f) {
+        /* Moving left -> content shifts right -> place template near left edge */
+        tx = (int)ds_l + 2;
+    }
+    if (tx < (int)ds_l) tx = (int)ds_l;
+    if (tx + tw > (int)ds_r) tx = (int)ds_r - tw;
 
     int margin_y = (dh >= 48u) ? 10 : 4;
     int th = (int)dh - margin_y * 2;
@@ -744,11 +755,19 @@ bool a7_strip_stitcher_push_y8(a7_strip_stitcher_t *st,
             return true;
         }
     } else {
-        /* Brief motion blur / fast jump: never let reference go stale for more than 2 frames */
+        /* Brief motion blur / fast jump: during active fast sweep, immediately coast
+         * at ~92% velocity and refresh prev_frame so the next frame stays 1 frame apart
+         * instead of going 2 frames stale and dropping characters. */
         st->miss_streak++;
-        if (st->miss_streak >= 2) {
+        if (fabsf(st->vel_x) >= 4.0f) {
+            dx = (int)lroundf(st->vel_x * 0.92f);
+            dy = 0;
+            st->vel_x *= 0.92f;
+            refresh_ref = true;
+            if (st->miss_streak >= 4) st->vel_x *= 0.7f;
+        } else if (st->miss_streak >= 2) {
             if (fabsf(st->vel_x) >= 2.0f) {
-                dx = (int)lroundf(st->vel_x * 0.7f);
+                dx = (int)lroundf(st->vel_x * 0.85f);
                 dy = 0;
                 st->vel_x *= 0.85f;
                 refresh_ref = true;
@@ -952,16 +971,56 @@ void a7_compose_params_defaults(a7_compose_params_t *out) {
     out->trim_strips = false;
 }
 
-static void blit_gray(uint8_t *dst, uint32_t dst_w, uint32_t dst_h,
-                      const uint8_t *src, uint32_t src_w, uint32_t src_h,
-                      uint32_t dx, uint32_t dy) {
-    for (uint32_t y = 0; y < src_h && (dy + y) < dst_h; y++) {
-        uint32_t copy_w = src_w;
-        if (dx >= dst_w) break;
-        if (dx + copy_w > dst_w) copy_w = dst_w - dx;
-        memcpy(dst + (size_t)(dy + y) * dst_w + dx,
-               src + (size_t)y * src_w,
-               copy_w);
+/* Detect solid dark left bezel width on light paper so stitched multi-stroke pages
+ * have no black vertical bars between sweeps. */
+static uint32_t detect_left_bezel_x0(const a7_gray_img_t *img, uint8_t bg) {
+    if (!img || !img->data || bg < 120u || img->w < 80u || img->h < 48u) return 0u;
+    uint32_t lim = img->w / 3u;
+    if (lim > 240u) lim = 240u;
+    uint32_t y0 = img->h / 8u, y1 = img->h - 1u - img->h / 8u;
+    uint32_t run = 0, last_end = 0;
+    for (uint32_t x = 0; x < lim; x++) {
+        uint32_t sum = 0, paper = 0, tot = 0;
+        for (uint32_t y = y0; y <= y1; y += 2u) {
+            uint8_t v = img->data[(size_t)y * img->w + x];
+            sum += v;
+            if (v >= 95u) paper++;
+            tot++;
+        }
+        if (tot > 0 && (sum / tot) < 70u && paper * 4u < tot) {
+            run++;
+            if (run >= 6u) last_end = x + 1u;
+        } else {
+            run = 0;
+        }
+    }
+    if (last_end > 0 && last_end + 32u < img->w) {
+        return last_end + 2u; /* Step past 2px black-to-paper ramp */
+    }
+    return 0u;
+}
+
+static void blit_gray_sub(uint8_t *dst, uint32_t dst_w, uint32_t dst_h,
+                          const uint8_t *src, uint32_t src_w, uint32_t src_h,
+                          uint32_t sx0, uint32_t sy0, uint32_t cw, uint32_t ch,
+                          uint32_t dx, uint32_t dy, uint8_t feather_y) {
+    if (sx0 >= src_w || sy0 >= src_h || dx >= dst_w || dy >= dst_h) return;
+    if (sx0 + cw > src_w) cw = src_w - sx0;
+    if (sy0 + ch > src_h) ch = src_h - sy0;
+    if (dx + cw > dst_w) cw = dst_w - dx;
+    if (dy + ch > dst_h) ch = dst_h - dy;
+    for (uint32_t y = 0; y < ch; y++) {
+        uint8_t *drow = dst + (size_t)(dy + y) * dst_w + dx;
+        const uint8_t *srow = src + (size_t)(sy0 + y) * src_w + sx0;
+        if (feather_y > 0 && (y < feather_y || y + feather_y >= ch)) {
+            uint32_t edge_d = (y < feather_y) ? (y + 1u) : (ch - y);
+            uint32_t alpha = (edge_d * 256u) / ((uint32_t)feather_y + 1u);
+            for (uint32_t x = 0; x < cw; x++) {
+                drow[x] = (uint8_t)(((uint32_t)drow[x] * (256u - alpha) + (uint32_t)srow[x] * alpha) >> 8);
+            }
+        } else {
+            memcpy(drow, srow, cw);
+        }
     }
 }
 
@@ -987,13 +1046,31 @@ bool a7_scan_compose_canvas(const a7_scan_stroke_t *strokes,
     bool owned[A7_SCAN_MAX_STROKES];
     memset(owned, 0, sizeof(owned));
 
+    uint32_t sx0_arr[A7_SCAN_MAX_STROKES];
+    uint32_t sy0_arr[A7_SCAN_MAX_STROKES];
+    uint32_t cw_arr[A7_SCAN_MAX_STROKES];
+    uint32_t ch_arr[A7_SCAN_MAX_STROKES];
+    int32_t  xoff_arr[A7_SCAN_MAX_STROKES];
+    memset(sx0_arr, 0, sizeof(sx0_arr));
+    memset(sy0_arr, 0, sizeof(sy0_arr));
+    memset(cw_arr, 0, sizeof(cw_arr));
+    memset(ch_arr, 0, sizeof(ch_arr));
+    memset(xoff_arr, 0, sizeof(xoff_arr));
+
     uint32_t bg_sum = 0;
     uint32_t valid_cnt = 0;
 
-    uint32_t text_max_w = 0, text_total_h = 0, text_cnt = 0;
+    uint32_t text_cnt = 0;
     uint32_t fig_max_w = 0, fig_total_h = 0, fig_cnt = 0;
+    bool has_ref_align = false;
+    uint32_t ref_align_x0 = 0;
+    int32_t min_xoff = 0;
+    int32_t max_right = 0;
+    uint32_t text_total_h = 0;
+    bool seamless_rows = false;
 
     for (size_t i = 0; i < count; i++) {
+        if (strokes[i].dup_skipped) continue;
         if (!strokes[i].img.data || strokes[i].img.w == 0 || strokes[i].img.h == 0) {
             continue;
         }
@@ -1004,24 +1081,76 @@ bool a7_scan_compose_canvas(const a7_scan_stroke_t *strokes,
             owned[i] = false;
         }
 
-        bg_sum += a7_scan_estimate_paper_bg(&prepared[i]);
+        uint8_t sbg = a7_scan_estimate_paper_bg(&prepared[i]);
+        bg_sum += sbg;
         valid_cnt++;
 
         if (strokes[i].kind == A7_STRIP_KIND_FIGURE) {
-            if (prepared[i].w > fig_max_w) fig_max_w = prepared[i].w;
+            sx0_arr[i] = 0;
+            sy0_arr[i] = 0;
+            cw_arr[i] = prepared[i].w;
+            ch_arr[i] = prepared[i].h;
+            if (cw_arr[i] > fig_max_w) fig_max_w = cw_arr[i];
             if (fig_cnt > 0) fig_total_h += p.fig_gap;
-            fig_total_h += prepared[i].h;
+            fig_total_h += ch_arr[i];
             fig_cnt++;
         } else {
-            if (prepared[i].w > text_max_w) text_max_w = prepared[i].w;
-            if (text_cnt > 0) text_total_h += p.line_gap;
-            text_total_h += prepared[i].h;
+            uint32_t bezel_x0 = (!p.trim_strips) ? detect_left_bezel_x0(&prepared[i], sbg) : 0u;
+            uint32_t sx0 = strokes[i].crop_x0;
+            if (sx0 < bezel_x0) sx0 = bezel_x0;
+            if (strokes[i].align_x0 > 24u) {
+                uint32_t target_sx0 = strokes[i].align_x0 - 24u;
+                if (target_sx0 > sx0) sx0 = target_sx0;
+            }
+            if (sx0 + 16u >= prepared[i].w) sx0 = 0u;
+
+            uint32_t sy0 = strokes[i].crop_y0;
+            uint32_t sy1 = (strokes[i].crop_y1 > 0 && strokes[i].crop_y1 <= prepared[i].h)
+                               ? strokes[i].crop_y1
+                               : prepared[i].h;
+            if (sy0 >= sy1 || (sy1 - sy0) < 8u) {
+                sy0 = 0u;
+                sy1 = prepared[i].h;
+            } else if (strokes[i].crop_y1 > 0) {
+                seamless_rows = true;
+            }
+
+            sx0_arr[i] = sx0;
+            sy0_arr[i] = sy0;
+            cw_arr[i] = prepared[i].w - sx0;
+            ch_arr[i] = sy1 - sy0;
+
+            /* Align left text margins across multi-stroke sweeps in trimmed coordinates */
+            int32_t xoff = 0;
+            if (strokes[i].align_x0 > 0) {
+                uint32_t rel_align = (strokes[i].align_x0 > sx0) ? (strokes[i].align_x0 - sx0) : 0u;
+                if (!has_ref_align) {
+                    has_ref_align = true;
+                    ref_align_x0 = rel_align;
+                    xoff = 0;
+                } else {
+                    xoff = (int32_t)ref_align_x0 - (int32_t)rel_align;
+                    if (xoff < -240) xoff = -240;
+                    if (xoff > 240) xoff = 240;
+                }
+            }
+            xoff_arr[i] = xoff;
+            if (text_cnt == 0 || xoff < min_xoff) min_xoff = xoff;
+            int32_t rgt = xoff + (int32_t)cw_arr[i];
+            if (text_cnt == 0 || rgt > max_right) max_right = rgt;
+
+            uint32_t gap = seamless_rows ? 2u : p.line_gap;
+            if (text_cnt > 0) text_total_h += gap;
+            text_total_h += ch_arr[i];
             text_cnt++;
         }
     }
 
     if (valid_cnt == 0) return false;
 
+    uint32_t text_max_w = (text_cnt > 0 && max_right > min_xoff)
+                              ? (uint32_t)(max_right - min_xoff)
+                              : 0u;
     uint8_t bg_luma = (uint8_t)(bg_sum / valid_cnt);
     uint32_t inner_w = (text_max_w >= fig_max_w) ? text_max_w : fig_max_w;
     uint32_t canvas_w = p.pad * 2u + inner_w;
@@ -1049,20 +1178,27 @@ bool a7_scan_compose_canvas(const a7_scan_stroke_t *strokes,
     uint32_t cur_y = p.pad;
     bool first_text = true;
     uint32_t text_y0 = p.pad;
+    uint32_t row_gap = seamless_rows ? 2u : p.line_gap;
+    uint8_t row_feather = seamless_rows ? 4u : 0u;
     for (size_t i = 0; i < count; i++) {
-        if (!prepared[i].data || strokes[i].kind == A7_STRIP_KIND_FIGURE) continue;
-        if (!first_text) cur_y += p.line_gap;
+        if (strokes[i].dup_skipped || !prepared[i].data || strokes[i].kind == A7_STRIP_KIND_FIGURE) {
+            continue;
+        }
+        if (!first_text) cur_y += row_gap;
         first_text = false;
 
-        uint32_t dx = p.pad;
+        uint32_t dx = p.pad + (uint32_t)(xoff_arr[i] - min_xoff);
         uint32_t dy = cur_y;
-        blit_gray(buf, canvas_w, canvas_h, prepared[i].data, prepared[i].w, prepared[i].h, dx, dy);
+        blit_gray_sub(buf, canvas_w, canvas_h,
+                      prepared[i].data, prepared[i].w, prepared[i].h,
+                      sx0_arr[i], sy0_arr[i], cw_arr[i], ch_arr[i],
+                      dx, dy, row_feather);
 
         out->placed[i].x = dx;
         out->placed[i].y = dy;
-        out->placed[i].w = (dx + prepared[i].w <= canvas_w) ? prepared[i].w : (canvas_w - dx);
-        out->placed[i].h = (dy + prepared[i].h <= canvas_h) ? prepared[i].h : (canvas_h - dy);
-        cur_y += prepared[i].h;
+        out->placed[i].w = (dx + cw_arr[i] <= canvas_w) ? cw_arr[i] : (canvas_w > dx ? canvas_w - dx : 0u);
+        out->placed[i].h = (dy + ch_arr[i] <= canvas_h) ? ch_arr[i] : (canvas_h > dy ? canvas_h - dy : 0u);
+        cur_y += ch_arr[i];
     }
 
     if (text_cnt > 0) {
@@ -1079,17 +1215,21 @@ bool a7_scan_compose_canvas(const a7_scan_stroke_t *strokes,
     bool first_fig = true;
 
     for (size_t i = 0; i < count; i++) {
-        if (!prepared[i].data || strokes[i].kind != A7_STRIP_KIND_FIGURE) continue;
+        if (strokes[i].dup_skipped || !prepared[i].data || strokes[i].kind != A7_STRIP_KIND_FIGURE) {
+            continue;
+        }
         if (!first_fig) fig_y += p.fig_gap;
         first_fig = false;
 
-        uint32_t fw = prepared[i].w;
+        uint32_t fw = cw_arr[i];
         uint32_t dx = (align_right >= fw) ? (align_right - fw) : p.pad;
         uint32_t dy = fig_y;
-        blit_gray(buf, canvas_w, canvas_h, prepared[i].data, fw, prepared[i].h, dx, dy);
+        blit_gray_sub(buf, canvas_w, canvas_h,
+                      prepared[i].data, prepared[i].w, prepared[i].h,
+                      0, 0, fw, ch_arr[i], dx, dy, 0u);
 
-        uint32_t pw = (dx + fw <= canvas_w) ? fw : (canvas_w - dx);
-        uint32_t ph = (dy + prepared[i].h <= canvas_h) ? prepared[i].h : (canvas_h - dy);
+        uint32_t pw = (dx + fw <= canvas_w) ? fw : (canvas_w > dx ? canvas_w - dx : 0u);
+        uint32_t ph = (dy + ch_arr[i] <= canvas_h) ? ch_arr[i] : (canvas_h > dy ? canvas_h - dy : 0u);
         out->placed[i].x = dx;
         out->placed[i].y = dy;
         out->placed[i].w = pw;
@@ -1097,7 +1237,7 @@ bool a7_scan_compose_canvas(const a7_scan_stroke_t *strokes,
 
         if (dx < fig_min_x) fig_min_x = dx;
         if (dx + pw > fig_max_right) fig_max_right = dx + pw;
-        fig_y += prepared[i].h;
+        fig_y += ch_arr[i];
     }
 
     if (fig_cnt > 0 && fig_max_right > fig_min_x) {

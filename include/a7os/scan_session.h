@@ -87,6 +87,14 @@ typedef struct {
     bool            explicit_kind; /* True when user/caller explicitly selected TEXT/MATH/FIGURE */
     a7_strip_ink_metrics_t metrics;
     a7_scan_rect_t  placed_bbox;  /* Filled by a7_scan_compose_canvas() */
+    /* Per-row boxes & seamless multi-stroke overlap crop / alignment / dedup hints */
+    a7_ocr_row_box_t row_boxes[12];
+    uint32_t         row_box_count;
+    uint32_t         crop_x0;
+    uint32_t         crop_y0;
+    uint32_t         crop_y1;     /* 0 means full img.h */
+    uint32_t         align_x0;    /* Reference left text X relative to crop_x0 */
+    bool             dup_skipped; /* True if entire stroke was filtered as a duplicate scan */
 } a7_scan_stroke_t;
 
 typedef struct {

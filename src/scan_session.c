@@ -250,6 +250,82 @@ bool a7_scan_session_add_strip(a7_scan_session_t *sess,
     return true;
 }
 
+static size_t split_raw_text_lines(const char *raw_text, a7_doc_line_t *out, size_t max_out) {
+    if (!raw_text || !out || max_out == 0) return 0;
+    size_t cnt = 0;
+    const char *p = raw_text;
+    bool next_para = false;
+    while (*p && cnt < max_out) {
+        const char *nl = strchr(p, '\n');
+        size_t len = nl ? (size_t)(nl - p) : strlen(p);
+        size_t sp = 0;
+        while (sp < len && p[sp] == ' ') sp++;
+        if (sp == len) {
+            next_para = true;
+        } else {
+            a7_doc_line_t *dl = &out[cnt];
+            memset(dl, 0, sizeof(*dl));
+            dl->indent_spaces = (uint8_t)(sp > 8u ? 8u : sp);
+            dl->para_break = next_para;
+            next_para = false;
+            size_t clen = len - sp;
+            if (clen >= sizeof(dl->text)) clen = sizeof(dl->text) - 1u;
+            memcpy(dl->text, p + sp, clen);
+            dl->text[clen] = '\0';
+            cnt++;
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+    return cnt;
+}
+
+static size_t utf8_visible_len(const char *s) {
+    if (!s) return 0;
+    size_t n = 0;
+    for (const unsigned char *u = (const unsigned char *)s; *u; u++) {
+        if (*u == ' ' || *u == '\t' || *u == '\r' || *u == '\n') continue;
+        if ((*u & 0xC0u) != 0x80u) n++;
+    }
+    return n;
+}
+
+/* Check whether all lines in `raw_text` are already covered by previous non-figure strokes
+ * in the active session (with no meaningfully fuller text). */
+static bool is_duplicate_stroke_text(const a7_scan_session_t *sess, const char *raw_text) {
+    if (!sess || sess->count == 0 || !raw_text || raw_text[0] == '\0') return false;
+    a7_doc_line_t inc[A7_TENLINE_MAX_ROWS];
+    size_t icnt = split_raw_text_lines(raw_text, inc, A7_TENLINE_MAX_ROWS);
+    if (icnt == 0) return false;
+
+    a7_doc_line_t existing[A7_TENLINE_MAX_DOC_LINES];
+    size_t ecnt = 0;
+    for (uint32_t i = 0; i < sess->count; i++) {
+        if (sess->strokes[i].kind == A7_STRIP_KIND_FIGURE || sess->strokes[i].dup_skipped) continue;
+        a7_doc_line_t sl[A7_TENLINE_MAX_ROWS];
+        size_t sc = split_raw_text_lines(sess->strokes[i].raw_text, sl, A7_TENLINE_MAX_ROWS);
+        ecnt = a7_scan_tenline_merge_lines(existing, ecnt, A7_TENLINE_MAX_DOC_LINES, sl, sc);
+    }
+    if (ecnt == 0) return false;
+
+    for (size_t k = 0; k < icnt; k++) {
+        bool covered = false;
+        size_t in_len = utf8_visible_len(inc[k].text);
+        for (size_t j = 0; j < ecnt; j++) {
+            float s = a7_scan_line_similarity(existing[j].text, inc[k].text);
+            if (s >= 0.72f) {
+                /* If incoming version is noticeably fuller (+2 chars), allow it to upgrade */
+                if (in_len <= utf8_visible_len(existing[j].text) + 1u) {
+                    covered = true;
+                }
+                break;
+            }
+        }
+        if (!covered) return false;
+    }
+    return true;
+}
+
 bool a7_scan_session_end_stroke(a7_scan_session_t *sess,
                                 uint64_t now_ms,
                                 a7_scan_stroke_t *out_summary) {
@@ -284,6 +360,20 @@ bool a7_scan_session_end_stroke(a7_scan_session_t *sess,
         return false;
     }
 
+    /* Immediate duplicate-scan filter in multi-line mode: if all recognized lines of
+     * this non-figure sweep are already covered by previous strokes, drop it cleanly. */
+    if (sess->opt.multi_line && sess->count > 0 && has_text && requested != A7_STRIP_KIND_FIGURE &&
+        is_duplicate_stroke_text(sess, ores.raw_text)) {
+        free(gray);
+        sess->last_stroke_end_ms = now_ms;
+        if (out_summary) {
+            memset(out_summary, 0, sizeof(*out_summary));
+            snprintf(out_summary->raw_text, sizeof(out_summary->raw_text), "%.511s", ores.raw_text);
+            out_summary->dup_skipped = true;
+        }
+        return true;
+    }
+
     if (sess->count >= A7_SCAN_MAX_STROKES) {
         free(gray);
         return false;
@@ -296,6 +386,7 @@ bool a7_scan_session_end_stroke(a7_scan_session_t *sess,
     st->img.h = sh;
     st->metrics = metrics;
     snprintf(st->raw_text, sizeof(st->raw_text), "%.511s", ores.raw_text);
+    st->row_box_count = (uint32_t)a7_ocr_get_last_row_boxes(sess->ocr, st->row_boxes, 12u);
     st->timestamp_ms = now_ms;
     st->gap_from_prev_ms = (sess->count > 0 && now_ms >= sess->last_stroke_end_ms)
                                ? (uint32_t)(now_ms - sess->last_stroke_end_ms)
@@ -363,18 +454,6 @@ bool a7_scan_session_should_finalize(const a7_scan_session_t *sess, uint64_t now
     if (!sess->opt.multi_line) return true;
     if (sess->count >= A7_SCAN_MAX_STROKES) return true;
     return a7_scan_session_remaining_ms(sess, now_ms) == 0u;
-}
-
-static void append_line(char *dst, size_t cap, const char *line) {
-    if (!dst || cap == 0 || !line || line[0] == '\0') return;
-    size_t cur = strlen(dst);
-    if (cur > 0 && cur + 1 < cap) {
-        dst[cur++] = '\n';
-        dst[cur] = '\0';
-    }
-    if (cur + 1 < cap) {
-        snprintf(dst + cur, cap - cur, "%s", line);
-    }
 }
 
 static void generate_session_id(uint32_t seq, char *out, size_t sz) {
@@ -526,7 +605,108 @@ bool a7_scan_session_finalize(a7_scan_session_t *sess, a7_study_payload_t *out) 
     sess->seq_counter++;
     generate_session_id(sess->seq_counter, out->session_id, sizeof(out->session_id));
 
-    /* Compose stitched image: continuous lines on top-left, discontinuous figures right-aligned below */
+    /* Pass 1: Deduplicate lines across all continuous text/math strokes (works for BOTH
+     * ten-line mode AND regular multi-line mode!) and compute tight row-aligned vertical
+     * crops (crop_y0..crop_y1) + left text alignment (align_x0) so overlapped rows and
+     * sliced edge rows are cleanly removed from the stitched page image too! */
+    a7_doc_line_t doc_lines[A7_TENLINE_MAX_DOC_LINES];
+    size_t doc_cnt = 0;
+
+    for (uint32_t i = 0; i < sess->count; i++) {
+        a7_scan_stroke_t *st = &sess->strokes[i];
+        if (st->kind == A7_STRIP_KIND_FIGURE) continue;
+
+        /* Populate row boxes on-the-fly if caller used add_strip() without live OCR */
+        if (st->row_box_count == 0 && st->img.data && st->img.h >= 96u &&
+            (sess->opt.ten_line_mode || strchr(st->raw_text, '\n') != NULL)) {
+            a7_text_row_t seg[A7_TENLINE_MAX_ROWS];
+            size_t sn = a7_scan_segment_text_rows(&st->img, seg, A7_TENLINE_MAX_ROWS);
+            for (size_t k = 0; k < sn && k < 12u; k++) {
+                st->row_boxes[k].x0 = seg[k].x0;
+                st->row_boxes[k].y0 = seg[k].y0;
+                st->row_boxes[k].x1 = seg[k].x1;
+                st->row_boxes[k].y1 = seg[k].y1;
+                st->row_boxes[k].indent_px = seg[k].indent_px;
+                st->row_boxes[k].para_break = seg[k].para_break;
+            }
+            st->row_box_count = (uint32_t)(sn < 12u ? sn : 12u);
+        }
+
+        if (st->raw_text[0] == '\0') continue;
+
+        a7_doc_line_t inc[A7_TENLINE_MAX_ROWS];
+        size_t icnt = split_raw_text_lines(st->raw_text, inc, A7_TENLINE_MAX_ROWS);
+        if (icnt == 0) continue;
+
+        /* Identify which lines of this stroke are genuinely new vs already in doc_lines */
+        bool line_new[A7_TENLINE_MAX_ROWS];
+        memset(line_new, 0, sizeof(line_new));
+        size_t new_cnt = 0;
+        size_t first_new = icnt;
+        size_t last_new = 0;
+
+        for (size_t k = 0; k < icnt; k++) {
+            bool is_dup = false;
+            size_t win_start = (doc_cnt > 8u) ? (doc_cnt - 8u) : 0u;
+            for (size_t j = win_start; j < doc_cnt; j++) {
+                float s = a7_scan_line_similarity(doc_lines[j].text, inc[k].text);
+                if (s >= 0.72f) {
+                    is_dup = true;
+                    break;
+                }
+            }
+            if (!is_dup) {
+                line_new[k] = true;
+                new_cnt++;
+                if (k < first_new) first_new = k;
+                last_new = k;
+            }
+        }
+
+        size_t prev_doc_cnt = doc_cnt;
+        doc_cnt = a7_scan_tenline_merge_lines(doc_lines, doc_cnt,
+                                              A7_TENLINE_MAX_DOC_LINES, inc, icnt);
+
+        /* If every line in this stroke was already covered (no new rows added), filter
+         * the duplicate stroke out of the stitched image too! */
+        if (prev_doc_cnt > 0 && new_cnt == 0 && doc_cnt == prev_doc_cnt) {
+            st->dup_skipped = true;
+            continue;
+        }
+
+        /* Compute seamless vertical crop [crop_y0, crop_y1) keeping ONLY the new intact
+         * rows (stripping both top duplicate rows and top/bottom sliced edge rows!). */
+        if (st->img.data && st->img.h >= 96u && st->row_box_count > 0 && new_cnt > 0) {
+            size_t r_first = (st->row_box_count == icnt) ? first_new : 0u;
+            size_t r_last  = (st->row_box_count == icnt) ? last_new : (st->row_box_count - 1u);
+            uint32_t y0 = st->row_boxes[r_first].y0;
+            uint32_t y1 = st->row_boxes[r_last].y1;
+            uint32_t top_pad = 10u;
+            if (r_first > 0 && y0 > st->row_boxes[r_first - 1u].y1) {
+                uint32_t gap = y0 - st->row_boxes[r_first - 1u].y1;
+                if (top_pad > gap / 2u) top_pad = gap / 2u;
+            }
+            uint32_t bot_pad = 10u;
+            if (r_last + 1u < st->row_box_count && st->row_boxes[r_last + 1u].y0 > y1) {
+                uint32_t gap = st->row_boxes[r_last + 1u].y0 - y1;
+                if (bot_pad > gap / 2u) bot_pad = gap / 2u;
+            }
+            st->crop_y0 = (y0 > top_pad) ? (y0 - top_pad) : 0u;
+            st->crop_y1 = (y1 + bot_pad + 1u <= st->img.h) ? (y1 + bot_pad + 1u) : st->img.h;
+
+            /* Compute leftmost text margin across intact rows so strokes align vertically */
+            uint32_t min_rx = st->img.w;
+            for (size_t k = 0; k < st->row_box_count; k++) {
+                if (st->row_boxes[k].x0 < min_rx) min_rx = st->row_boxes[k].x0;
+            }
+            if (min_rx < st->img.w) {
+                st->align_x0 = min_rx;
+            }
+        }
+    }
+
+    /* Pass 2: Compose seamlessly deduplicated & aligned canvas:
+     * continuous text/math stacked cleanly on top-left, figures right-aligned below */
     a7_compose_params_t cp;
     a7_compose_params_defaults(&cp);
     a7_compose_result_t comp;
@@ -545,10 +725,6 @@ bool a7_scan_session_finalize(a7_scan_session_t *sess, a7_study_payload_t *out) 
     uint32_t frames = 0;
     bool any_math = false;
 
-    a7_doc_line_t doc_lines[A7_TENLINE_MAX_DOC_LINES];
-    size_t doc_cnt = 0;
-    bool use_tenline_dedup = sess->opt.ten_line_mode;
-
     for (uint32_t i = 0; i < sess->count; i++) {
         const a7_scan_stroke_t *st = &sess->strokes[i];
         frames += st->frame_count;
@@ -563,65 +739,13 @@ bool a7_scan_session_finalize(a7_scan_session_t *sess, a7_study_payload_t *out) 
 
         if (st->kind == A7_STRIP_KIND_FIGURE) {
             fig_cnt++;
-        } else {
+        } else if (!st->dup_skipped) {
             text_lines++;
-            if (st->raw_text[0] != '\0') {
-                if (use_tenline_dedup || strchr(st->raw_text, '\n') != NULL) {
-                    /* Split multi-row stroke text preserving indentation & blank lines,
-                     * then deduplicate overlapping rows across sweeps! */
-                    a7_doc_line_t inc[A7_TENLINE_MAX_ROWS];
-                    size_t icnt = 0;
-                    const char *p = st->raw_text;
-                    bool next_para = false;
-                    while (*p && icnt < A7_TENLINE_MAX_ROWS) {
-                        const char *nl = strchr(p, '\n');
-                        size_t len = nl ? (size_t)(nl - p) : strlen(p);
-                        size_t sp = 0;
-                        while (sp < len && p[sp] == ' ') sp++;
-                        if (sp == len) {
-                            next_para = true;
-                        } else {
-                            a7_doc_line_t *dl = &inc[icnt];
-                            memset(dl, 0, sizeof(*dl));
-                            dl->indent_spaces = (uint8_t)(sp > 8u ? 8u : sp);
-                            dl->para_break = next_para;
-                            next_para = false;
-                            size_t clen = len - sp;
-                            if (clen >= sizeof(dl->text)) clen = sizeof(dl->text) - 1u;
-                            memcpy(dl->text, p + sp, clen);
-                            dl->text[clen] = '\0';
-                            icnt++;
-                        }
-                        if (!nl) break;
-                        p = nl + 1;
-                    }
-                    doc_cnt = a7_scan_tenline_merge_lines(doc_lines, doc_cnt,
-                                                          A7_TENLINE_MAX_DOC_LINES, inc, icnt);
-                    snprintf(out->strokes[i].fmt_text, sizeof(out->strokes[i].fmt_text),
-                             "%.383s", st->fmt_text[0] ? st->fmt_text : st->raw_text);
-                } else {
-                    char p_line[768], l_line[768], f_line[768];
-                    bool hm = false;
-                    if (sess->opt.math_mode) {
-                        (void)a7_scan_math_normalize(st->raw_text, p_line, sizeof(p_line));
-                        (void)a7_scan_math_to_latex(st->raw_text, l_line, sizeof(l_line), true);
-                    } else {
-                        snprintf(p_line, sizeof(p_line), "%s", st->raw_text);
-                        snprintf(l_line, sizeof(l_line), "%s", st->raw_text);
-                    }
-                    (void)a7_scan_format_line(st->raw_text, sess->opt.math_mode, sess->opt.format,
-                                              f_line, sizeof(f_line), &hm);
-                    if (hm) any_math = true;
-                    snprintf(out->strokes[i].fmt_text, sizeof(out->strokes[i].fmt_text), "%.383s", f_line);
-
-                    append_line(out->plain_text, sizeof(out->plain_text), p_line);
-                    append_line(out->latex_text, sizeof(out->latex_text), l_line);
-                    append_line(out->formatted_text, sizeof(out->formatted_text), f_line);
-                }
-            }
+            snprintf(out->strokes[i].fmt_text, sizeof(out->strokes[i].fmt_text),
+                     "%.383s", st->fmt_text[0] ? st->fmt_text : st->raw_text);
         }
 
-        if (sess->opt.save_images && sess->opt.save_stroke_strips &&
+        if (!st->dup_skipped && sess->opt.save_images && sess->opt.save_stroke_strips &&
             st->img.data && st->img.w > 0 && st->img.h > 0 &&
             ensure_dir_recursive(sess->opt.save_dir)) {
             snprintf(out->strokes[i].strip_png_path, sizeof(out->strokes[i].strip_png_path),
