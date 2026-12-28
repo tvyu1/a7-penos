@@ -830,10 +830,19 @@ static void test_v2_multiline_math_stitch_and_youdao_asr(void) {
     memset(world, 240, (size_t)world_w * world_h);
     for (uint32_t y = 16; y < world_h - 16; y++) {
         for (uint32_t x = 16; x < world_w - 16; x++) {
-            /* Rich non-periodic pseudo-text strokes */
-            uint32_t h1 = (x * 13u + y * 7u + (x / 19u) * 31u) % 41u;
-            if (h1 < 5u || ((x % 29u) == 0 && (y % 7u) < 4u)) {
-                world[(size_t)y * world_w + x] = 28;
+            /* Non-periodic synthetic glyph blocks mimicking distinct printed characters */
+            uint32_t cell = x / 28u;
+            uint32_t lx = x % 28u;
+            uint32_t ly = (y - 16u) % 28u;
+            uint32_t hash = (cell * 2654435761u) ^ ((y / 28u) * 40503u);
+            if (lx >= 3 && lx <= 24 && ly >= 3 && ly <= 24) {
+                bool stroke = ((hash & 1u) && lx < 7) ||
+                              ((hash & 2u) && ly < 7) ||
+                              ((hash & 4u) && lx > 19) ||
+                              ((hash & 8u) && ly > 19) ||
+                              ((hash & 16u) && (lx + ly >= 23 && lx + ly <= 28)) ||
+                              ((hash & 32u) && (lx >= ly && lx - ly <= 5));
+                if (stroke) world[(size_t)y * world_w + x] = 28;
             }
         }
     }

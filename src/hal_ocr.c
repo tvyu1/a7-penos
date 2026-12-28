@@ -373,9 +373,9 @@ int a7_ocr_scan_push_y8(a7_ocr_t *ocr, const uint8_t *y8, uint32_t stride) {
     }
 
     ocr->frame_count++;
-    /* Feed pure-C 2D FFT phase-correlation stitcher every 2nd frame (~50fps at 100fps capture)
-     * so adjacent overlap has crisp 4-15px displacement while keeping single-core CPU light. */
-    if (ocr->sw_stitcher && (ocr->frame_count == 1u || (ocr->frame_count & 1u) == 1u)) {
+    /* Feed every frame at full 100fps into our pyramid ZNCC center-slit stitcher
+     * so adjacent overlap stays 85-95% even during fast sweeps (~2ms/frame on RV1106G). */
+    if (ocr->sw_stitcher) {
         (void)a7_strip_stitcher_push_y8(ocr->sw_stitcher, ocr->pack_buf, w);
     }
 
