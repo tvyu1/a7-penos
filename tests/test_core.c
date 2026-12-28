@@ -11,6 +11,7 @@
 #include "a7os/ocr.h"
 #include "a7os/scan_session.h"
 #include "a7os/asr.h"
+#include "a7os/ai.h"
 #include "a7os/system.h"
 #include "ocr_parse.h"
 #include "asr_parse.h"
@@ -1114,6 +1115,176 @@ static void test_v2_multiline_math_stitch_and_youdao_asr(void) {
     free(s2);
 }
 
+typedef struct {
+    int  chunks;
+    bool got_done;
+    bool cancel_on_second;
+    char acc[256];
+    char r_acc[256];
+} ut_sse_ctx_t;
+
+static bool ut_sse_cb(const a7_ai_delta_t *d, void *ud) {
+    ut_sse_ctx_t *c = (ut_sse_ctx_t *)ud;
+    if (d->done) {
+        c->got_done = true;
+        return true;
+    }
+    c->chunks++;
+    if (d->content && d->content[0]) {
+        strncat(c->acc, d->content, sizeof(c->acc) - strlen(c->acc) - 1u);
+    }
+    if (d->reasoning_content && d->reasoning_content[0]) {
+        strncat(c->r_acc, d->reasoning_content, sizeof(c->r_acc) - strlen(c->r_acc) - 1u);
+    }
+    if (c->cancel_on_second && c->chunks >= 2) return false;
+    return true;
+}
+
+static void test_v3_openai_api_sdk(void) {
+    /* 1. Config defaults, parse, URL normalization, local readiness & key masking */
+    a7_ai_config_t cfg;
+    a7_ai_config_defaults(&cfg);
+    assert(!a7_ai_config_is_ready(&cfg)); /* Cloud endpoint without api_key -> not ready */
+
+    assert(a7_ai_config_parse(
+        "base_url=https://api.deepseek.com/v1/\n"
+        "api_key=sk-test1234567890abcd\n"
+        "model=deepseek-chat\n"
+        "vision_model=Qwen/Qwen2.5-VL-7B-Instruct\n"
+        "temperature=0.2\nmax_tokens=512\nstream=1\ntimeout_sec=60\n",
+        &cfg));
+    assert(a7_ai_config_is_ready(&cfg));
+    assert(strcmp(cfg.model, "deepseek-chat") == 0);
+    assert(strcmp(cfg.vision_model, "Qwen/Qwen2.5-VL-7B-Instruct") == 0);
+    assert(cfg.max_tokens == 512 && cfg.stream && cfg.timeout_sec == 60);
+
+    char masked[32] = {0};
+    a7_ai_config_mask_key(cfg.api_key, masked, sizeof(masked));
+    assert(strcmp(masked, "sk-****abcd") == 0);
+
+    char ep[320] = {0};
+    assert(a7_ai_build_endpoint_url("https://api.deepseek.com/v1/", "chat/completions", ep, sizeof(ep)));
+    assert(strcmp(ep, "https://api.deepseek.com/v1/chat/completions") == 0);
+    /* Already-full URL should not double-append endpoint */
+    assert(a7_ai_build_endpoint_url("https://api.deepseek.com/v1/chat/completions", "chat/completions", ep, sizeof(ep)));
+    assert(strcmp(ep, "https://api.deepseek.com/v1/chat/completions") == 0);
+
+    /* Local LAN Ollama server does not require api_key */
+    a7_ai_config_t loc;
+    assert(a7_ai_config_parse("base_url=http://192.168.1.5:11434/v1\nmodel=qwen2.5:7b\n", &loc));
+    assert(a7_ai_config_is_ready(&loc));
+
+    /* 2. RFC 4648 Base64 encoding */
+    size_t blen = 0;
+    char *b1 = a7_ai_base64_encode((const uint8_t *)"Man", 3, &blen);
+    assert(b1 && blen == 4 && strcmp(b1, "TWFu") == 0);
+    free(b1);
+    char *b2 = a7_ai_base64_encode((const uint8_t *)"Ma", 2, &blen);
+    assert(b2 && blen == 4 && strcmp(b2, "TWE=") == 0);
+    free(b2);
+    char *b3 = a7_ai_base64_encode((const uint8_t *)"M", 1, &blen);
+    assert(b3 && blen == 4 && strcmp(b3, "TQ==") == 0);
+    free(b3);
+
+    /* 3. Chat Completions JSON request builder (multimodal vision + JSON mode + escaping) */
+    a7_ai_message_t msgs[2];
+    memset(msgs, 0, sizeof(msgs));
+    msgs[0].role = A7_AI_ROLE_SYSTEM;
+    msgs[0].content = "你是\"解题助手\"\n输出JSON";
+    msgs[1].role = A7_AI_ROLE_USER;
+    msgs[1].content = "求 x^2=4";
+    msgs[1].image_url = "data:image/png;base64,iVBORw0=";
+    msgs[1].image_detail = "high";
+
+    a7_ai_request_t req;
+    a7_ai_request_init(&req);
+    req.messages = msgs;
+    req.message_count = 2;
+    req.response_format = A7_AI_RESP_JSON_OBJECT;
+
+    char *jreq = a7_ai_build_chat_json(&cfg, &req);
+    assert(jreq != NULL);
+    /* Auto-selected vision_model because image_url is present */
+    assert(strstr(jreq, "\"model\":\"Qwen/Qwen2.5-VL-7B-Instruct\"") != NULL);
+    assert(strstr(jreq, "\\\"解题助手\\\"\\n输出JSON") != NULL);
+    assert(strstr(jreq, "\"type\":\"image_url\"") != NULL);
+    assert(strstr(jreq, "\"detail\":\"high\"") != NULL);
+    assert(strstr(jreq, "\"stream\":true") != NULL);
+    assert(strstr(jreq, "\"include_usage\":true") != NULL);
+    assert(strstr(jreq, "\"response_format\":{\"type\":\"json_object\"}") != NULL);
+    free(jreq);
+
+    /* 4. Non-streaming JSON response parser (\uXXXX + surrogate pair emoji + reasoning + usage) */
+    const char *sync_resp =
+        "{\"id\":\"chatcmpl-1\",\"model\":\"deepseek-reasoner\","
+        "\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\","
+        "\"reasoning_content\":\"\\u601d\\u8003\\u4e2d\",\"content\":\"\\u4f60\\u597d\\uD83D\\uDE80\\n$x=\\\\pm 2$\"},"
+        "\"finish_reason\":\"stop\"}],"
+        "\"usage\":{\"prompt_tokens\":18,\"completion_tokens\":24,\"total_tokens\":42}}";
+    a7_ai_result_t res;
+    memset(&res, 0, sizeof(res));
+    assert(a7_ai_parse_chat_json(sync_resp, &res));
+    assert(res.ok && strcmp(res.model_used, "deepseek-reasoner") == 0);
+    assert(strcmp(res.finish_reason, "stop") == 0);
+    assert(res.prompt_tokens == 18 && res.completion_tokens == 24 && res.total_tokens == 42);
+    assert(res.reasoning_content && strcmp(res.reasoning_content, "思考中") == 0);
+    assert(res.content && strstr(res.content, "你好\xF0\x9F\x9A\x80\n$x=\\pm 2$") != NULL);
+    a7_ai_result_free(&res);
+
+    /* Error JSON extraction */
+    char errmsg[128] = {0};
+    assert(a7_ai_parse_error_json(
+        "{\"error\":{\"message\":\"Incorrect API key\",\"type\":\"invalid_request_error\",\"code\":\"invalid_api_key\"}}",
+        errmsg, sizeof(errmsg)));
+    assert(strstr(errmsg, "invalid_api_key") != NULL && strstr(errmsg, "Incorrect API key") != NULL);
+
+    /* 5. Incremental SSE parser with fragmented chunks + reasoning + usage + [DONE] */
+    const char *sse_stream =
+        "data: {\"model\":\"deepseek-r1\",\"choices\":[{\"delta\":{\"reasoning_content\":\"先算\"}}]}\r\n\r\n"
+        "data: {\"choices\":[{\"delta\":{\"content\":\"答案是\"}}]}\n\n"
+        "data: {\"choices\":[{\"delta\":{\"content\":\" 42\"},\"finish_reason\":\"stop\"}],"
+        "\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}\n\n"
+        "data: [DONE]\n\n";
+    ut_sse_ctx_t sctx;
+    memset(&sctx, 0, sizeof(sctx));
+    a7_ai_sse_t *sse = a7_ai_sse_create(ut_sse_cb, &sctx);
+    assert(sse != NULL);
+    /* Feed in tiny 11-byte fragments to stress line/UTF-8 boundary splitting */
+    size_t slen = strlen(sse_stream);
+    for (size_t off = 0; off < slen; off += 11u) {
+        size_t take = (off + 11u <= slen) ? 11u : (slen - off);
+        assert(a7_ai_sse_feed(sse, sse_stream + off, take));
+    }
+    memset(&res, 0, sizeof(res));
+    assert(a7_ai_sse_finish(sse, &res));
+    assert(sctx.got_done && strcmp(sctx.r_acc, "先算") == 0 && strcmp(sctx.acc, "答案是 42") == 0);
+    assert(res.content && strcmp(res.content, "答案是 42") == 0);
+    assert(res.reasoning_content && strcmp(res.reasoning_content, "先算") == 0);
+    assert(res.total_tokens == 15 && strcmp(res.finish_reason, "stop") == 0);
+    a7_ai_result_free(&res);
+    a7_ai_sse_destroy(sse);
+
+    /* SSE mid-stream cancellation when callback returns false */
+    memset(&sctx, 0, sizeof(sctx));
+    sctx.cancel_on_second = true;
+    sse = a7_ai_sse_create(ut_sse_cb, &sctx);
+    assert(!a7_ai_sse_feed(sse, sse_stream, slen));
+    memset(&res, 0, sizeof(res));
+    assert(!a7_ai_sse_finish(sse, &res));
+    assert(res.cancelled);
+    a7_ai_result_free(&res);
+    a7_ai_sse_destroy(sse);
+
+    /* 6. /v1/models JSON parser */
+    a7_ai_model_list_t ml;
+    memset(&ml, 0, sizeof(ml));
+    assert(a7_ai_parse_models_json(
+        "{\"object\":\"list\",\"data\":[{\"id\":\"gpt-4o-mini\",\"object\":\"model\"},"
+        "{\"id\":\"deepseek-chat\",\"object\":\"model\"}]}", &ml));
+    assert(ml.ok && ml.count == 2);
+    assert(strcmp(ml.ids[0], "gpt-4o-mini") == 0 && strcmp(ml.ids[1], "deepseek-chat") == 0);
+}
+
 int main(void) {
     test_hal_rotate_corners_and_pitch();
     test_proc_stat_and_cpu_percent();
@@ -1130,6 +1301,7 @@ int main(void) {
     test_sdk_ocr_asr_and_manifest_v1();
     test_v15_npu_back_overlay_and_files();
     test_v2_multiline_math_stitch_and_youdao_asr();
+    test_v3_openai_api_sdk();
     printf("ALL CORE UNIT TESTS PASSED\n");
     return 0;
 }

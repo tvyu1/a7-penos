@@ -1,0 +1,965 @@
+/*
+ * A7-PenOS Standard OpenAI-Compatible AI Protocol Engine (Pure C11)
+ *
+ * Host unit-testable, zero external dependencies:
+ *  - Configuration parser, key masking, endpoint URL normalization
+ *  - RFC 4648 Base64 encoder
+ *  - RFC 8259 JSON string escaping & full Unicode (\uXXXX + surrogate pair) unescaping
+ *  - OpenAI /v1/chat/completions JSON request builder (multi-turn, Vision, JSON mode)
+ *  - Non-streaming JSON response parser & /v1/models parser & error extractor
+ *  - Incremental SSE (Server-Sent Events) chunked stream parser (content + reasoning_content + usage)
+ */
+#include "a7os/ai.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* ---------------- Growable String Buffer ---------------- */
+
+typedef struct {
+    char  *data;
+    size_t len;
+    size_t cap;
+    bool   oom;
+} strbuf_t;
+
+static void sb_init(strbuf_t *sb, size_t init_cap) {
+    sb->len = 0;
+    sb->cap = init_cap ? init_cap : 256u;
+    sb->data = (char *)malloc(sb->cap);
+    sb->oom = (sb->data == NULL);
+    if (sb->data) sb->data[0] = '\0';
+}
+
+static bool sb_reserve(strbuf_t *sb, size_t extra) {
+    if (sb->oom) return false;
+    if (sb->len + extra + 1u <= sb->cap) return true;
+    size_t ncap = sb->cap ? sb->cap : 256u;
+    while (ncap < sb->len + extra + 1u) {
+        if (ncap > (64u * 1024u * 1024u)) {
+            sb->oom = true;
+            return false;
+        }
+        ncap *= 2u;
+    }
+    char *nb = (char *)realloc(sb->data, ncap);
+    if (!nb) {
+        sb->oom = true;
+        return false;
+    }
+    sb->data = nb;
+    sb->cap = ncap;
+    return true;
+}
+
+static void sb_append_mem(strbuf_t *sb, const char *s, size_t n) {
+    if (!s || n == 0 || !sb_reserve(sb, n)) return;
+    memcpy(sb->data + sb->len, s, n);
+    sb->len += n;
+    sb->data[sb->len] = '\0';
+}
+
+static void sb_append_str(strbuf_t *sb, const char *s) {
+    if (!s) return;
+    sb_append_mem(sb, s, strlen(s));
+}
+
+static void sb_append_char(strbuf_t *sb, char c) {
+    if (!sb_reserve(sb, 1u)) return;
+    sb->data[sb->len++] = c;
+    sb->data[sb->len] = '\0';
+}
+
+static void sb_append_json_escaped(strbuf_t *sb, const char *s) {
+    sb_append_char(sb, '"');
+    if (s) {
+        for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+            unsigned char c = *p;
+            switch (c) {
+            case '"':  sb_append_mem(sb, "\\\"", 2); break;
+            case '\\': sb_append_mem(sb, "\\\\", 2); break;
+            case '\b': sb_append_mem(sb, "\\b", 2);  break;
+            case '\f': sb_append_mem(sb, "\\f", 2);  break;
+            case '\n': sb_append_mem(sb, "\\n", 2);  break;
+            case '\r': sb_append_mem(sb, "\\r", 2);  break;
+            case '\t': sb_append_mem(sb, "\\t", 2);  break;
+            default:
+                if (c < 0x20u) {
+                    char esc[8];
+                    snprintf(esc, sizeof(esc), "\\u%04x", (unsigned)c);
+                    sb_append_mem(sb, esc, 6);
+                } else {
+                    sb_append_char(sb, (char)c);
+                }
+                break;
+            }
+        }
+    }
+    sb_append_char(sb, '"');
+}
+
+static void sb_free(strbuf_t *sb) {
+    free(sb->data);
+    sb->data = NULL;
+    sb->len = 0;
+    sb->cap = 0;
+}
+
+/* ---------------- Config & URL Helpers ---------------- */
+
+static void trim_ws(char *s) {
+    if (!s) return;
+    char *p = s;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (p != s) memmove(s, p, strlen(p) + 1u);
+    size_t n = strlen(s);
+    while (n > 0 && (s[n - 1] == ' ' || s[n - 1] == '\t' || s[n - 1] == '\r' || s[n - 1] == '\n')) {
+        s[--n] = '\0';
+    }
+}
+
+void a7_ai_config_defaults(a7_ai_config_t *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    snprintf(out->base_url, sizeof(out->base_url), "%s", "https://api.openai.com/v1");
+    snprintf(out->model, sizeof(out->model), "%s", "gpt-4o-mini");
+    snprintf(out->tts_model, sizeof(out->tts_model), "%s", "tts-1");
+    snprintf(out->tts_voice, sizeof(out->tts_voice), "%s", "alloy");
+    snprintf(out->system_prompt, sizeof(out->system_prompt), "%s",
+             "你是运行在词典笔上的学习助手，请用简洁清晰的中文回答，数学公式使用标准 LaTeX。");
+    out->temperature = 0.3f;
+    out->max_tokens = 1024;
+    out->timeout_sec = 45;
+    out->connect_timeout_sec = 10;
+    out->stream = true;
+    out->insecure_tls = false;
+}
+
+bool a7_ai_config_parse(const char *text, a7_ai_config_t *out) {
+    if (!out) return false;
+    a7_ai_config_defaults(out);
+    if (!text || text[0] == '\0') return true;
+
+    const char *p = text;
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        size_t len = nl ? (size_t)(nl - p) : strlen(p);
+        char line[768];
+        if (len >= sizeof(line)) len = sizeof(line) - 1u;
+        memcpy(line, p, len);
+        line[len] = '\0';
+        trim_ws(line);
+
+        if (line[0] != '\0' && line[0] != '#' && line[0] != ';') {
+            char *eq = strchr(line, '=');
+            if (eq) {
+                *eq = '\0';
+                char *k = line;
+                char *v = eq + 1;
+                trim_ws(k);
+                trim_ws(v);
+
+                if (strcmp(k, "base_url") == 0 || strcmp(k, "url") == 0) {
+                    snprintf(out->base_url, sizeof(out->base_url), "%s", v);
+                } else if (strcmp(k, "api_key") == 0) {
+                    snprintf(out->api_key, sizeof(out->api_key), "%s", v);
+                } else if (strcmp(k, "model") == 0) {
+                    snprintf(out->model, sizeof(out->model), "%s", v);
+                } else if (strcmp(k, "vision_model") == 0) {
+                    snprintf(out->vision_model, sizeof(out->vision_model), "%s", v);
+                } else if (strcmp(k, "tts_model") == 0) {
+                    snprintf(out->tts_model, sizeof(out->tts_model), "%s", v);
+                } else if (strcmp(k, "tts_voice") == 0) {
+                    snprintf(out->tts_voice, sizeof(out->tts_voice), "%s", v);
+                } else if (strcmp(k, "system_prompt") == 0) {
+                    snprintf(out->system_prompt, sizeof(out->system_prompt), "%s", v);
+                } else if (strcmp(k, "proxy") == 0) {
+                    snprintf(out->proxy, sizeof(out->proxy), "%s", v);
+                } else if (strcmp(k, "extra_header") == 0) {
+                    snprintf(out->extra_header, sizeof(out->extra_header), "%s", v);
+                } else if (strcmp(k, "temperature") == 0) {
+                    out->temperature = strtof(v, NULL);
+                } else if (strcmp(k, "max_tokens") == 0) {
+                    out->max_tokens = (int)strtol(v, NULL, 10);
+                } else if (strcmp(k, "timeout_sec") == 0) {
+                    int t = (int)strtol(v, NULL, 10);
+                    if (t >= 5 && t <= 300) out->timeout_sec = t;
+                } else if (strcmp(k, "connect_timeout_sec") == 0) {
+                    int t = (int)strtol(v, NULL, 10);
+                    if (t >= 2 && t <= 60) out->connect_timeout_sec = t;
+                } else if (strcmp(k, "stream") == 0) {
+                    out->stream = (strcmp(v, "1") == 0 || strcmp(v, "true") == 0 || strcmp(v, "yes") == 0);
+                } else if (strcmp(k, "insecure_tls") == 0) {
+                    out->insecure_tls = (strcmp(v, "1") == 0 || strcmp(v, "true") == 0);
+                }
+            }
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+    return true;
+}
+
+static bool is_local_url(const char *url) {
+    if (!url) return false;
+    return strncmp(url, "http://127.", 11) == 0 ||
+           strncmp(url, "http://localhost", 16) == 0 ||
+           strncmp(url, "http://192.168.", 15) == 0 ||
+           strncmp(url, "http://10.", 10) == 0 ||
+           strncmp(url, "http://172.", 11) == 0;
+}
+
+bool a7_ai_config_is_ready(const a7_ai_config_t *cfg) {
+    if (!cfg || cfg->base_url[0] == '\0' || cfg->model[0] == '\0') return false;
+    if (strncmp(cfg->base_url, "http://", 7) != 0 &&
+        strncmp(cfg->base_url, "https://", 8) != 0) {
+        return false;
+    }
+    /* Local LAN servers (Ollama / vLLM / LM Studio) do not require an API key */
+    if (is_local_url(cfg->base_url)) return true;
+    return cfg->api_key[0] != '\0';
+}
+
+void a7_ai_config_mask_key(const char *api_key, char *out, size_t out_sz) {
+    if (!out || out_sz == 0) return;
+    if (!api_key || api_key[0] == '\0') {
+        snprintf(out, out_sz, "%s", "(未配置)");
+        return;
+    }
+    size_t n = strlen(api_key);
+    if (n <= 8u) {
+        snprintf(out, out_sz, "****(%zu)", n);
+        return;
+    }
+    snprintf(out, out_sz, "%.3s****%.4s", api_key, api_key + (n - 4u));
+}
+
+bool a7_ai_build_endpoint_url(const char *base_url, const char *endpoint_path,
+                              char *out_url, size_t out_sz) {
+    if (!base_url || base_url[0] == '\0' || !endpoint_path || !out_url || out_sz < 16u) {
+        return false;
+    }
+    char base[256];
+    snprintf(base, sizeof(base), "%s", base_url);
+    size_t blen = strlen(base);
+    while (blen > 0 && base[blen - 1] == '/') {
+        base[--blen] = '\0';
+    }
+    if (blen == 0) return false;
+
+    const char *ep = endpoint_path;
+    while (*ep == '/') ep++;
+
+    /* If user already pasted full endpoint URL (e.g. .../chat/completions), use directly */
+    size_t eplen = strlen(ep);
+    if (blen >= eplen && strcmp(base + (blen - eplen), ep) == 0) {
+        snprintf(out_url, out_sz, "%s", base);
+        return true;
+    }
+
+    snprintf(out_url, out_sz, "%s/%s", base, ep);
+    return true;
+}
+
+const char *a7_ai_role_name(a7_ai_role_t role) {
+    switch (role) {
+    case A7_AI_ROLE_SYSTEM:    return "system";
+    case A7_AI_ROLE_USER:      return "user";
+    case A7_AI_ROLE_ASSISTANT: return "assistant";
+    case A7_AI_ROLE_TOOL:      return "tool";
+    default:                   return "user";
+    }
+}
+
+void a7_ai_request_init(a7_ai_request_t *req) {
+    if (!req) return;
+    memset(req, 0, sizeof(*req));
+    req->temperature = -1.0f; /* Inherit cfg.temperature */
+    req->max_tokens = -1;     /* Inherit cfg.max_tokens */
+    req->stream = -1;         /* Inherit cfg.stream */
+    req->response_format = A7_AI_RESP_TEXT;
+    req->max_image_dim = A7_AI_DEFAULT_MAX_IMG;
+}
+
+void a7_ai_result_free(a7_ai_result_t *res) {
+    if (!res) return;
+    free(res->content);
+    free(res->reasoning_content);
+    res->content = NULL;
+    res->reasoning_content = NULL;
+}
+
+/* ---------------- RFC 4648 Base64 Encoder ---------------- */
+
+char *a7_ai_base64_encode(const uint8_t *data, size_t len, size_t *out_len) {
+    static const char tbl[64] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    if (!data && len > 0) return NULL;
+
+    size_t olen = ((len + 2u) / 3u) * 4u;
+    char *out = (char *)malloc(olen + 1u);
+    if (!out) return NULL;
+
+    size_t j = 0;
+    for (size_t i = 0; i < len; i += 3u) {
+        uint32_t a = data[i];
+        uint32_t b = (i + 1u < len) ? data[i + 1u] : 0u;
+        uint32_t c = (i + 2u < len) ? data[i + 2u] : 0u;
+        uint32_t triple = (a << 16) | (b << 8) | c;
+        out[j++] = tbl[(triple >> 18) & 0x3Fu];
+        out[j++] = tbl[(triple >> 12) & 0x3Fu];
+        out[j++] = (i + 1u < len) ? tbl[(triple >> 6) & 0x3Fu] : '=';
+        out[j++] = (i + 2u < len) ? tbl[triple & 0x3Fu] : '=';
+    }
+    out[j] = '\0';
+    if (out_len) *out_len = j;
+    return out;
+}
+
+/* ---------------- OpenAI Chat Completions JSON Request Builder ---------------- */
+
+char *a7_ai_build_chat_json(const a7_ai_config_t *cfg, const a7_ai_request_t *req) {
+    if (!cfg || !req || !req->messages || req->message_count == 0) return NULL;
+
+    bool has_any_image = false;
+    for (size_t i = 0; i < req->message_count; i++) {
+        if ((req->messages[i].image_url && req->messages[i].image_url[0]) ||
+            (req->messages[i].image_path && req->messages[i].image_path[0])) {
+            has_any_image = true;
+            break;
+        }
+    }
+
+    const char *model = (req->model_override && req->model_override[0])
+                            ? req->model_override
+                            : ((has_any_image && cfg->vision_model[0]) ? cfg->vision_model : cfg->model);
+    if (!model || model[0] == '\0') return NULL;
+
+    bool use_stream = (req->stream < 0) ? cfg->stream : (req->stream != 0);
+    float temp = (req->temperature < -1.5f) ? -1.0f
+                 : ((req->temperature < 0.0f) ? cfg->temperature : req->temperature);
+    int max_tok = (req->max_tokens < 0) ? cfg->max_tokens : req->max_tokens;
+
+    strbuf_t sb;
+    sb_init(&sb, 1024u);
+    sb_append_str(&sb, "{\"model\":");
+    sb_append_json_escaped(&sb, model);
+
+    sb_append_str(&sb, ",\"messages\":[");
+    for (size_t i = 0; i < req->message_count; i++) {
+        const a7_ai_message_t *m = &req->messages[i];
+        if (i > 0) sb_append_char(&sb, ',');
+        sb_append_str(&sb, "{\"role\":");
+        sb_append_json_escaped(&sb, a7_ai_role_name(m->role));
+        sb_append_str(&sb, ",\"content\":");
+
+        if (m->image_url && m->image_url[0] != '\0') {
+            sb_append_char(&sb, '[');
+            bool need_comma = false;
+            if (m->content && m->content[0] != '\0') {
+                sb_append_str(&sb, "{\"type\":\"text\",\"text\":");
+                sb_append_json_escaped(&sb, m->content);
+                sb_append_char(&sb, '}');
+                need_comma = true;
+            }
+            if (need_comma) sb_append_char(&sb, ',');
+            sb_append_str(&sb, "{\"type\":\"image_url\",\"image_url\":{\"url\":");
+            sb_append_json_escaped(&sb, m->image_url);
+            if (m->image_detail && m->image_detail[0] != '\0') {
+                sb_append_str(&sb, ",\"detail\":");
+                sb_append_json_escaped(&sb, m->image_detail);
+            }
+            sb_append_str(&sb, "}}]");
+        } else {
+            sb_append_json_escaped(&sb, m->content ? m->content : "");
+        }
+        sb_append_char(&sb, '}');
+    }
+    sb_append_char(&sb, ']');
+
+    if (temp >= 0.0f) {
+        char tbuf[32];
+        snprintf(tbuf, sizeof(tbuf), ",\"temperature\":%.3g", (double)temp);
+        sb_append_str(&sb, tbuf);
+    }
+    if (max_tok > 0) {
+        char mbuf[32];
+        snprintf(mbuf, sizeof(mbuf), ",\"max_tokens\":%d", max_tok);
+        sb_append_str(&sb, mbuf);
+    }
+
+    sb_append_str(&sb, use_stream ? ",\"stream\":true" : ",\"stream\":false");
+    if (use_stream) {
+        sb_append_str(&sb, ",\"stream_options\":{\"include_usage\":true}");
+    }
+
+    if (req->response_format == A7_AI_RESP_JSON_OBJECT) {
+        sb_append_str(&sb, ",\"response_format\":{\"type\":\"json_object\"}");
+    } else if (req->response_format == A7_AI_RESP_JSON_SCHEMA &&
+               req->json_schema_body && req->json_schema_body[0] != '\0') {
+        sb_append_str(&sb, ",\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":");
+        sb_append_json_escaped(&sb, (req->json_schema_name && req->json_schema_name[0])
+                                        ? req->json_schema_name
+                                        : "response");
+        sb_append_str(&sb, ",\"strict\":true,\"schema\":");
+        sb_append_str(&sb, req->json_schema_body);
+        sb_append_str(&sb, "}}");
+    }
+
+    sb_append_char(&sb, '}');
+    if (sb.oom) {
+        sb_free(&sb);
+        return NULL;
+    }
+    return sb.data;
+}
+
+/* ---------------- Lightweight RFC 8259 JSON Scanner & Unescaper ---------------- */
+
+static const char *skip_ws(const char *p) {
+    while (p && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) p++;
+    return p;
+}
+
+static int hex_val(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+}
+
+static bool parse_hex4(const char *p, uint32_t *out) {
+    uint32_t v = 0;
+    for (int i = 0; i < 4; i++) {
+        int h = hex_val(p[i]);
+        if (h < 0) return false;
+        v = (v << 4) | (uint32_t)h;
+    }
+    *out = v;
+    return true;
+}
+
+static void sb_append_utf8(strbuf_t *sb, uint32_t cp) {
+    char u[4];
+    if (cp < 0x80u) {
+        u[0] = (char)cp;
+        sb_append_mem(sb, u, 1);
+    } else if (cp < 0x800u) {
+        u[0] = (char)(0xC0u | (cp >> 6));
+        u[1] = (char)(0x80u | (cp & 0x3Fu));
+        sb_append_mem(sb, u, 2);
+    } else if (cp < 0x10000u) {
+        u[0] = (char)(0xE0u | (cp >> 12));
+        u[1] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+        u[2] = (char)(0x80u | (cp & 0x3Fu));
+        sb_append_mem(sb, u, 3);
+    } else if (cp <= 0x10FFFFu) {
+        u[0] = (char)(0xF0u | (cp >> 18));
+        u[1] = (char)(0x80u | ((cp >> 12) & 0x3Fu));
+        u[2] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+        u[3] = (char)(0x80u | (cp & 0x3Fu));
+        sb_append_mem(sb, u, 4);
+    }
+}
+
+/* Parse JSON string starting at opening '"'; returns pointer after closing '"' or NULL. */
+static const char *parse_json_string(const char *p, strbuf_t *out) {
+    if (!p || *p != '"') return NULL;
+    p++;
+    while (*p && *p != '"') {
+        if (*p == '\\') {
+            p++;
+            if (!*p) return NULL;
+            switch (*p) {
+            case '"':  if (out) sb_append_char(out, '"');  p++; break;
+            case '\\': if (out) sb_append_char(out, '\\'); p++; break;
+            case '/':  if (out) sb_append_char(out, '/');  p++; break;
+            case 'b':  if (out) sb_append_char(out, '\b'); p++; break;
+            case 'f':  if (out) sb_append_char(out, '\f'); p++; break;
+            case 'n':  if (out) sb_append_char(out, '\n'); p++; break;
+            case 'r':  if (out) sb_append_char(out, '\r'); p++; break;
+            case 't':  if (out) sb_append_char(out, '\t'); p++; break;
+            case 'u': {
+                p++;
+                uint32_t hi = 0;
+                if (!parse_hex4(p, &hi)) return NULL;
+                p += 4;
+                uint32_t cp = hi;
+                if (hi >= 0xD800u && hi <= 0xDBFFu && p[0] == '\\' && p[1] == 'u') {
+                    uint32_t lo = 0;
+                    if (parse_hex4(p + 2, &lo) && lo >= 0xDC00u && lo <= 0xDFFFu) {
+                        cp = 0x10000u + (((hi - 0xD800u) << 10) | (lo - 0xDC00u));
+                        p += 6;
+                    }
+                }
+                if (out) sb_append_utf8(out, cp);
+                break;
+            }
+            default:
+                if (out) sb_append_char(out, *p);
+                p++;
+                break;
+            }
+        } else {
+            if (out) sb_append_char(out, *p);
+            p++;
+        }
+    }
+    if (*p != '"') return NULL;
+    return p + 1;
+}
+
+/* Skip any JSON value cleanly (string, object, array, number, bool, null) */
+static const char *skip_json_value(const char *p) {
+    p = skip_ws(p);
+    if (!p || !*p) return NULL;
+    if (*p == '"') return parse_json_string(p, NULL);
+    if (*p == '{' || *p == '[') {
+        char open_c = *p;
+        char close_c = (open_c == '{') ? '}' : ']';
+        int depth = 1;
+        p++;
+        while (*p && depth > 0) {
+            if (*p == '"') {
+                p = parse_json_string(p, NULL);
+                if (!p) return NULL;
+                continue;
+            }
+            if (*p == open_c) depth++;
+            else if (*p == close_c) depth--;
+            p++;
+        }
+        return (depth == 0) ? p : NULL;
+    }
+    while (*p && *p != ',' && *p != '}' && *p != ']' &&
+           *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') {
+        p++;
+    }
+    return p;
+}
+
+/* Find direct member `key` inside JSON object starting at '{'. Returns pointer to value. */
+static const char *json_obj_get(const char *obj, const char *key) {
+    const char *p = skip_ws(obj);
+    if (!p || *p != '{') return NULL;
+    p = skip_ws(p + 1);
+    while (*p && *p != '}') {
+        if (*p != '"') return NULL;
+        strbuf_t ksb;
+        sb_init(&ksb, 32u);
+        p = parse_json_string(p, &ksb);
+        if (!p) { sb_free(&ksb); return NULL; }
+        p = skip_ws(p);
+        if (*p != ':') { sb_free(&ksb); return NULL; }
+        p = skip_ws(p + 1);
+        bool match = (!ksb.oom && ksb.data && strcmp(ksb.data, key) == 0);
+        sb_free(&ksb);
+        if (match) return p;
+        p = skip_json_value(p);
+        if (!p) return NULL;
+        p = skip_ws(p);
+        if (*p == ',') p = skip_ws(p + 1);
+    }
+    return NULL;
+}
+
+/* Get element `idx` inside JSON array starting at '['. */
+static const char *json_arr_get(const char *arr, size_t idx) {
+    const char *p = skip_ws(arr);
+    if (!p || *p != '[') return NULL;
+    p = skip_ws(p + 1);
+    size_t cur = 0;
+    while (*p && *p != ']') {
+        if (cur == idx) return p;
+        p = skip_json_value(p);
+        if (!p) return NULL;
+        p = skip_ws(p);
+        if (*p == ',') p = skip_ws(p + 1);
+        cur++;
+    }
+    return NULL;
+}
+
+static bool json_val_to_strbuf(const char *val, strbuf_t *out) {
+    const char *p = skip_ws(val);
+    if (!p || *p != '"') return false;
+    return parse_json_string(p, out) != NULL;
+}
+
+static bool json_val_to_cstr(const char *val, char *dst, size_t dst_sz) {
+    if (!dst || dst_sz == 0) return false;
+    dst[0] = '\0';
+    strbuf_t sb;
+    sb_init(&sb, 64u);
+    bool ok = json_val_to_strbuf(val, &sb) && !sb.oom;
+    if (ok && sb.data) {
+        snprintf(dst, dst_sz, "%s", sb.data);
+    }
+    sb_free(&sb);
+    return ok;
+}
+
+static bool json_val_to_int(const char *val, int *out) {
+    const char *p = skip_ws(val);
+    if (!p || ((*p < '0' || *p > '9') && *p != '-')) return false;
+    char *endp = NULL;
+    long v = strtol(p, &endp, 10);
+    if (!endp || endp == p) return false;
+    if (out) *out = (int)v;
+    return true;
+}
+
+/* ---------------- OpenAI JSON Response Parsers ---------------- */
+
+bool a7_ai_parse_error_json(const char *json, char *out_err, size_t err_sz) {
+    if (!json || !out_err || err_sz == 0) return false;
+    out_err[0] = '\0';
+    const char *err_v = json_obj_get(json, "error");
+    if (!err_v) return false;
+
+    err_v = skip_ws(err_v);
+    if (*err_v == '"') {
+        return json_val_to_cstr(err_v, out_err, err_sz);
+    }
+    if (*err_v == '{') {
+        char msg[200] = {0}, code[48] = {0};
+        const char *mv = json_obj_get(err_v, "message");
+        if (mv) (void)json_val_to_cstr(mv, msg, sizeof(msg));
+        const char *cv = json_obj_get(err_v, "code");
+        if (cv) (void)json_val_to_cstr(cv, code, sizeof(code));
+        if (msg[0] && code[0]) {
+            snprintf(out_err, err_sz, "[%s] %s", code, msg);
+            return true;
+        }
+        if (msg[0]) {
+            snprintf(out_err, err_sz, "%s", msg);
+            return true;
+        }
+    }
+    return false;
+}
+
+static void parse_usage_obj(const char *root, int *pt, int *ct, int *tt) {
+    const char *uv = json_obj_get(root, "usage");
+    if (!uv) return;
+    uv = skip_ws(uv);
+    if (*uv != '{') return;
+    const char *v;
+    if ((v = json_obj_get(uv, "prompt_tokens")) != NULL) (void)json_val_to_int(v, pt);
+    if ((v = json_obj_get(uv, "completion_tokens")) != NULL) (void)json_val_to_int(v, ct);
+    if ((v = json_obj_get(uv, "total_tokens")) != NULL) (void)json_val_to_int(v, tt);
+}
+
+bool a7_ai_parse_chat_json(const char *json, a7_ai_result_t *out) {
+    if (!json || !out) return false;
+
+    if (a7_ai_parse_error_json(json, out->error, sizeof(out->error))) {
+        out->ok = false;
+        return false;
+    }
+
+    const char *mv = json_obj_get(json, "model");
+    if (mv) (void)json_val_to_cstr(mv, out->model_used, sizeof(out->model_used));
+    parse_usage_obj(json, &out->prompt_tokens, &out->completion_tokens, &out->total_tokens);
+
+    const char *choices = json_obj_get(json, "choices");
+    const char *c0 = choices ? json_arr_get(choices, 0) : NULL;
+    if (!c0) {
+        snprintf(out->error, sizeof(out->error), "响应缺少 choices[0]");
+        return false;
+    }
+
+    const char *fr = json_obj_get(c0, "finish_reason");
+    if (fr) (void)json_val_to_cstr(fr, out->finish_reason, sizeof(out->finish_reason));
+
+    const char *msg = json_obj_get(c0, "message");
+    if (!msg) msg = json_obj_get(c0, "delta");
+    if (!msg) {
+        snprintf(out->error, sizeof(out->error), "响应缺少 message 字段");
+        return false;
+    }
+
+    const char *cv = json_obj_get(msg, "content");
+    if (cv) {
+        strbuf_t sb;
+        sb_init(&sb, 256u);
+        if (json_val_to_strbuf(cv, &sb) && !sb.oom) {
+            free(out->content);
+            out->content = sb.data;
+        } else {
+            sb_free(&sb);
+        }
+    }
+
+    const char *rv = json_obj_get(msg, "reasoning_content");
+    if (!rv) rv = json_obj_get(msg, "reasoning");
+    if (rv) {
+        strbuf_t sb;
+        sb_init(&sb, 256u);
+        if (json_val_to_strbuf(rv, &sb) && !sb.oom) {
+            free(out->reasoning_content);
+            out->reasoning_content = sb.data;
+        } else {
+            sb_free(&sb);
+        }
+    }
+
+    out->ok = (out->content != NULL && out->content[0] != '\0') ||
+              (out->reasoning_content != NULL && out->reasoning_content[0] != '\0');
+    if (!out->ok && out->error[0] == '\0') {
+        snprintf(out->error, sizeof(out->error), "模型返回空内容");
+    }
+    return out->ok;
+}
+
+bool a7_ai_parse_models_json(const char *json, a7_ai_model_list_t *out) {
+    if (!json || !out) return false;
+    out->count = 0;
+
+    if (a7_ai_parse_error_json(json, out->error, sizeof(out->error))) {
+        out->ok = false;
+        return false;
+    }
+
+    const char *data = json_obj_get(json, "data");
+    if (!data) {
+        snprintf(out->error, sizeof(out->error), "模型列表响应缺少 data 字段");
+        return false;
+    }
+    const char *p = skip_ws(data);
+    if (*p != '[') {
+        snprintf(out->error, sizeof(out->error), "模型列表 data 字段格式无效");
+        return false;
+    }
+    p = skip_ws(p + 1);
+    while (*p && *p != ']' && out->count < A7_AI_MAX_MODELS) {
+        if (*p == '{') {
+            const char *idv = json_obj_get(p, "id");
+            if (idv && json_val_to_cstr(idv, out->ids[out->count], sizeof(out->ids[0])) &&
+                out->ids[out->count][0] != '\0') {
+                out->count++;
+            }
+        }
+        p = skip_json_value(p);
+        if (!p) break;
+        p = skip_ws(p);
+        if (*p == ',') p = skip_ws(p + 1);
+    }
+    out->ok = true;
+    return true;
+}
+
+/* ---------------- Incremental SSE (Server-Sent Events) Parser ---------------- */
+
+struct a7_ai_sse {
+    a7_ai_stream_cb cb;
+    void           *ud;
+    strbuf_t        line_buf;
+    strbuf_t        raw_buf;       /* Fallback if server returned non-SSE JSON error/body */
+    strbuf_t        content_acc;
+    strbuf_t        reasoning_acc;
+    char            model_used[96];
+    char            finish_reason[32];
+    char            error[256];
+    int             prompt_tokens;
+    int             completion_tokens;
+    int             total_tokens;
+    bool            saw_sse;
+    bool            saw_done;
+    bool            cancelled;
+};
+
+a7_ai_sse_t *a7_ai_sse_create(a7_ai_stream_cb cb, void *ud) {
+    a7_ai_sse_t *sse = (a7_ai_sse_t *)calloc(1, sizeof(*sse));
+    if (!sse) return NULL;
+    sse->cb = cb;
+    sse->ud = ud;
+    sb_init(&sse->line_buf, 512u);
+    sb_init(&sse->raw_buf, 512u);
+    sb_init(&sse->content_acc, 512u);
+    sb_init(&sse->reasoning_acc, 128u);
+    return sse;
+}
+
+static bool sse_process_line(a7_ai_sse_t *sse, const char *line, size_t len) {
+    while (len > 0 && (line[len - 1] == '\r' || line[len - 1] == '\n')) len--;
+    if (len == 0) return true;
+
+    /* Preserve raw non-SSE response (up to 64KB) in case server returned plain JSON or error */
+    if (!sse->saw_sse && sse->raw_buf.len < 65536u) {
+        sb_append_mem(&sse->raw_buf, line, len);
+        sb_append_char(&sse->raw_buf, '\n');
+    }
+
+    if (len < 5u || strncmp(line, "data:", 5) != 0) {
+        return true;
+    }
+
+    sse->saw_sse = true;
+    const char *payload = line + 5;
+    size_t plen = len - 5u;
+    while (plen > 0 && (*payload == ' ' || *payload == '\t')) {
+        payload++;
+        plen--;
+    }
+    if (plen == 0) return true;
+
+    if (plen == 6u && strncmp(payload, "[DONE]", 6) == 0) {
+        sse->saw_done = true;
+        if (sse->cb) {
+            a7_ai_delta_t d;
+            memset(&d, 0, sizeof(d));
+            d.content = "";
+            d.reasoning_content = "";
+            d.finish_reason = sse->finish_reason;
+            d.done = true;
+            d.prompt_tokens = sse->prompt_tokens;
+            d.completion_tokens = sse->completion_tokens;
+            d.total_tokens = sse->total_tokens;
+            if (!sse->cb(&d, sse->ud)) {
+                sse->cancelled = true;
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /* Null-terminated copy for JSON parsing */
+    char *jcopy = (char *)malloc(plen + 1u);
+    if (!jcopy) return true;
+    memcpy(jcopy, payload, plen);
+    jcopy[plen] = '\0';
+
+    if (a7_ai_parse_error_json(jcopy, sse->error, sizeof(sse->error))) {
+        free(jcopy);
+        return true;
+    }
+
+    const char *mv = json_obj_get(jcopy, "model");
+    if (mv && sse->model_used[0] == '\0') {
+        (void)json_val_to_cstr(mv, sse->model_used, sizeof(sse->model_used));
+    }
+    parse_usage_obj(jcopy, &sse->prompt_tokens, &sse->completion_tokens, &sse->total_tokens);
+
+    strbuf_t dc, dr;
+    sb_init(&dc, 64u);
+    sb_init(&dr, 64u);
+    char fr[32] = {0};
+
+    const char *choices = json_obj_get(jcopy, "choices");
+    const char *c0 = choices ? json_arr_get(choices, 0) : NULL;
+    if (c0) {
+        const char *frv = json_obj_get(c0, "finish_reason");
+        if (frv && json_val_to_cstr(frv, fr, sizeof(fr)) && fr[0] != '\0') {
+            snprintf(sse->finish_reason, sizeof(sse->finish_reason), "%s", fr);
+        }
+        const char *delta = json_obj_get(c0, "delta");
+        if (!delta) delta = json_obj_get(c0, "message");
+        if (delta) {
+            const char *cv = json_obj_get(delta, "content");
+            if (cv) (void)json_val_to_strbuf(cv, &dc);
+            const char *rv = json_obj_get(delta, "reasoning_content");
+            if (!rv) rv = json_obj_get(delta, "reasoning");
+            if (rv) (void)json_val_to_strbuf(rv, &dr);
+        }
+    }
+
+    if (dc.len > 0) sb_append_mem(&sse->content_acc, dc.data, dc.len);
+    if (dr.len > 0) sb_append_mem(&sse->reasoning_acc, dr.data, dr.len);
+
+    bool keep_going = true;
+    if (sse->cb && (dc.len > 0 || dr.len > 0 || fr[0] != '\0')) {
+        a7_ai_delta_t d;
+        memset(&d, 0, sizeof(d));
+        d.content = dc.data ? dc.data : "";
+        d.reasoning_content = dr.data ? dr.data : "";
+        d.finish_reason = fr;
+        d.done = false;
+        d.prompt_tokens = sse->prompt_tokens;
+        d.completion_tokens = sse->completion_tokens;
+        d.total_tokens = sse->total_tokens;
+        keep_going = sse->cb(&d, sse->ud);
+        if (!keep_going) sse->cancelled = true;
+    }
+
+    sb_free(&dc);
+    sb_free(&dr);
+    free(jcopy);
+    return keep_going;
+}
+
+bool a7_ai_sse_feed(a7_ai_sse_t *sse, const char *chunk, size_t len) {
+    if (!sse || sse->cancelled) return false;
+    if (!chunk || len == 0) return true;
+
+    for (size_t i = 0; i < len; i++) {
+        char c = chunk[i];
+        if (c == '\n') {
+            if (!sse_process_line(sse, sse->line_buf.data ? sse->line_buf.data : "",
+                                  sse->line_buf.len)) {
+                sse->line_buf.len = 0;
+                if (sse->line_buf.data) sse->line_buf.data[0] = '\0';
+                return false;
+            }
+            sse->line_buf.len = 0;
+            if (sse->line_buf.data) sse->line_buf.data[0] = '\0';
+        } else {
+            sb_append_char(&sse->line_buf, c);
+        }
+    }
+    return true;
+}
+
+bool a7_ai_sse_finish(a7_ai_sse_t *sse, a7_ai_result_t *out) {
+    if (!sse || !out) return false;
+    if (!sse->cancelled && sse->line_buf.len > 0) {
+        (void)sse_process_line(sse, sse->line_buf.data, sse->line_buf.len);
+        sse->line_buf.len = 0;
+    }
+
+    out->cancelled = sse->cancelled;
+    if (!sse->saw_sse && sse->raw_buf.len > 0) {
+        /* Server ignored stream=true and returned a standard JSON response or JSON error */
+        return a7_ai_parse_chat_json(sse->raw_buf.data, out);
+    }
+
+    snprintf(out->model_used, sizeof(out->model_used), "%s", sse->model_used);
+    snprintf(out->finish_reason, sizeof(out->finish_reason), "%s", sse->finish_reason);
+    out->prompt_tokens = sse->prompt_tokens;
+    out->completion_tokens = sse->completion_tokens;
+    out->total_tokens = sse->total_tokens;
+
+    if (sse->error[0] != '\0') {
+        snprintf(out->error, sizeof(out->error), "%s", sse->error);
+        out->ok = false;
+        return false;
+    }
+
+    if (sse->content_acc.len > 0) {
+        free(out->content);
+        out->content = strdup(sse->content_acc.data);
+    }
+    if (sse->reasoning_acc.len > 0) {
+        free(out->reasoning_content);
+        out->reasoning_content = strdup(sse->reasoning_acc.data);
+    }
+
+    out->ok = (!sse->cancelled) &&
+              ((out->content && out->content[0] != '\0') ||
+               (out->reasoning_content && out->reasoning_content[0] != '\0'));
+    if (!out->ok && !sse->cancelled && out->error[0] == '\0') {
+        snprintf(out->error, sizeof(out->error), "流式响应未返回内容");
+    }
+    return out->ok;
+}
+
+void a7_ai_sse_destroy(a7_ai_sse_t *sse) {
+    if (!sse) return;
+    sb_free(&sse->line_buf);
+    sb_free(&sse->raw_buf);
+    sb_free(&sse->content_acc);
+    sb_free(&sse->reasoning_acc);
+    free(sse);
+}

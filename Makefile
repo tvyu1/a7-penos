@@ -14,6 +14,7 @@ BOOT_KEY_BIN := $(BUILD_DIR)/a7-boot-key
 CTL_BIN      := $(BUILD_DIR)/a7-ctl
 OCR_BIN      := $(BUILD_DIR)/a7-ocr
 ASR_BIN      := $(BUILD_DIR)/a7-asr
+AI_BIN       := $(BUILD_DIR)/a7-ai
 DEMO_BIN     := $(BUILD_DIR)/demo-scan-voice
 HAL_LIB      := $(BUILD_DIR)/liba7hal.a
 APP_LIB      := $(BUILD_DIR)/liba7app.a
@@ -38,6 +39,7 @@ HAL_C_SRCS   := src/hal_scanner.c src/hal_audio.c src/sys_prefs.c \
                 src/ocr_parse.c src/hal_ocr.c src/scan_math.c \
                 src/scan_stitch.c src/scan_tenline.c src/scan_session.c \
                 src/asr_parse.c src/asr_youdao_ws.c src/hal_asr.c \
+                src/ai_parse.c src/hal_ai.c \
                 src/a7_ipc_client.c src/sys_ipc_parse.c
 HAL_CXX_SRCS := src/ocr_stitch_bridge.cpp
 HAL_OBJS     := $(patsubst src/%.c,$(BUILD_DIR)/app/%.o,$(HAL_C_SRCS)) \
@@ -57,6 +59,7 @@ SHELL_EXCLUDE := src/a7_app_runtime.c src/a7_app_shade.c src/a7_ipc_client.c \
                  src/ocr_parse.c src/hal_ocr.c src/scan_math.c \
                  src/scan_stitch.c src/scan_tenline.c src/scan_session.c \
                  src/asr_parse.c src/asr_youdao_ws.c src/hal_asr.c \
+                 src/ai_parse.c src/hal_ai.c \
                  src/fonts/font_cn_full_18.c
 SHELL_SRCS    := $(filter-out $(SHELL_EXCLUDE),$(wildcard src/*.c src/ui/*.c src/fonts/*.c))
 SHELL_OBJS    := $(patsubst src/%.c,$(BUILD_DIR)/app/%.o,$(SHELL_SRCS))
@@ -64,11 +67,11 @@ SHELL_OBJS    := $(patsubst src/%.c,$(BUILD_DIR)/app/%.o,$(SHELL_SRCS))
 TEST_SRCS := tests/test_core.c src/hal_rotate.c src/hal_gesture.c src/hal_scanner.c \
              src/hal_audio.c src/sys_hw_parse.c src/sys_wifi_parse.c src/sys_prefs.c \
              src/sys_ipc_parse.c src/sys_files.c src/ocr_parse.c src/asr_parse.c \
-             src/scan_math.c src/scan_stitch.c src/scan_tenline.c src/scan_session.c
+             src/ai_parse.c src/scan_math.c src/scan_stitch.c src/scan_tenline.c src/scan_session.c
 
 .PHONY: all clean test strip
 
-all: $(OUT_BIN) $(BOOT_KEY_BIN) $(CTL_BIN) $(OCR_BIN) $(ASR_BIN) $(HAL_LIB) $(APP_LIB) $(DEMO_BIN)
+all: $(OUT_BIN) $(BOOT_KEY_BIN) $(CTL_BIN) $(OCR_BIN) $(ASR_BIN) $(AI_BIN) $(HAL_LIB) $(APP_LIB) $(DEMO_BIN)
 
 $(BUILD_DIR)/lvgl/%.o: third_party/lvgl/src/%.c lv_conf.h
 	@mkdir -p $(dir $@)
@@ -117,14 +120,19 @@ $(ASR_BIN): tools/a7_asr_cli.c $(HAL_LIB)
 	$(CC) $(CFLAGS_ARM) -c tools/a7_asr_cli.c -o $(BUILD_DIR)/app/a7_asr_cli.o
 	$(CXX) $(BUILD_DIR)/app/a7_asr_cli.o $(HAL_LIB) $(LDFLAGS_SDK) -o $@
 
+$(AI_BIN): tools/a7_ai_cli.c $(HAL_LIB)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS_ARM) -c tools/a7_ai_cli.c -o $(BUILD_DIR)/app/a7_ai_cli.o
+	$(CXX) $(BUILD_DIR)/app/a7_ai_cli.o $(HAL_LIB) $(LDFLAGS_SDK) -o $@
+
 $(DEMO_BIN): apps/demo_scan_voice/main.c $(APP_LIB) $(HAL_LIB) $(LVGL_LIB)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS_ARM) -c apps/demo_scan_voice/main.c -o $(BUILD_DIR)/app/demo_scan_voice.o
 	$(CXX) $(BUILD_DIR)/app/demo_scan_voice.o $(APP_LIB) $(HAL_LIB) $(LVGL_LIB) $(LDFLAGS_ARM) -Wl,-rpath,/userdisk/a7os/lib -ldl -o $@
 
 strip: all
-	$(STRIP) --strip-unneeded $(OUT_BIN) $(BOOT_KEY_BIN) $(CTL_BIN) $(OCR_BIN) $(ASR_BIN) $(DEMO_BIN)
-	ls -lh $(OUT_BIN) $(BOOT_KEY_BIN) $(CTL_BIN) $(OCR_BIN) $(ASR_BIN) $(DEMO_BIN) $(HAL_LIB) $(APP_LIB)
+	$(STRIP) --strip-unneeded $(OUT_BIN) $(BOOT_KEY_BIN) $(CTL_BIN) $(OCR_BIN) $(ASR_BIN) $(AI_BIN) $(DEMO_BIN)
+	ls -lh $(OUT_BIN) $(BOOT_KEY_BIN) $(CTL_BIN) $(OCR_BIN) $(ASR_BIN) $(AI_BIN) $(DEMO_BIN) $(HAL_LIB) $(APP_LIB)
 
 test:
 	@mkdir -p $(HOST_DIR)
