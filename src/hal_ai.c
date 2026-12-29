@@ -481,11 +481,15 @@ static char *prepare_image_data_uri(const char *path, uint32_t max_dim, char *er
                     break;
                 }
             }
-            int v = 0;
+            unsigned int v = 0;
             while (pos < raw_len && raw[pos] >= '0' && raw[pos] <= '9') {
-                v = v * 10 + (raw[pos++] - '0');
+                if (v <= 65535u) {
+                    v = v * 10u + (unsigned int)(raw[pos] - '0');
+                }
+                pos++;
             }
-            vals[vi] = v;
+            if (v > 65535u) v = 65535u;
+            vals[vi] = (int)v;
         }
         if (pos < raw_len) pos++; /* single whitespace byte */
         uint32_t pw = (uint32_t)vals[0], ph = (uint32_t)vals[1];
@@ -868,8 +872,21 @@ bool a7_ai_chat_complete(const a7_ai_config_t *cfg,
     const size_t rbuf_sz = 2048u;
     char *rbuf = (char *)malloc(rbuf_sz);
     bool cancelled = false;
+    if (!rbuf) {
+        kill(pid, SIGTERM);
+        close(out_pipe[0]);
+        close(err_pipe[0]);
+        int st_oom = 0;
+        while (waitpid(pid, &st_oom, 0) < 0 && errno == EINTR) {}
+        unlink(req_path);
+        unlink(cfg_path);
+        if (sse) a7_ai_sse_destroy(sse);
+        free(resp_buf);
+        snprintf(out->error, sizeof(out->error), "内存不足");
+        return false;
+    }
 
-    for (; rbuf != NULL;) {
+    for (;;) {
         ssize_t n = read(out_pipe[0], rbuf, rbuf_sz);
         if (n < 0) {
             if (errno == EINTR) continue;
@@ -1169,14 +1186,14 @@ bool a7_ai_tts_to_file(const a7_ai_config_t *cfg,
     const char *fmt = (response_format && response_format[0]) ? response_format : "wav";
 
     /* Build JSON body safely with strict bounds clamping & escaping */
-    size_t tlen = strlen(text);
-    size_t bcap = tlen * 6u + strlen(model) * 2u + strlen(voice) * 2u + strlen(fmt) * 2u + 256u;
-    char *body = (char *)malloc(bcap);
-    if (!body) return false;
     char esc_m[160], esc_v[160], esc_f[64];
     a7_json_escape(model, esc_m, sizeof(esc_m));
     a7_json_escape(voice, esc_v, sizeof(esc_v));
     a7_json_escape(fmt, esc_f, sizeof(esc_f));
+    size_t tlen = strlen(text);
+    size_t bcap = tlen * 6u + sizeof(esc_m) + sizeof(esc_v) + sizeof(esc_f) + 128u;
+    char *body = (char *)malloc(bcap);
+    if (!body) return false;
     int hdr_n = snprintf(body, bcap, "{\"model\":\"%s\",\"voice\":\"%s\",\"response_format\":\"%s\",\"input\":\"",
                          esc_m, esc_v, esc_f);
     if (hdr_n < 0 || (size_t)hdr_n + 8u >= bcap) {
@@ -1188,7 +1205,8 @@ bool a7_ai_tts_to_file(const a7_ai_config_t *cfg,
         if (*p == '"' || *p == '\\') { body[pos++] = '\\'; body[pos++] = (char)*p; }
         else if (*p == '\n') { body[pos++] = '\\'; body[pos++] = 'n'; }
         else if (*p == '\r') { body[pos++] = '\\'; body[pos++] = 'r'; }
-        else if (*p >= 0x20u) { body[pos++] = (char)*p; }
+        else if (*p == '\t') { body[pos++] = '\\'; body[pos++] = 't'; }
+        else if (*p >= 0x20u && *p != 0x7Fu) { body[pos++] = (char)*p; }
     }
     if (pos + 3u <= bcap) {
         body[pos++] = '"';

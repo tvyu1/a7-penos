@@ -550,17 +550,24 @@ typedef struct {
 static void *single_ocr_worker(void *arg) {
     single_ocr_job_t *job = (single_ocr_job_t *)arg;
     study_ctx_t *s = job->s;
-    a7_ocr_result_t res;
-    memset(&res, 0, sizeof(res));
-    (void)a7_ocr_recognize_y8(s->ocr, job->y8, job->w, job->h, job->w, &res);
+    a7_ocr_result_t *res = (a7_ocr_result_t *)calloc(1, sizeof(*res));
+    if (res) {
+        (void)a7_ocr_recognize_y8(s->ocr, job->y8, job->w, job->h, job->w, res);
+    }
     free(job->y8);
     free(job);
 
     pthread_mutex_lock(&s->mu);
-    s->single_res = res;
+    if (res) {
+        s->single_res = *res;
+    } else {
+        memset(&s->single_res, 0, sizeof(s->single_res));
+        snprintf(s->single_res.error, sizeof(s->single_res.error), "out of memory");
+    }
     s->single_done = true;
     s->ocr_busy = false;
     pthread_mutex_unlock(&s->mu);
+    free(res);
     return NULL;
 }
 
@@ -1031,10 +1038,13 @@ static void on_hist_row_click(lv_event_t *e) {
     fclose(fp);
     buf[n] = '\0';
 
-    char text[4096];
-    text[0] = '\0';
-    if (!extract_json_str_simple(buf, "formatted_text", text, sizeof(text))) {
-        (void)extract_json_str_simple(buf, "plain_text", text, sizeof(text));
+    char *text = (char *)calloc(1, 4096);
+    if (!text) {
+        free(buf);
+        return;
+    }
+    if (!extract_json_str_simple(buf, "formatted_text", text, 4096)) {
+        (void)extract_json_str_simple(buf, "plain_text", text, 4096);
     }
     char png[256];
     png[0] = '\0';
@@ -1045,6 +1055,7 @@ static void on_hist_row_click(lv_event_t *e) {
     copy_str(s->current_png_path, sizeof(s->current_png_path),
              png[0] ? png : s->hist_items[idx].png_path);
     apply_scanned_text(s, text[0] ? text : s->hist_items[idx].preview);
+    free(text);
     set_scan_pill(s, "已载入历史", UI_COL_BLUE);
     switch_tab(s, TAB_SCAN);
     a7_app_toast(s->app, "已载入历史扫题，可点 AI 讲题", 1500);

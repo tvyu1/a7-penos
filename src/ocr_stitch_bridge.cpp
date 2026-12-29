@@ -114,7 +114,8 @@ extern "C" bool a7_npu_ocr_load(const char *lib_dir, const char *model_dir,
         g_npu.rknn_handle = try_dlopen(lib_dir, "/userdisk/a7os/lib",
                                        "librknnmrt.so", RTLD_NOW | RTLD_GLOBAL);
         if (!g_npu.rknn_handle) {
-            set_err(err_buf, err_sz, dlerror() ? dlerror() : "dlopen librknnmrt.so failed");
+            const char *de = dlerror();
+            set_err(err_buf, err_sz, de ? de : "dlopen librknnmrt.so failed");
             return false;
         }
     }
@@ -123,7 +124,8 @@ extern "C" bool a7_npu_ocr_load(const char *lib_dir, const char *model_dir,
         g_npu.stitch_handle = try_dlopen(lib_dir, "/userdisk/a7os/lib",
                                          "libYoudaoStitch.so", RTLD_NOW | RTLD_LOCAL);
         if (!g_npu.stitch_handle) {
-            set_err(err_buf, err_sz, dlerror() ? dlerror() : "dlopen libYoudaoStitch.so failed");
+            const char *de = dlerror();
+            set_err(err_buf, err_sz, de ? de : "dlopen libYoudaoStitch.so failed");
             return false;
         }
     }

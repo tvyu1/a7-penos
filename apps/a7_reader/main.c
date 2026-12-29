@@ -1212,6 +1212,16 @@ static void on_dict_close_clicked(lv_event_t *e) {
     hide_dict_drawer(&g_reader);
 }
 
+static size_t r_utf8_safe_len(const char *s, size_t max_bytes) {
+    size_t n = strlen(s);
+    if (n <= max_bytes) return n;
+    n = max_bytes;
+    while (n > 0u && ((unsigned char)s[n] & 0xC0u) == 0x80u) {
+        n--;
+    }
+    return n;
+}
+
 static void on_dict_save_clicked(lv_event_t *e) {
     (void)e;
     reader_ctx_t *r = &g_reader;
@@ -1228,8 +1238,10 @@ static void on_dict_save_clicked(lv_event_t *e) {
             r_copy_str(n.front, sizeof(n.front), r->dict_entry.word);
         }
         if (r->dict_entry.example[0] != '\0') {
-            snprintf(n.back, sizeof(n.back), "%.159s\n例句: %.159s",
-                     r->dict_entry.meaning, r->dict_entry.example);
+            int mlen = (int)r_utf8_safe_len(r->dict_entry.meaning, 159u);
+            int elen = (int)r_utf8_safe_len(r->dict_entry.example, 159u);
+            snprintf(n.back, sizeof(n.back), "%.*s\n例句: %.*s",
+                     mlen, r->dict_entry.meaning, elen, r->dict_entry.example);
         } else {
             r_copy_str(n.back, sizeof(n.back), r->dict_entry.meaning);
         }

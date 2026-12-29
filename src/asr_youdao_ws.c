@@ -175,17 +175,28 @@ static uint64_t wall_epoch_ms(void) {
 }
 
 static void rand_bytes(unsigned char *buf, size_t n) {
-    int fd = open("/dev/urandom", O_RDONLY);
+    size_t got = 0;
+    int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
     if (fd >= 0) {
-        size_t got = 0;
         while (got < n) {
             ssize_t r = read(fd, buf + got, n - got);
-            if (r <= 0) break;
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (r == 0) break;
             got += (size_t)r;
         }
         close(fd);
-    } else {
-        for (size_t i = 0; i < n; i++) buf[i] = (unsigned char)(rand() & 0xFF);
+    }
+    if (got < n) {
+        struct timespec ts = {0, 0};
+        (void)clock_gettime(CLOCK_MONOTONIC, &ts);
+        uint32_t seed = (uint32_t)ts.tv_nsec ^ (uint32_t)ts.tv_sec ^ ((uint32_t)getpid() * 2654435761u);
+        for (size_t i = got; i < n; i++) {
+            seed = seed * 1664525u + 1013904223u;
+            buf[i] = (unsigned char)((seed >> 16) & 0xFFu);
+        }
     }
 }
 

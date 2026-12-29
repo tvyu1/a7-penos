@@ -597,11 +597,12 @@ void sys_hw_snapshot(a7_hw_state_t *out) {
 
     memset(out, 0, sizeof(*out));
 
-    /* Reuse a single 4 KiB scratch buffer sequentially to halve stack usage */
-    char scratch[4096];
+    /* Heap-allocate 4 KiB scratch buffer to keep stack frame small */
+    const size_t scratch_sz = 4096u;
+    char *scratch = (char *)malloc(scratch_sz);
 
     /* CPU usage percentage */
-    if (read_file_text("/proc/stat", scratch, sizeof(scratch)) > 0) {
+    if (scratch && read_file_text("/proc/stat", scratch, scratch_sz) > 0) {
         a7_cpu_sample_t cur;
         if (a7_parse_proc_stat(scratch, &cur)) {
             if (g_has_prev_cpu) {
@@ -644,14 +645,15 @@ void sys_hw_snapshot(a7_hw_state_t *out) {
     }
 
     /* Memory */
-    if (read_file_text("/proc/meminfo", scratch, sizeof(scratch)) > 0) {
+    if (scratch && read_file_text("/proc/meminfo", scratch, scratch_sz) > 0) {
         (void)a7_parse_meminfo(scratch, &out->mem);
     }
 
     /* Battery & USB online */
-    if (read_file_text(A7_BAT_UEVENT_PATH, scratch, sizeof(scratch)) > 0) {
+    if (scratch && read_file_text(A7_BAT_UEVENT_PATH, scratch, scratch_sz) > 0) {
         (void)a7_parse_battery_uevent(scratch, &out->bat);
     }
+    free(scratch);
     int usb_on = 0;
     if (read_file_int(A7_USB_ONLINE_PATH, &usb_on)) {
         out->bat.usb_online = (usb_on != 0);

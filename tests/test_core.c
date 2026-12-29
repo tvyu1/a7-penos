@@ -1847,6 +1847,115 @@ static void test_v8_hardening_and_lifecycle(void) {
     assert(strcmp(ssid, "HiA!") == 0);
 }
 
+static void test_v9_edge_cases_and_roundtrips(void) {
+    /* 1. AI config parsing edge cases & key masking */
+    a7_ai_config_t acfg;
+    assert(a7_ai_config_parse("# comment\nbase_url=http://192.168.1.5:11434/v1\nmodel=qwen2.5:7b\nstream=0\ntemperature=-1\ntimeout_sec=-5\ninsecure_tls=1\n", &acfg));
+    assert(a7_ai_config_is_ready(&acfg)); /* LAN URL valid without api_key */
+    assert(!acfg.stream && acfg.insecure_tls);
+    assert(acfg.timeout_sec >= 5);
+
+    char masked[64] = {0};
+    a7_ai_config_mask_key("sk-1234567890abcdef", masked, sizeof(masked));
+    assert(strstr(masked, "1234567890") == NULL && masked[0] != '\0');
+    a7_ai_config_mask_key("short", masked, sizeof(masked));
+    assert(strcmp(masked, "****") == 0 || strstr(masked, "hort") == NULL);
+
+    /* 2. OCR config parsing edge cases & format clamping */
+    a7_ocr_config_t ocfg;
+    assert(a7_ocr_config_parse("ten_line=1\nmulti_line=1\nmulti_line_window_ms=100\nformat=markdown\nmath_mode=1\n", &ocfg));
+    assert(ocfg.ten_line_mode && ocfg.multi_line && ocfg.math_mode);
+    assert(ocfg.format == A7_OCR_FORMAT_MARKDOWN);
+    assert(ocfg.multi_line_window_ms >= 2000);
+    assert(!a7_ocr_config_parse("format=bogus_fmt\n", &ocfg));
+    assert(ocfg.format == A7_OCR_FORMAT_PLAIN);
+
+    /* 3. Calc eval edge cases: errors, nested parens, right-assoc power, ans, implicit mul */
+    double val = 0.0;
+    char fmt[64] = {0}, err[128] = {0};
+    assert(!a7_calc_eval("1/0", true, &val, fmt, sizeof(fmt), err, sizeof(err)) && err[0] != '\0');
+    assert(!a7_calc_eval("sqrt(-9)", true, &val, fmt, sizeof(fmt), err, sizeof(err)));
+    assert(!a7_calc_eval("log(0)", true, &val, fmt, sizeof(fmt), err, sizeof(err)));
+    assert(!a7_calc_eval("((1+2)", true, &val, fmt, sizeof(fmt), err, sizeof(err)));
+    assert(!a7_calc_eval("2 + * 3", true, &val, fmt, sizeof(fmt), err, sizeof(err)));
+    assert(a7_calc_eval("2^3^2", true, &val, fmt, sizeof(fmt), err, sizeof(err)));
+    assert(fabs(val - 512.0) < 1e-9);
+    assert(a7_calc_eval("(((1+2)*(3+4))+2(5))", true, &val, fmt, sizeof(fmt), err, sizeof(err)));
+    assert(fabs(val - 31.0) < 1e-9);
+    assert(a7_calc_eval_with_ans("ans*2+1", true, 12.5, &val, fmt, sizeof(fmt), err, sizeof(err)));
+    assert(fabs(val - 26.0) < 1e-9 && strcmp(fmt, "26") == 0);
+
+    /* 4. Study bundle -> Notes & Mistake Book full round-trip + mastery + filter + delete */
+    const char *sdir = "/tmp/a7_ut_scan_v9";
+    const char *ndir = "/tmp/a7_ut_notes_v9";
+    a7_scan_options_t opt;
+    a7_scan_options_defaults(&opt);
+    opt.multi_line = true;
+    opt.save_images = true;
+    snprintf(opt.save_dir, sizeof(opt.save_dir), "%s", sdir);
+    a7_scan_session_t *sess = a7_scan_session_create(NULL, &opt);
+    assert(sess != NULL);
+    uint8_t strip[32 * 8];
+    memset(strip, 240, sizeof(strip));
+    for (int x = 2; x < 30; x++) strip[3 * 32 + x] = 18;
+    assert(a7_scan_session_add_strip(sess, strip, 32, 8, "Solve x^2 - 4 = 0", A7_STRIP_KIND_TEXT, 1000));
+    a7_study_payload_t *pl = (a7_study_payload_t *)calloc(1, sizeof(*pl));
+    a7_note_t *imported = (a7_note_t *)calloc(1, sizeof(*imported));
+    a7_note_t *listed = (a7_note_t *)calloc(4, sizeof(*listed));
+    assert(pl && imported && listed);
+    assert(a7_scan_session_finalize(sess, pl));
+    assert(a7_notes_import_study_bundle(ndir, pl->bundle_json_path, "错题", "x = ±2", imported));
+    assert(imported->id[0] != '\0' && strcmp(imported->tag, "错题") == 0 && !imported->mastered);
+    assert(strstr(imported->front, "x^2 - 4") != NULL && strstr(imported->back, "x = ±2") != NULL);
+    assert(a7_notes_list(ndir, "未掌握", listed, 4) == 1);
+    assert(a7_notes_set_mastered(ndir, imported->id, true));
+    assert(a7_notes_list(ndir, "未掌握", listed, 4) == 0);
+    assert(a7_notes_list(ndir, "错题", listed, 4) == 1 && listed[0].mastered);
+    assert(a7_notes_delete(ndir, imported->id));
+    assert(a7_notes_list(ndir, "全部", listed, 4) == 0);
+    (void)remove(pl->image_png_path);
+    (void)remove(pl->bundle_json_path);
+    (void)rmdir(sdir);
+    (void)rmdir(ndir);
+    a7_study_payload_free(pl);
+    free(pl);
+    free(imported);
+    free(listed);
+    a7_scan_session_destroy(sess);
+
+    /* 5. SM-2 AGAIN reset, streak break & NULL-deck interval preview */
+    a7_srs_deck_t *deck = (a7_srs_deck_t *)calloc(1, sizeof(*deck));
+    assert(deck != NULL);
+    a7_srs_deck_init(deck);
+    uint64_t d0 = 20500;
+    a7_srs_card_t *card = a7_srs_find_or_add(deck, "Entropy", d0);
+    assert(card != NULL);
+    a7_srs_review(deck, card, A7_SRS_GOOD, d0);
+    assert(deck->streak_days == 1 && card->reps == 1);
+    a7_srs_review(deck, card, A7_SRS_GOOD, d0 + 1);
+    assert(deck->streak_days == 2 && card->reps == 2 && card->interval_days == 6);
+    a7_srs_review(deck, card, A7_SRS_AGAIN, d0 + 7); /* Gap resets streak to 1; AGAIN resets reps & increments lapses */
+    assert(card->reps == 0 && card->interval_days == 1 && card->lapses == 1 && deck->streak_days == 1);
+    a7_srs_card_t preview = *card;
+    a7_srs_review(NULL, &preview, A7_SRS_EASY, d0 + 7);
+    assert(preview.reps == 1 && deck->total_reviews == 3);
+    free(deck);
+
+    /* 6. Dictionary custom override & unload cleanly restores built-in */
+    const char *tsv = "/tmp/a7_ut_dict_v9.tsv";
+    FILE *fp = fopen(tsv, "w");
+    assert(fp != NULL);
+    fprintf(fp, "algorithm\t/ˈælɡərɪðəm/\tn.\t自定义算法释义\tCustom example.\n");
+    fclose(fp);
+    a7_dict_entry_t de;
+    assert(a7_dict_load_custom(tsv) && a7_dict_lookup("ALGORITHM", &de, NULL, 0));
+    assert(de.from_custom && strcmp(de.meaning, "自定义算法释义") == 0);
+    a7_dict_unload_custom();
+    assert(a7_dict_custom_count() == 0);
+    assert(a7_dict_lookup("algorithm", &de, NULL, 0) && !de.from_custom);
+    (void)remove(tsv);
+}
+
 int main(void) {
     test_hal_rotate_corners_and_pitch();
     test_proc_stat_and_cpu_percent();
@@ -1869,6 +1978,7 @@ int main(void) {
     test_v6_security_and_edge_cases();
     test_v7_ipc_storage_and_parsers();
     test_v8_hardening_and_lifecycle();
+    test_v9_edge_cases_and_roundtrips();
     printf("ALL CORE UNIT TESTS PASSED\n");
     return 0;
 }

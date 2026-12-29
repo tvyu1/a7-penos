@@ -136,3 +136,12 @@
 ### Phase 20：`hal_ai` 零警告修复、最后 >4 KiB 栈帧清零、清单与文档版本统一
 - [x] `src/hal_ai.c`：补齐 `#include "sys_ipc_parse.h"` 清零 `a7_json_escape` 隐式声明警告；堆化 `a7_ai_chat_complete()` 的 `local_cfg` 与 `rbuf[2048]`（消除全系统非 CLI 二进制最后一处 >4 KiB 栈帧）
 - [x] `apps/{a7_calc,a7_clock,a7_notes,a7_reader,a7_study}/app.json`：统一 `"version"` 至 `"2.1.0"`；`README.md` 与 `docs/OS_V2_ROADMAP.md` 标题/链接统一对齐 `v2.1`
+
+### Phase 21：全局非 `main` >4 KiB 栈清零、深度模块审计修复与 `test_v9` 闭环测试
+- [x] `apps/a7_study/main.c` & `src/sys_hw.c`：堆化 `single_ocr_worker()`（4,336 B）、`on_hist_row_click()`（4,392 B）与 `sys_hw_snapshot()` 的 `scratch[4096]`（4,360 B），全系统非 `main` 函数栈帧全部降至 `<4 KiB`
+- [x] `src/hal_ai.c`：`prepare_image_data_uri()` PGM 头部解析防溢出；`a7_ai_chat_complete()` 在 `rbuf` 分配失败时安全回收子进程并返回明确 OOM 错误；`a7_ai_tts_to_file()` 按转义缓冲实际容量计算并补齐 `\t` 转义与 `0x7F` 过滤
+- [x] `src/hal_ocr.c`：`read_pgm_file()` 改用无溢出逐位数字解析并钳制 `maxval <= 65535`；`a7_ocr_config_save()` 改用 `.tmp`+`fsync`+`rename` 原子落盘（保持 `0600` 权限）
+- [x] `src/ocr_stitch_bridge.cpp`、`src/asr_youdao_ws.c`、`src/fonts/font_ft_fallback.c`：修复两次调用 `dlerror()` 清空错误信息；`rand_bytes()` 补齐 `EINTR` 重试与兜底伪随机填充防未初始化；FreeType fallback 校验 `gw/gh <= 64` 并保护 `gw==0` 时的 `memcpy(NULL, ..., 0)` UB
+- [x] `apps/a7_vocab/main.c` & `apps/a7_reader/main.c`：缓存释义与生词保存时裁剪尾部残缺 UTF-8 多字节序列
+- [x] `tools/a7_doctor.c` & `tools/lan_asr_server.py`：`json_skip_val()` 补齐布尔/`null` 分隔符校验；局域网 ASR 服务补齐 `Content-Length` 异常处理、32 MiB 上限与 `wave.Error` 保护
+- [x] `tests/test_core.c`：新增 `test_v9_edge_cases_and_roundtrips()` 覆盖 AI/OCR 配置解析边界、科学计算器错误/优先级/`ans` 边界、扫题包导入错题本完整闭环、SM-2 重置/连续天数与词典热重载

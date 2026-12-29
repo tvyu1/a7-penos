@@ -85,15 +85,27 @@ static bool read_pgm_file(const char *path, uint8_t **out_buf,
                 break;
             }
         }
-        if (fscanf(fp, "%d", &vals[i]) != 1) {
+        unsigned int v = 0;
+        int dcnt = 0;
+        while ((c = fgetc(fp)) != EOF && c >= '0' && c <= '9') {
+            if (v <= 65535u) {
+                v = v * 10u + (unsigned int)(c - '0');
+            }
+            dcnt++;
+        }
+        if (dcnt == 0 || v > 65535u) {
             fclose(fp);
             return false;
         }
+        if (c != EOF) {
+            ungetc(c, fp);
+        }
+        vals[i] = (int)v;
     }
     c = fgetc(fp); /* consume single whitespace byte after maxval */
     (void)c;
 
-    if (vals[0] <= 0 || vals[1] <= 0 || vals[0] > 4096 || vals[1] > 4096 || vals[2] <= 0) {
+    if (vals[0] <= 0 || vals[1] <= 0 || vals[0] > 4096 || vals[1] > 4096 || vals[2] <= 0 || vals[2] > 65535) {
         fclose(fp);
         return false;
     }
@@ -199,11 +211,15 @@ bool a7_ocr_config_save(const char *path, const a7_ocr_config_t *cfg) {
     if (!cfg) return false;
     const char *p = (path && path[0]) ? path : A7OS_OCR_CONF_PATH;
     (void)mkdir("/userdata/a7os", 0755);
-    int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    char tmp_path[288];
+    int tn = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", p);
+    if (tn <= 0 || (size_t)tn >= sizeof(tmp_path)) return false;
+    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
     if (fd < 0) return false;
     FILE *fp = fdopen(fd, "wb");
     if (!fp) {
         close(fd);
+        (void)unlink(tmp_path);
         return false;
     }
     fprintf(fp,
@@ -250,7 +266,14 @@ bool a7_ocr_config_save(const char *path, const a7_ocr_config_t *cfg) {
             cfg->timeout_sec > 0 ? cfg->timeout_sec : 15,
             cfg->insecure_tls ? 1 : 0,
             cfg->hook_cmd[0] ? cfg->hook_cmd : "/userdisk/a7os/bin/ocr_hook.sh");
-    return fclose(fp) == 0;
+    bool ok = (fflush(fp) == 0);
+    if (ok) (void)fsync(fileno(fp));
+    if (fclose(fp) != 0) ok = false;
+    if (!ok || rename(tmp_path, p) != 0) {
+        (void)unlink(tmp_path);
+        return false;
+    }
+    return true;
 }
 
 bool a7_ocr_config_ensure_template(const char *path) {

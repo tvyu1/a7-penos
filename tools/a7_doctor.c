@@ -1003,14 +1003,20 @@ static bool json_skip_val(const char **pp, int depth) {
         }
     }
     if (strncmp(p, "true", 4u) == 0) {
+        char nx = p[4];
+        if (nx != '\0' && nx != ',' && nx != '}' && nx != ']' && !ascii_isspace((unsigned char)nx)) return false;
         *pp = p + 4;
         return true;
     }
     if (strncmp(p, "false", 5u) == 0) {
+        char nx = p[5];
+        if (nx != '\0' && nx != ',' && nx != '}' && nx != ']' && !ascii_isspace((unsigned char)nx)) return false;
         *pp = p + 5;
         return true;
     }
     if (strncmp(p, "null", 4u) == 0) {
+        char nx = p[4];
+        if (nx != '\0' && nx != ',' && nx != '}' && nx != ']' && !ascii_isspace((unsigned char)nx)) return false;
         *pp = p + 4;
         return true;
     }

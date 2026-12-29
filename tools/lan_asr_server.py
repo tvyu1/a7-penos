@@ -69,6 +69,9 @@ def analyze_wav(wav_bytes: bytes) -> tuple[float, int, int]:
     return dur, rate, pct
 
 
+MAX_BODY_BYTES = 32 * 1024 * 1024
+
+
 class AsrHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.path.startswith("/v1/audio/transcriptions"):
@@ -76,14 +79,26 @@ class AsrHandler(BaseHTTPRequestHandler):
             self.end_headers()
             return
 
-        length = int(self.headers.get("Content-Length", "0"))
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            self._send_json(400, {"error": {"message": "invalid Content-Length"}})
+            return
+        if length < 0 or length > MAX_BODY_BYTES:
+            self._send_json(413 if length > MAX_BODY_BYTES else 400,
+                            {"error": {"message": "Content-Length out of bounds"}})
+            return
         body = self.rfile.read(length) if length > 0 else b""
         wav_bytes = extract_multipart_file(body, self.headers.get("Content-Type", ""))
         if not wav_bytes:
             self._send_json(400, {"error": {"message": "missing multipart file field"}})
             return
 
-        dur, rate, rms_pct = analyze_wav(wav_bytes)
+        try:
+            dur, rate, rms_pct = analyze_wav(wav_bytes)
+        except (wave.Error, struct.error, EOFError):
+            self._send_json(400, {"error": {"message": "invalid WAV payload"}})
+            return
         if MODEL is not None:
             with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
                 tf.write(wav_bytes)

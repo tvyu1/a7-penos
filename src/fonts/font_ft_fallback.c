@@ -177,6 +177,9 @@ static ft_glyph_t *lookup_or_render_locked(uint32_t cp, int px, int *out_slot)
             return NULL;
         }
     }
+    if (gw < 0 || gh < 0 || gw > 64 || gh > 64) {
+        return NULL;
+    }
     int bytes = gw * gh;
 
     while (s_bytes + bytes > FT_FB_BUDGET && s_bytes > 0) {
@@ -192,8 +195,10 @@ static ft_glyph_t *lookup_or_render_locked(uint32_t cp, int px, int *out_slot)
 
     uint8_t *buf = bytes > 0 ? (uint8_t *)malloc((size_t)bytes) : NULL;
     if (bytes > 0 && !buf) return NULL;
-    for (int r = 0; r < gh; r++) {
-        memcpy(buf + r * gw, gs->bitmap.buffer + r * gs->bitmap.pitch, (size_t)gw);
+    if (buf && gw > 0 && gh > 0) {
+        for (int r = 0; r < gh; r++) {
+            memcpy(buf + r * gw, gs->bitmap.buffer + r * gs->bitmap.pitch, (size_t)gw);
+        }
     }
 
     s_slots[slot].cp = cp;

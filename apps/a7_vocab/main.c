@@ -199,6 +199,19 @@ static void v_cache_note_meaning(vocab_ctx_t *v, const char *word, const char *b
         }
     }
     clean[w] = '\0';
+    /* Avoid splitting a trailing multi-byte UTF-8 sequence */
+    if (w > 0u && ((unsigned char)clean[w - 1u] & 0x80u) != 0u) {
+        size_t pos = w;
+        while (pos > 0u && ((unsigned char)clean[pos - 1u] & 0xC0u) == 0x80u) pos--;
+        if (pos > 0u) {
+            unsigned char lead = (unsigned char)clean[pos - 1u];
+            size_t need = (lead >= 0xF0u) ? 4u : (lead >= 0xE0u) ? 3u : (lead >= 0xC0u) ? 2u : 1u;
+            if ((w - (pos - 1u)) < need) {
+                w = pos - 1u;
+                clean[w] = '\0';
+            }
+        }
+    }
     if (w == 0u) return;
 
     for (size_t i = 0; i < v->note_cache_count; i++) {
