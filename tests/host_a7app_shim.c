@@ -87,14 +87,14 @@ const lv_font_t a7_font_ft_14 = {
     .get_glyph_bitmap = stub_ft_bmp,
     .line_height = 17,
     .base_line = 4,
-    .fallback = &a7_font_cn_full_18,
+    .fallback = &lv_font_montserrat_14,
 };
 const lv_font_t a7_font_ft_18 = {
     .get_glyph_dsc = stub_ft_dsc,
     .get_glyph_bitmap = stub_ft_bmp,
     .line_height = 22,
     .base_line = 5,
-    .fallback = &a7_font_cn_full_18,
+    .fallback = &lv_font_montserrat_18,
 };
 
 /* ---------------- liba7app Host Runtime Implementation ---------------- */

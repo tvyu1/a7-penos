@@ -11,6 +11,7 @@
 
 #include <dlfcn.h>
 #include <pthread.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -91,6 +92,7 @@ static void init_ft_locked(void)
             s_num_faces = (int)f0->num_faces;
             if (s_num_faces < 1) s_num_faces = 1;
             if (s_num_faces > FT_FB_MAX_FACES) s_num_faces = FT_FB_MAX_FACES;
+            fprintf(stderr, "[FONT-FT] lazy fallback ready: %s (%d faces)\n", s_path, s_num_faces);
             break;
         }
     }
@@ -207,7 +209,9 @@ static ft_glyph_t *lookup_or_render_locked(uint32_t cp, int px, int *out_slot)
     s_slots[slot].h = (uint16_t)gh;
     s_slots[slot].ofs_x = (int16_t)gs->bitmap_left;
     s_slots[slot].ofs_y = (int16_t)(gs->bitmap_top - gh);
-    s_slots[slot].adv_w = (uint16_t)(gs->advance.x >> 6);
+    int adv = (int)((gs->advance.x + 32) >> 6);
+    if (adv <= 0 && gw > 0) adv = gw + 1;
+    s_slots[slot].adv_w = (uint16_t)adv;
     s_slots[slot].alpha = buf;
     s_slots[slot].stamp = ++s_stamp;
     s_slots[slot].used = 1;

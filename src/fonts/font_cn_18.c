@@ -18481,6 +18481,6 @@ const lv_font_t a7_font_cn_18 = {
     .underline_position = -1,
     .underline_thickness = 1,
     .dsc = &font_dsc,
-    .fallback = &lv_font_montserrat_18,
+    .fallback = &a7_font_ft_18,
     .user_data = NULL,
 };

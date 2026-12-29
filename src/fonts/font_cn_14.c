@@ -12266,6 +12266,6 @@ const lv_font_t a7_font_cn_14 = {
     .underline_position = -1,
     .underline_thickness = 1,
     .dsc = &font_dsc,
-    .fallback = &lv_font_montserrat_14,
+    .fallback = &a7_font_ft_14,
     .user_data = NULL,
 };

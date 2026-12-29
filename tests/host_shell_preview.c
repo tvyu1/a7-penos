@@ -72,8 +72,8 @@ static bool stub_ft_dsc(const lv_font_t *f, lv_font_glyph_dsc_t *d, uint32_t c, 
 static const void *stub_ft_bmp(lv_font_glyph_dsc_t *d, lv_draw_buf_t *b) {
     (void)d; (void)b; return NULL;
 }
-const lv_font_t a7_font_ft_14 = { .get_glyph_dsc = stub_ft_dsc, .get_glyph_bitmap = stub_ft_bmp, .line_height = 17, .base_line = 4, .fallback = &a7_font_cn_full_18 };
-const lv_font_t a7_font_ft_18 = { .get_glyph_dsc = stub_ft_dsc, .get_glyph_bitmap = stub_ft_bmp, .line_height = 22, .base_line = 5, .fallback = &a7_font_cn_full_18 };
+const lv_font_t a7_font_ft_14 = { .get_glyph_dsc = stub_ft_dsc, .get_glyph_bitmap = stub_ft_bmp, .line_height = 17, .base_line = 4, .fallback = &lv_font_montserrat_14 };
+const lv_font_t a7_font_ft_18 = { .get_glyph_dsc = stub_ft_dsc, .get_glyph_bitmap = stub_ft_bmp, .line_height = 22, .base_line = 5, .fallback = &lv_font_montserrat_18 };
 
 /* Minimal host stubs for a7-shell UI dependencies */
 static a7_ui_ctx_t g_ctx;

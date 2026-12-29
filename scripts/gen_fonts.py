@@ -726,8 +726,8 @@ def main() -> int:
     print(f"Charset built: {len(codepoints)} unique codepoints (TTF has {len(ttf_cps)} total)")
 
     specs = [
-        (14, "a7_font_cn_14", "lv_font_montserrat_14", args.out_dir / "font_cn_14.c"),
-        (18, "a7_font_cn_18", "lv_font_montserrat_18", args.out_dir / "font_cn_18.c"),
+        (14, "a7_font_cn_14", "a7_font_ft_14", args.out_dir / "font_cn_14.c"),
+        (18, "a7_font_cn_18", "a7_font_ft_18", args.out_dir / "font_cn_18.c"),
     ]
 
     total_est = 0
@@ -755,7 +755,7 @@ def main() -> int:
         )
         full_path = args.out_dir / "font_cn_full_18.c"
         n_g, bm_l, lh, bl = generate_font_c(
-            args.ttf, ttf_cps, full_cps, 18, "a7_font_cn_full_18", "lv_font_montserrat_18", full_path,
+            args.ttf, ttf_cps, full_cps, 18, "a7_font_cn_full_18", "a7_font_ft_18", full_path,
             fb_ttf_path=fb_path, fb_cps=fb_cps
         )
         est_full = bm_l + (n_g + 1) * 8 + n_g * 2 + 128
