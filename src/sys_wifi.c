@@ -415,17 +415,17 @@ static void handle_scan(a7_wifi_t *w) {
 
     const char *res_args[] = { "scan_results" };
     char *res_buf = (char *)malloc(16384);
-    a7_wifi_ap_t aps[A7_WIFI_MAX_APS];
+    a7_wifi_ap_t *aps = (a7_wifi_ap_t *)calloc(A7_WIFI_MAX_APS, sizeof(*aps));
     size_t ap_cnt = 0;
     bool got_results = false;
 
-    if (res_buf) {
+    if (res_buf && aps) {
         if (run_wpa_cli(res_args, 1, res_buf, 16384, 3000)) {
             ap_cnt = a7_parse_wpa_scan_results(res_buf, aps, A7_WIFI_MAX_APS);
             got_results = true;
         }
-        free(res_buf);
     }
+    free(res_buf);
 
     pthread_mutex_lock(&w->lock);
     if (got_results) {
@@ -437,6 +437,7 @@ static void handle_scan(a7_wifi_t *w) {
     }
     w->snap.scanning = false;
     pthread_mutex_unlock(&w->lock);
+    free(aps);
     a7_logf("WIFI", "scan done ok=%d ap_count=%zu", got_results ? 1 : 0, ap_cnt);
 }
 
@@ -510,7 +511,6 @@ static void handle_connect(a7_wifi_t *w, const char *ssid, const char *psk) {
     const char *save_args[] = { "save_config" };
     (void)run_wpa_cli(en_args, 2, out, sizeof(out), 3000);
     (void)run_wpa_cli(sel_args, 2, out, sizeof(out), 3000);
-    (void)run_wpa_cli(save_args, 1, out, sizeof(out), 3000);
 
     trigger_dhcpcd();
 
@@ -536,6 +536,14 @@ static void handle_connect(a7_wifi_t *w, const char *ssid, const char *psk) {
         if (wait_interruptible_ms(w, 500)) {
             break;
         }
+    }
+
+    if (connected) {
+        /* Persist only verified networks to avoid saving bad passwords & flash wear */
+        (void)run_wpa_cli(save_args, 1, out, sizeof(out), 3000);
+    } else {
+        const char *rm_args[] = { "remove_network", id_str };
+        (void)run_wpa_cli(rm_args, 2, out, sizeof(out), 2000);
     }
 
     pthread_mutex_lock(&w->lock);

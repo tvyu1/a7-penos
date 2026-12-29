@@ -660,8 +660,10 @@ static void on_timesync_clicked(lv_event_t *e) {
 static void on_clean_tmp_clicked(lv_event_t *e) {
     (void)e;
     const char *files[] = {
-        "/tmp/a7_scan.pgm", "/tmp/a7_ocr_cap.pgm", "/tmp/a7_capture.ppm",
-        "/tmp/a7_app_capture.ppm", "/tmp/a7_demo_voice.wav", NULL
+        "/tmp/a7_scan.pgm", "/tmp/a7_ocr_cap.pgm", "/tmp/a7_ocr_last.png",
+        "/tmp/a7_ocr_last.pgm", "/tmp/a7_capture.ppm", "/tmp/a7_app_capture.ppm",
+        "/tmp/a7_demo_voice.wav", "/tmp/a7_notes_voice.wav",
+        "/tmp/a7_study_voice.wav", "/tmp/a7_asr_rec.wav", NULL
     };
     int cnt = 0;
     for (int i = 0; files[i]; i++) {

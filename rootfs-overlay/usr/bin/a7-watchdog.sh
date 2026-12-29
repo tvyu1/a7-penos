@@ -109,6 +109,6 @@ while [ -f "$PID_FILE" ]; do
     tmp_pct=$(df /tmp 2>/dev/null | awk 'NR==2 {gsub(/%/, "", $5); print $5}')
     if [ -n "$tmp_pct" ] && [ "$tmp_pct" -gt 80 ] 2>/dev/null; then
         glog "/tmp usage ${tmp_pct}% -> pruning old temp captures"
-        rm -f /tmp/*.ppm /tmp/*.pgm /tmp/a7_asr_rec.wav 2>/dev/null || true
+        rm -f /tmp/*.ppm /tmp/*.pgm /tmp/a7_ocr_last.png /tmp/a7_asr_rec.wav /tmp/a7_demo_voice.wav /tmp/a7_notes_voice.wav /tmp/a7_study_voice.wav 2>/dev/null || true
     fi
 done

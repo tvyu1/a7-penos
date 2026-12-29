@@ -93,3 +93,9 @@
 - [x] 加固 `sys_ipc_parse.c`（`\uXXXX`/代理对、`ERANGE` 截断、尾部垃圾拒绝、布尔/null 分隔符、嵌套跳过限深）、`notes_store.c`（`fsync`、`UINT64_MAX` 饱和、原子序号、UTF-8 截断保护）、`srs_sm2.c`（`fread` 完整性与 `NaN` 钳制）、`ai_parse.c`（`temperature`/`max_tokens` 校验）、`ocr_parse.c`/`asr_parse.c`（防转义键误匹配）
 - [x] 加固 `S90a7-shell` / `a7-watchdog.sh`（PID 数值校验防误杀、`a7-shell`/`dropbear` 精确进程匹配）与 `a7-pkg`（`^\.\.$`、`-type f`、禁止 `..` 与自包含打包、单行 JSON 提取）
 - [x] 新增 `test_v6_security_and_edge_cases()` 与 `test_v7_ipc_storage_and_parsers()` 覆盖全部边界用例与 ASan/UBSan 泄漏校验
+
+### Phase 14：全仓安全性终检、Wi-Fi 写放大修复与临时缓存清理完善
+- [x] 全仓静态与 ELF 终检确认：`a7-shell` 仅依赖 `libdrm.so.2` + `libc.so.0`、15 个 ARMv7 二进制 `__ctype_b_loc` 为 0、壳体字库 `.rodata` 为 448.5 KiB（<= 500 KB）、零 `system`/`popen`/`gets`/`mktemp` 调用
+- [x] `src/sys_wifi.c`：`handle_scan()` 栈数组 `aps[A7_WIFI_MAX_APS]` 堆化（消除 3.7 KiB 栈帧）；`handle_connect()` 仅在连接成功后调用 `save_config`（失败时自动 `remove_network`），避免错误密码污染配置与多余 Flash 擦写
+- [x] `src/hal_display.c`：收紧 `drmModePageFlip` `EBUSY` 重试条件为 `rc == -EBUSY || (rc == -1 && errno == EBUSY)`，避免受陈旧 `errno` 干扰
+- [x] `src/ui/ui_settings.c` 与 `a7-watchdog.sh` 补齐 v2.1 全部语音/OCR 临时文件清理列表；`apps/a7_study/app.json` 补齐 `api_version` 与 `author` 字段对齐其余 7 款应用

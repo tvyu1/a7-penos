@@ -393,7 +393,7 @@ static void present_frame(a7_display_t *d) {
             d->cur_dirty_valid = false;
             return;
         }
-        if (rc == -EBUSY || errno == EBUSY) {
+        if (rc == -EBUSY || (rc == -1 && errno == EBUSY)) {
             d->flip_pending = true;
             wait_pending_flip(d, 35);
             rc = drmModePageFlip(d->fd, d->crtc_id, d->fb_id[back],
