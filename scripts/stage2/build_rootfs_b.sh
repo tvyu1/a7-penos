@@ -238,6 +238,9 @@ for pattern in \
     "libstdc++*.so*"; do
     for f in "$ROOTFS_A/lib/"$pattern; do
         [ -e "$f" ] || [ -L "$f" ] || continue
+        case "$f" in
+            *-gdb.py) continue ;;
+        esac
         cp -a "$f" "$STAGING/lib/"
     done
 done

@@ -1441,6 +1441,128 @@ static void test_v5_srs_sm2_and_v21_prefs(void) {
     assert(p2.lockscreen_enabled && p2.power_profile == 1);
 }
 
+static void test_v6_security_and_edge_cases(void) {
+    /* 1. Math LaTeX recursion depth cap (no stack overflow on deeply nested input) */
+    char deep[256];
+    memset(deep, '(', 40);
+    memcpy(deep + 40, "x+1", 3);
+    memset(deep + 43, ')', 40);
+    deep[83] = '/';
+    deep[84] = '2';
+    deep[85] = '\0';
+    char lout[1024] = {0};
+    assert(a7_scan_math_to_latex(deep, lout, sizeof(lout), true));
+    assert(lout[0] == '$');
+
+    char deep_rad[256] = {0};
+    size_t rp = 0;
+    for (int i = 0; i < 32 && rp + 6 < sizeof(deep_rad); i++) {
+        memcpy(deep_rad + rp, "\xE2\x88\x9A(", 4); /* √( */
+        rp += 4;
+    }
+    deep_rad[rp++] = '9';
+    for (int i = 0; i < 32 && rp + 1 < sizeof(deep_rad); i++) deep_rad[rp++] = ')';
+    deep_rad[rp] = '\0';
+    assert(a7_scan_math_to_latex(deep_rad, lout, sizeof(lout), false));
+    assert(strlen(lout) > 0);
+
+    /* 2. WAV chunk 32-bit overflow & truncation safety in a7_audio_probe_wav */
+    const char *bad_wav = "/tmp/a7_ut_bad.wav";
+    FILE *wf = fopen(bad_wav, "wb");
+    assert(wf != NULL);
+    const uint8_t bad_hdr[44] = {
+        'R','I','F','F', 0xFF,0xFF,0xFF,0xFF, 'W','A','V','E',
+        'f','m','t',' ', 16,0,0,0, 1,0, 1,0, 0x80,0x3E,0,0, 0x00,0x7D,0,0, 2,0, 16,0,
+        'd','a','t','a', 0xFF,0xFF,0xFF,0xFF
+    };
+    assert(fwrite(bad_hdr, 1, sizeof(bad_hdr), wf) == sizeof(bad_hdr));
+    int16_t samples[160] = {0}; /* 10ms @ 16kHz = 320 bytes */
+    assert(fwrite(samples, 1, sizeof(samples), wf) == sizeof(samples));
+    fclose(wf);
+    a7_wav_info_t wi;
+    assert(a7_audio_probe_wav(bad_wav, &wi));
+    assert(wi.data_bytes == sizeof(samples));
+    assert(wi.duration_ms == 10u);
+    (void)remove(bad_wav);
+
+    /* Huge unknown chunk skip must fail safely instead of looping or seeking past EOF */
+    wf = fopen(bad_wav, "wb");
+    assert(wf != NULL);
+    const uint8_t huge_skip[28] = {
+        'R','I','F','F', 20,0,0,0, 'W','A','V','E',
+        'J','U','N','K', 0xFE,0xFF,0xFF,0xFF, 0,0,0,0, 0,0,0,0
+    };
+    assert(fwrite(huge_skip, 1, sizeof(huge_skip), wf) == sizeof(huge_skip));
+    fclose(wf);
+    assert(!a7_audio_probe_wav(bad_wav, &wi));
+    (void)remove(bad_wav);
+
+    /* 3. Scientific calculator edge cases */
+    double cv = 0.0;
+    char cfmt[64] = {0}, cerr[128] = {0};
+    assert(!a7_calc_eval_with_ans("1/0", true, 0.0, &cv, cfmt, sizeof(cfmt), cerr, sizeof(cerr)));
+    assert(!a7_calc_eval_with_ans("sqrt(-4)", true, 0.0, &cv, cfmt, sizeof(cfmt), cerr, sizeof(cerr)));
+    assert(!a7_calc_eval_with_ans("ln(0)", true, 0.0, &cv, cfmt, sizeof(cfmt), cerr, sizeof(cerr)));
+    assert(!a7_calc_eval_with_ans("log(-10)", true, 0.0, &cv, cfmt, sizeof(cfmt), cerr, sizeof(cerr)));
+    assert(!a7_calc_eval_with_ans("1e308*10", true, 0.0, &cv, cfmt, sizeof(cfmt), cerr, sizeof(cerr)));
+    assert(!a7_calc_eval_with_ans("2+", true, 0.0, &cv, cfmt, sizeof(cfmt), cerr, sizeof(cerr)));
+    assert(a7_calc_eval_with_ans("ans*3+1", true, 4.0, &cv, cfmt, sizeof(cfmt), cerr, sizeof(cerr)) && fabs(cv - 13.0) < 1e-9);
+    assert(a7_calc_eval_with_ans("((((2+3))))", true, 0.0, &cv, cfmt, sizeof(cfmt), cerr, sizeof(cerr)) && fabs(cv - 5.0) < 1e-9);
+
+    /* 4. SRS corrupted/empty JSON resilience & AGAIN reset */
+    const char *bad_srs = "/tmp/a7_ut_bad_srs.json";
+    FILE *sf = fopen(bad_srs, "wb");
+    assert(sf != NULL);
+    fputs("{corrupted json", sf);
+    fclose(sf);
+    a7_srs_deck_t *d = (a7_srs_deck_t *)calloc(1, sizeof(*d));
+    assert(d != NULL);
+    a7_srs_deck_init(d);
+    (void)a7_srs_load(bad_srs, d); /* must not crash or overflow */
+    (void)remove(bad_srs);
+    a7_srs_card_t *card = a7_srs_find_or_add(d, "Resilient", 100);
+    assert(card != NULL);
+    a7_srs_review(d, card, A7_SRS_GOOD, 100);
+    a7_srs_review(d, card, A7_SRS_GOOD, 101);
+    assert(card->reps == 2);
+    a7_srs_review(d, card, A7_SRS_AGAIN, 102);
+    assert(card->reps == 0 && card->interval_days == 1 && card->lapses == 1 && card->due_day == 103);
+    free(d);
+
+    /* 5. Dictionary edge cases & irregular stemming */
+    a7_dict_entry_t de;
+    char stem[64];
+    assert(!a7_dict_lookup("", &de, NULL, 0));
+    assert(!a7_dict_lookup(NULL, &de, NULL, 0));
+    assert(!a7_dict_lookup("!!!???", &de, NULL, 0));
+    assert(a7_dict_lookup("  \"CHILDREN!\" ", &de, stem, sizeof(stem)));
+    assert(strcmp(de.word, "child") == 0);
+    assert(a7_dict_lookup("BOUGHT", &de, stem, sizeof(stem)));
+    assert(strcmp(de.word, "buy") == 0);
+    assert(a7_dict_search_prefix("ab", &de, 0) == 0);
+
+    /* 6. File security guards: path traversal, protected userdata, control chars */
+    assert(!a7_files_is_deletable_path("/userdata/.activation"));
+    assert(!a7_files_is_deletable_path("/userdata/axs_tp_fw_check_info"));
+    assert(!a7_files_is_deletable_path("/userdisk/../etc/passwd"));
+    assert(!a7_files_is_deletable_path("/etc/shadow"));
+    assert(!a7_files_is_valid_name("foo/bar"));
+    assert(!a7_files_is_valid_name(".."));
+    assert(!a7_files_is_valid_name("bad\nname.txt"));
+    assert(!a7_files_is_valid_name(""));
+    assert(a7_files_is_valid_name("notes_v2.md"));
+
+    const char *src_tmp = "/tmp/a7_ut_cp_src.txt";
+    char cp1[384] = {0}, cp2[384] = {0};
+    assert(a7_files_write_text(src_tmp, "hello", 5));
+    assert(a7_files_copy_file(src_tmp, "/tmp", cp1, sizeof(cp1)));
+    assert(a7_files_copy_file(src_tmp, "/tmp", cp2, sizeof(cp2)));
+    assert(strcmp(cp1, src_tmp) != 0 && strcmp(cp2, cp1) != 0);
+    (void)a7_files_delete(cp1);
+    (void)a7_files_delete(cp2);
+    (void)a7_files_delete(src_tmp);
+}
+
 int main(void) {
     test_hal_rotate_corners_and_pitch();
     test_proc_stat_and_cpu_percent();
@@ -1460,6 +1582,7 @@ int main(void) {
     test_v3_openai_api_sdk();
     test_v4_os_v2_calc_notes_dict_and_png();
     test_v5_srs_sm2_and_v21_prefs();
+    test_v6_security_and_edge_cases();
     printf("ALL CORE UNIT TESTS PASSED\n");
     return 0;
 }
