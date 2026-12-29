@@ -115,3 +115,12 @@
 - [x] `src/hal_ocr.c`：`recognize_file_external()` 与 `a7_ocr_scan_finish()` 堆化 `resp[4096]` 与 `a7_ocr_result_t tl`（消除两处 >4 KiB 栈帧）
 - [x] `src/ui/ui_manager.c`：`ui_manager_on_back()` 在锁屏可见时拦截返回手势，防止锁屏下误切页
 - [x] `src/ui/ui_wifi.c`：关闭密码弹窗时立即清空密码框文本缓冲；`tests/host_shell_preview.c` 顶栏版本号对齐至 `v2.1`
+
+### Phase 18：IPC/CLI 转义、文件安全、JSON 严格解析、原子落盘与守护 PID 校验
+- [x] `src/a7_ipc_client.c` & `tools/a7_ctl.c`：校验 `sun_path` 长度、`EINTR` 安全循环 `write()`，并拒绝截断超长 `raw` JSON
+- [x] `src/sys_files.c`：改用路径段级 `files_path_has_dotdot()`（放行合法文件名 `a..b.txt` 并继续拦截 `..` 穿越）；`load_bmp_thumb()` 防 `INT32_MIN` 取负 UB 与偏移越界，缩略图统一 `<=2M` 像素上限
+- [x] `src/sys_hw_parse.c`：`json_skip_value()` 补齐布尔/null 分隔符校验，拒绝孤立 UTF-16 代理项及 `api_version` 溢出
+- [x] `src/scan_session.c`：堆化 `a7_scan_session_end_stroke()` 的 `a7_ocr_result_t`（减 ~4.4 KiB 栈），`figure_gap_ms` 补齐 `<=15000` 上限，`a7_study_payload_export()` 改用 `.tmp`+`fsync`+`rename` 原子写并转义 `session_id`
+- [x] `tools/a7_ai_cli.c` / `a7_asr_cli.c` / `a7_ocr_cli.c`：全面补齐 JSON 字符串转义、堆化 `a7_asr_cli` 4 KiB 缓冲与 `a7_ai_cli` 模型列表、`--record` 时长钳制、`--capture` 临时 PGM 自动清理
+- [x] `rootfs-overlay/etc/init.d/S15usb-adb` & `S95watchdog`：补齐 `kill` 前纯数字且 `>1` 的 PID 校验
+- [x] `tests/test_core.c`：新增 `test_v8_hardening_and_lifecycle()` 覆盖路径段校验、恶意 BMP、`app.json` 边界、自定义 TSV 词典、`scan_session` 生命周期与原子导出、算式清洗及截断 `\x` 转义

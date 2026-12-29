@@ -1,5 +1,6 @@
 #include "sys_hw_parse.h"
 
+#include <errno.h>
 #include <limits.h>
 #include <stddef.h>
 #include <stdlib.h>
@@ -512,13 +513,18 @@ static bool json_parse_string(const char **pp, char *out, size_t out_sz) {
                         return false;
                     }
                     p += 4;
-                    if (cp >= 0xD800u && cp <= 0xDBFFu && p[0] == '\\' && p[1] == 'u') {
+                    if (cp >= 0xD800u && cp <= 0xDBFFu) {
+                        if (p[0] != '\\' || p[1] != 'u') {
+                            return false;
+                        }
                         uint32_t low = 0;
                         if (!parse_hex4(p + 2, &low) || low < 0xDC00u || low > 0xDFFFu) {
                             return false;
                         }
                         p += 6;
                         cp = 0x10000u + (((cp - 0xD800u) << 10) | (low - 0xDC00u));
+                    } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
+                        return false;
                     }
                     emit_utf8(cp, out, out_sz, &pos);
                     continue;
@@ -615,14 +621,26 @@ static bool json_skip_value(const char **pp, int depth) {
         }
     }
     if (strncmp(p, "true", 4) == 0) {
+        char nx = p[4];
+        if (nx != '\0' && nx != ',' && nx != '}' && nx != ']' && !ascii_isspace((unsigned char)nx)) {
+            return false;
+        }
         *pp = p + 4;
         return true;
     }
     if (strncmp(p, "false", 5) == 0) {
+        char nx = p[5];
+        if (nx != '\0' && nx != ',' && nx != '}' && nx != ']' && !ascii_isspace((unsigned char)nx)) {
+            return false;
+        }
         *pp = p + 5;
         return true;
     }
     if (strncmp(p, "null", 4) == 0) {
+        char nx = p[4];
+        if (nx != '\0' && nx != ',' && nx != '}' && nx != ']' && !ascii_isspace((unsigned char)nx)) {
+            return false;
+        }
         *pp = p + 4;
         return true;
     }
@@ -787,9 +805,10 @@ bool a7_parse_app_manifest(const char *json_text, a7_app_manifest_t *out) {
                     return false;
                 }
             } else if (strcmp(key, "api_version") == 0) {
+                errno = 0;
                 char *endp = NULL;
                 long av = strtol(p, &endp, 10);
-                if (!endp || endp == p || av < 1) {
+                if (!endp || endp == p || errno == ERANGE || av < 1 || av > INT_MAX) {
                     return false;
                 }
                 out->api_version = (int)av;

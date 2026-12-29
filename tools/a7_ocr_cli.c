@@ -360,6 +360,8 @@ int main(int argc, char **argv) {
 
     if (strcmp(cmd, "--set-config") == 0) {
         bool ok = a7_ocr_config_save(A7OS_OCR_CONF_PATH, &cfg);
+        char esc_save[320];
+        a7_json_escape(cfg.save_dir, esc_save, sizeof(esc_save));
         printf("{\"ok\":%s,\"multi_line\":%s,\"ten_line\":%s,\"window_ms\":%d,\"math_mode\":%s,"
                "\"format\":\"%s\",\"save_stitched_img\":%s,\"save_dir\":\"%s\"}\n",
                ok ? "true" : "false",
@@ -369,7 +371,7 @@ int main(int argc, char **argv) {
                cfg.math_mode ? "true" : "false",
                a7_ocr_format_name(cfg.format),
                cfg.save_stitched_img ? "true" : "false",
-               cfg.save_dir);
+               esc_save);
         return ok ? 0 : 1;
     }
 
@@ -377,8 +379,11 @@ int main(int argc, char **argv) {
         a7_ocr_t *ocr = a7_ocr_init(&cfg);
         bool npu_dev = (access("/dev/rknpu", R_OK | W_OK) == 0);
         bool npu_ok = ocr && a7_ocr_is_npu_ready(ocr);
-        char esc_err[256];
+        char esc_err[256], esc_save[320], esc_mdir[320], esc_ldir[320];
         a7_json_escape(ocr ? a7_ocr_last_error(ocr) : "init failed", esc_err, sizeof(esc_err));
+        a7_json_escape(cfg.save_dir, esc_save, sizeof(esc_save));
+        a7_json_escape(cfg.model_dir, esc_mdir, sizeof(esc_mdir));
+        a7_json_escape(cfg.lib_dir, esc_ldir, sizeof(esc_ldir));
         printf("{\"ok\":true,\"provider\":\"%s\",\"npu_dev\":%s,\"npu_ready\":%s,"
                "\"multi_line\":%s,\"ten_line\":%s,\"window_ms\":%d,\"math_mode\":%s,\"format\":\"%s\","
                "\"save_stitched_img\":%s,\"save_dir\":\"%s\","
@@ -392,9 +397,9 @@ int main(int argc, char **argv) {
                cfg.math_mode ? "true" : "false",
                a7_ocr_format_name(cfg.format),
                cfg.save_stitched_img ? "true" : "false",
-               cfg.save_dir,
-               cfg.model_dir,
-               cfg.lib_dir,
+               esc_save,
+               esc_mdir,
+               esc_ldir,
                esc_err);
         bool used_npu = ocr && a7_ocr_is_npu_ready(ocr);
         a7_ocr_deinit(ocr);
@@ -443,13 +448,16 @@ int main(int argc, char **argv) {
             return 1;
         }
         a7_ocr_t *ocr = a7_ocr_init(&cfg);
-        a7_ocr_result_t res;
-        memset(&res, 0, sizeof(res));
-        if (!ocr) {
+        a7_ocr_result_t *res = (a7_ocr_result_t *)calloc(1, sizeof(*res));
+        if (!ocr || !res) {
+            if (ocr) a7_ocr_deinit(ocr);
+            free(res);
+            (void)unlink(tmp);
             printf("{\"ok\":false,\"error\":\"ocr init failed\"}\n");
             return 1;
         }
-        bool ok = a7_ocr_recognize_pgm(ocr, tmp, &res);
+        bool ok = a7_ocr_recognize_pgm(ocr, tmp, res);
+        (void)unlink(tmp);
         if (explicit_png && explicit_png[0] != '\0') {
             uint8_t *g = NULL;
             uint32_t sw = 0, sh = 0;
@@ -458,7 +466,8 @@ int main(int argc, char **argv) {
                 free(g);
             }
         }
-        print_result_json(&res);
+        print_result_json(res);
+        free(res);
         bool used_npu = a7_ocr_is_npu_ready(ocr);
         a7_ocr_deinit(ocr);
         int rc = ok ? 0 : 1;

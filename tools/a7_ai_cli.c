@@ -69,9 +69,13 @@ static void print_result_json(const a7_ai_result_t *r) {
     esc_c = (char *)calloc(clen * 2u + 32u, 1);
     esc_r = (char *)calloc(rlen * 2u + 32u, 1);
     char esc_e[512] = {0};
+    char esc_m[128] = {0};
+    char esc_f[64] = {0};
     if (esc_c && r->content) a7_json_escape(r->content, esc_c, clen * 2u + 32u);
     if (esc_r && r->reasoning_content) a7_json_escape(r->reasoning_content, esc_r, rlen * 2u + 32u);
     a7_json_escape(r->error, esc_e, sizeof(esc_e));
+    a7_json_escape(r->model_used, esc_m, sizeof(esc_m));
+    a7_json_escape(r->finish_reason, esc_f, sizeof(esc_f));
 
     printf("{\"ok\":%s,\"http_status\":%d,\"elapsed_ms\":%u,\"first_token_ms\":%u,"
            "\"model\":\"%s\",\"finish_reason\":\"%s\","
@@ -79,7 +83,7 @@ static void print_result_json(const a7_ai_result_t *r) {
            "\"content\":\"%s\",\"reasoning_content\":\"%s\",\"error\":\"%s\"}\n",
            r->ok ? "true" : "false",
            r->http_status, r->elapsed_ms, r->first_token_ms,
-           r->model_used, r->finish_reason,
+           esc_m, esc_f,
            r->prompt_tokens, r->completion_tokens, r->total_tokens,
            esc_c ? esc_c : "", esc_r ? esc_r : "", esc_e);
     free(esc_c);
@@ -226,31 +230,46 @@ int main(int argc, char **argv) {
     if (mode_status) {
         char masked[32];
         a7_ai_config_mask_key(cfg.api_key, masked, sizeof(masked));
+        char ec[256], eu[512], em[160], ev[160], etm[160], etv[160], ep[320], ek[64];
+        a7_json_escape(conf_path, ec, sizeof(ec));
+        a7_json_escape(cfg.base_url, eu, sizeof(eu));
+        a7_json_escape(masked, ek, sizeof(ek));
+        a7_json_escape(cfg.model, em, sizeof(em));
+        a7_json_escape(cfg.vision_model, ev, sizeof(ev));
+        a7_json_escape(cfg.tts_model, etm, sizeof(etm));
+        a7_json_escape(cfg.tts_voice, etv, sizeof(etv));
+        a7_json_escape(cfg.proxy, ep, sizeof(ep));
         printf("{\"conf\":\"%s\",\"ready\":%s,\"base_url\":\"%s\",\"api_key\":\"%s\","
                "\"model\":\"%s\",\"vision_model\":\"%s\",\"tts_model\":\"%s\",\"tts_voice\":\"%s\","
                "\"stream\":%s,\"temperature\":%.3g,\"max_tokens\":%d,\"timeout_sec\":%d,"
                "\"proxy\":\"%s\",\"insecure_tls\":%s}\n",
-               conf_path,
+               ec,
                a7_ai_config_is_ready(&cfg) ? "true" : "false",
-               cfg.base_url, masked, cfg.model, cfg.vision_model,
-               cfg.tts_model, cfg.tts_voice,
+               eu, ek, em, ev, etm, etv,
                cfg.stream ? "true" : "false",
                (double)cfg.temperature, cfg.max_tokens, cfg.timeout_sec,
-               cfg.proxy, cfg.insecure_tls ? "true" : "false");
+               ep, cfg.insecure_tls ? "true" : "false");
         return 0;
     }
 
     if (mode_models) {
-        a7_ai_model_list_t ml;
-        bool ok = a7_ai_list_models(&cfg, &ml);
+        a7_ai_model_list_t *ml = (a7_ai_model_list_t *)calloc(1, sizeof(*ml));
+        if (!ml) {
+            printf("{\"ok\":false,\"error\":\"out of memory\"}\n");
+            return 1;
+        }
+        bool ok = a7_ai_list_models(&cfg, ml);
         printf("{\"ok\":%s,\"http_status\":%d,\"elapsed_ms\":%u,\"count\":%zu,\"models\":[",
-               ok ? "true" : "false", ml.http_status, ml.elapsed_ms, ml.count);
-        for (size_t i = 0; i < ml.count; i++) {
-            printf("%s\"%s\"", i > 0 ? "," : "", ml.ids[i]);
+               ok ? "true" : "false", ml->http_status, ml->elapsed_ms, ml->count);
+        for (size_t i = 0; i < ml->count; i++) {
+            char eid[192];
+            a7_json_escape(ml->ids[i], eid, sizeof(eid));
+            printf("%s\"%s\"", i > 0 ? "," : "", eid);
         }
         char esc_e[512] = {0};
-        a7_json_escape(ml.error, esc_e, sizeof(esc_e));
+        a7_json_escape(ml->error, esc_e, sizeof(esc_e));
         printf("],\"error\":\"%s\"}\n", esc_e);
+        free(ml);
         return ok ? 0 : 1;
     }
 
@@ -258,7 +277,10 @@ int main(int argc, char **argv) {
         char err[256] = {0};
         bool ok = a7_ai_tts_to_file(&cfg, tts_text, tts_voice, tts_fmt, tts_out, err, sizeof(err));
         if (ok) {
-            printf("{\"ok\":true,\"path\":\"%s\",\"format\":\"%s\"}\n", tts_out, tts_fmt);
+            char ep[512], ef[64];
+            a7_json_escape(tts_out, ep, sizeof(ep));
+            a7_json_escape(tts_fmt, ef, sizeof(ef));
+            printf("{\"ok\":true,\"path\":\"%s\",\"format\":\"%s\"}\n", ep, ef);
             return 0;
         }
         char esc_e[512] = {0};

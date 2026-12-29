@@ -142,6 +142,7 @@ void a7_scan_session_set_options(a7_scan_session_t *sess, const a7_scan_options_
     if (sess->opt.window_ms < 2000u) sess->opt.window_ms = 2000u;
     if (sess->opt.window_ms > 30000u) sess->opt.window_ms = 30000u;
     if (sess->opt.figure_gap_ms < 500u) sess->opt.figure_gap_ms = 500u;
+    if (sess->opt.figure_gap_ms > 15000u) sess->opt.figure_gap_ms = 15000u;
     if (sess->opt.save_dir[0] == '\0') {
         snprintf(sess->opt.save_dir, sizeof(sess->opt.save_dir), "%s", A7_SCAN_DEFAULT_SAVE_DIR);
     }
@@ -351,10 +352,10 @@ bool a7_scan_session_end_stroke(a7_scan_session_t *sess,
     sess->stroke_active = false;
     if (now_ms == 0) now_ms = sess_mono_ms();
 
-    a7_ocr_result_t ores;
-    memset(&ores, 0, sizeof(ores));
-    (void)a7_ocr_scan_finish(sess->ocr, &ores);
-    sess->total_ocr_ms += ores.elapsed_ms;
+    a7_ocr_result_t *ores = (a7_ocr_result_t *)calloc(1, sizeof(*ores));
+    if (!ores) return false;
+    (void)a7_ocr_scan_finish(sess->ocr, ores);
+    sess->total_ocr_ms += ores->elapsed_ms;
 
     uint8_t *gray = NULL;
     uint32_t sw = 0, sh = 0;
@@ -372,33 +373,36 @@ bool a7_scan_session_end_stroke(a7_scan_session_t *sess,
 
     /* Reject completely blank stroke or accidental micro-touch (<25 frames & <280px wide
      * with <=1 char) unless caller explicitly marked FIGURE. */
-    bool has_text = (ores.raw_text[0] != '\0');
+    bool has_text = (ores->raw_text[0] != '\0');
     bool has_visual = (gray != NULL && (metrics.ink_ratio >= 0.010f || metrics.edge_ratio >= 0.015f));
-    uint32_t fcnt = ores.frame_count > 0 ? ores.frame_count : sess->cur_frames;
+    uint32_t fcnt = ores->frame_count > 0 ? ores->frame_count : sess->cur_frames;
     bool micro_tap = (requested == A7_STRIP_KIND_AUTO && sess->count > 0 &&
                       fcnt > 0 && fcnt < 25u && sw < 280u &&
-                      utf8_visible_len(ores.raw_text) <= 1u);
+                      utf8_visible_len(ores->raw_text) <= 1u);
     if ((!has_text && !has_visual && requested != A7_STRIP_KIND_FIGURE) || micro_tap) {
         free(gray);
+        free(ores);
         return false;
     }
 
     /* Immediate duplicate-scan filter in multi-line mode: if all recognized lines of
      * this non-figure sweep are already covered by previous strokes, drop it cleanly. */
     if (sess->opt.multi_line && sess->count > 0 && has_text && requested != A7_STRIP_KIND_FIGURE &&
-        is_duplicate_stroke_text(sess, ores.raw_text)) {
+        is_duplicate_stroke_text(sess, ores->raw_text)) {
         free(gray);
         sess->last_stroke_end_ms = now_ms;
         if (out_summary) {
             memset(out_summary, 0, sizeof(*out_summary));
-            snprintf(out_summary->raw_text, sizeof(out_summary->raw_text), "%.511s", ores.raw_text);
+            snprintf(out_summary->raw_text, sizeof(out_summary->raw_text), "%.511s", ores->raw_text);
             out_summary->dup_skipped = true;
         }
+        free(ores);
         return true;
     }
 
     if (sess->count >= A7_SCAN_MAX_STROKES) {
         free(gray);
+        free(ores);
         return false;
     }
 
@@ -408,13 +412,14 @@ bool a7_scan_session_end_stroke(a7_scan_session_t *sess,
     st->img.w = sw;
     st->img.h = sh;
     st->metrics = metrics;
-    snprintf(st->raw_text, sizeof(st->raw_text), "%.511s", ores.raw_text);
+    snprintf(st->raw_text, sizeof(st->raw_text), "%.511s", ores->raw_text);
     st->row_box_count = (uint32_t)a7_ocr_get_last_row_boxes(sess->ocr, st->row_boxes, 12u);
     st->timestamp_ms = now_ms;
     st->gap_from_prev_ms = (sess->count > 0 && now_ms >= sess->last_stroke_end_ms)
                                ? (uint32_t)(now_ms - sess->last_stroke_end_ms)
                                : 0u;
-    st->frame_count = ores.frame_count > 0 ? ores.frame_count : sess->cur_frames;
+    st->frame_count = ores->frame_count > 0 ? ores->frame_count : sess->cur_frames;
+    free(ores);
 
     if (requested != A7_STRIP_KIND_AUTO) {
         st->explicit_kind = true;
@@ -532,13 +537,20 @@ bool a7_study_payload_export(a7_study_payload_t *payload, const char *dir) {
 
     snprintf(payload->bundle_json_path, sizeof(payload->bundle_json_path),
              "%s/%s.json", dir, payload->session_id);
-    FILE *fp = fopen(payload->bundle_json_path, "wb");
+    char tmp_json_path[320];
+    int tjn = snprintf(tmp_json_path, sizeof(tmp_json_path), "%s.tmp", payload->bundle_json_path);
+    if (tjn <= 0 || (size_t)tjn >= sizeof(tmp_json_path)) {
+        payload->bundle_json_path[0] = '\0';
+        return false;
+    }
+    FILE *fp = fopen(tmp_json_path, "wb");
     if (!fp) {
         payload->bundle_json_path[0] = '\0';
         return img_ok;
     }
 
     struct export_esc_buf {
+        char sid[160];
         char plain[8192];
         char latex[8192];
         char fmt[8192];
@@ -547,9 +559,11 @@ bool a7_study_payload_export(a7_study_payload_t *payload, const char *dir) {
     struct export_esc_buf *esc = (struct export_esc_buf *)calloc(1, sizeof(*esc));
     if (!esc) {
         fclose(fp);
+        (void)unlink(tmp_json_path);
         payload->bundle_json_path[0] = '\0';
         return false;
     }
+    a7_json_escape(payload->session_id, esc->sid, sizeof(esc->sid));
     a7_json_escape(payload->plain_text, esc->plain, sizeof(esc->plain));
     a7_json_escape(payload->latex_text, esc->latex, sizeof(esc->latex));
     a7_json_escape(payload->formatted_text, esc->fmt, sizeof(esc->fmt));
@@ -581,7 +595,7 @@ bool a7_study_payload_export(a7_study_payload_t *payload, const char *dir) {
             "  },\n"
             "  \"strokes\": [\n",
             payload->schema_version > 0 ? payload->schema_version : A7_STUDY_SCHEMA_VERSION,
-            payload->session_id,
+            esc->sid,
             (unsigned long long)payload->created_ms,
             payload->multi_line ? "true" : "false",
             payload->math_mode ? "true" : "false",
@@ -621,7 +635,15 @@ bool a7_study_payload_export(a7_study_payload_t *payload, const char *dir) {
                 (i + 1u < payload->stroke_count) ? "," : "");
     }
     fprintf(fp, "  ]\n}\n");
-    return fclose(fp) == 0 && img_ok;
+    bool write_ok = (fflush(fp) == 0);
+    if (write_ok) (void)fsync(fileno(fp));
+    if (fclose(fp) != 0) write_ok = false;
+    if (!write_ok || rename(tmp_json_path, payload->bundle_json_path) != 0) {
+        (void)unlink(tmp_json_path);
+        payload->bundle_json_path[0] = '\0';
+        return false;
+    }
+    return img_ok;
 }
 
 bool a7_scan_session_finalize(a7_scan_session_t *sess, a7_study_payload_t *out) {

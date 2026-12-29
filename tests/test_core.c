@@ -1733,6 +1733,120 @@ static void test_v7_ipc_storage_and_parsers(void) {
     assert(strcmp(doc_lines[2].text, "Third line appended") == 0);
 }
 
+static void test_v8_hardening_and_lifecycle(void) {
+    /* 1. Segment-based dotdot check allows legitimate ".." in filename while blocking traversal */
+    assert(a7_files_is_deletable_path("/userdisk/notes..v2.txt"));
+    assert(a7_files_is_writable_dir("/userdisk/dir..v2"));
+    assert(!a7_files_is_deletable_path("/userdisk/../etc/passwd"));
+    assert(!a7_files_is_deletable_path("/userdisk/sub/.."));
+    assert(!a7_files_is_writable_dir("/userdisk/.."));
+
+    /* 2. Hostile BMP header with INT32_MIN height must be rejected without UB */
+    const char *bad_bmp = "/tmp/a7_ut_bad_h.bmp";
+    uint8_t bmp_hdr[54];
+    memset(bmp_hdr, 0, sizeof(bmp_hdr));
+    bmp_hdr[0] = 'B';
+    bmp_hdr[1] = 'M';
+    bmp_hdr[10] = 54; /* data_off */
+    bmp_hdr[18] = 4;  /* width = 4 */
+    bmp_hdr[25] = 0x80; /* height = INT32_MIN (-2147483648) LE */
+    bmp_hdr[28] = 24; /* bpp = 24 */
+    FILE *bf = fopen(bad_bmp, "wb");
+    assert(bf != NULL);
+    assert(fwrite(bmp_hdr, 1, sizeof(bmp_hdr), bf) == sizeof(bmp_hdr));
+    fclose(bf);
+    uint16_t thumb[16];
+    assert(!a7_files_load_image_thumb(bad_bmp, thumb, 4, 4, NULL, NULL));
+    (void)remove(bad_bmp);
+
+    /* 3. App manifest rejects bogus bool literal, lone surrogate, and api_version overflow */
+    a7_app_manifest_t m;
+    assert(!a7_parse_app_manifest(
+        "{\"id\":\"t1\",\"name\":\"T\",\"exec\":\"/usr/bin/t\",\"extra\":trueish}", &m));
+    assert(!a7_parse_app_manifest(
+        "{\"id\":\"t1\",\"name\":\"\\uD800\",\"exec\":\"/usr/bin/t\"}", &m));
+    assert(!a7_parse_app_manifest(
+        "{\"id\":\"t1\",\"name\":\"\\uDC00\",\"exec\":\"/usr/bin/t\"}", &m));
+    assert(!a7_parse_app_manifest(
+        "{\"id\":\"t1\",\"name\":\"T\",\"exec\":\"/usr/bin/t\",\"api_version\":99999999999999999999}", &m));
+    assert(a7_parse_app_manifest(
+        "{\"id\":\"t1\",\"name\":\"T\",\"exec\":\"/usr/bin/t\",\"extra\":true,\"api_version\":1}", &m));
+
+    /* 4. Custom TSV dictionary loader (2/3/5 columns), lookup priority, prefix dedup & unload */
+    const char *tsv = "/tmp/a7_ut_dict_v8.tsv";
+    FILE *df = fopen(tsv, "wb");
+    assert(df != NULL);
+    fputs("# comment line\n"
+          "apple\t[custom]\tn.\t自定义苹果释义\tI eat an apple.\n"
+          "zzqword\t测试新词\n"
+          "zzqverb\tv.\t测试动词\n"
+          "badline_no_tab\n", df);
+    fclose(df);
+    assert(a7_dict_load_custom(tsv));
+    assert(a7_dict_custom_count() == 3);
+    a7_dict_entry_t de;
+    assert(a7_dict_lookup("apple", &de, NULL, 0) && de.from_custom);
+    assert(a7_dict_lookup("zzqword", &de, NULL, 0) && strcmp(de.meaning, "测试新词") == 0);
+    assert(a7_dict_lookup("zzqverb", &de, NULL, 0) && strcmp(de.pos, "v.") == 0);
+    a7_dict_entry_t prefs[8];
+    size_t pn = a7_dict_search_prefix("apple", prefs, 8);
+    assert(pn >= 1 && prefs[0].from_custom);
+    for (size_t i = 1; i < pn; i++) {
+        assert(strcmp(prefs[i].word, "apple") != 0); /* Deduplicated against custom */
+    }
+    a7_dict_unload_custom();
+    assert(a7_dict_custom_count() == 0);
+    (void)remove(tsv);
+
+    /* 5. Scan session add_strip / undo / finalize / atomic export round-trip */
+    const char *sdir = "/tmp/a7_ut_scan_v8";
+    a7_scan_options_t opt;
+    a7_scan_options_defaults(&opt);
+    opt.multi_line = true;
+    opt.save_images = true;
+    opt.figure_gap_ms = 999999u; /* Must clamp to <= 15000ms */
+    snprintf(opt.save_dir, sizeof(opt.save_dir), "%s", sdir);
+    a7_scan_session_t *sess = a7_scan_session_create(NULL, &opt);
+    assert(sess != NULL);
+    a7_scan_options_t got_opt;
+    a7_scan_session_get_options(sess, &got_opt);
+    assert(got_opt.figure_gap_ms == 15000u);
+
+    uint8_t strip[32 * 8];
+    memset(strip, 240, sizeof(strip));
+    for (int x = 4; x < 28; x++) strip[4 * 32 + x] = 20;
+    assert(a7_scan_session_add_strip(sess, strip, 32, 8, "Hello v8", A7_STRIP_KIND_TEXT, 1000));
+    assert(a7_scan_session_add_strip(sess, strip, 32, 8, "Mistake line", A7_STRIP_KIND_TEXT, 1500));
+    assert(a7_scan_session_stroke_count(sess) == 2);
+    assert(a7_scan_session_undo_last(sess));
+    assert(a7_scan_session_stroke_count(sess) == 1);
+
+    a7_study_payload_t *pl = (a7_study_payload_t *)calloc(1, sizeof(*pl));
+    assert(pl != NULL);
+    assert(a7_scan_session_finalize(sess, pl));
+    assert(pl->ok && pl->image_png_path[0] != '\0' && pl->bundle_json_path[0] != '\0');
+    assert(access(pl->image_png_path, R_OK) == 0);
+    assert(access(pl->bundle_json_path, R_OK) == 0);
+    (void)remove(pl->image_png_path);
+    (void)remove(pl->bundle_json_path);
+    (void)rmdir(sdir);
+    a7_study_payload_free(pl);
+    free(pl);
+    a7_scan_session_destroy(sess);
+
+    /* 6. Calc OCR normalization & Wi-Fi SSID truncated hex escape edges */
+    char norm[128] = {0};
+    assert(!a7_calc_normalize_ocr("", norm, sizeof(norm)));
+    assert(a7_calc_normalize_ocr("2 × 3 + 4 = ", norm, sizeof(norm)));
+    assert(strcmp(norm, "2 * 3 + 4") == 0);
+
+    char ssid[64] = {0};
+    a7_wifi_unescape_ssid("Test\\x4", ssid, sizeof(ssid));
+    assert(strcmp(ssid, "Test\\x4") == 0);
+    a7_wifi_unescape_ssid("Hi\\x41!", ssid, sizeof(ssid));
+    assert(strcmp(ssid, "HiA!") == 0);
+}
+
 int main(void) {
     test_hal_rotate_corners_and_pitch();
     test_proc_stat_and_cpu_percent();
@@ -1754,6 +1868,7 @@ int main(void) {
     test_v5_srs_sm2_and_v21_prefs();
     test_v6_security_and_edge_cases();
     test_v7_ipc_storage_and_parsers();
+    test_v8_hardening_and_lifecycle();
     printf("ALL CORE UNIT TESTS PASSED\n");
     return 0;
 }

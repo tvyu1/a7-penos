@@ -3,6 +3,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -158,11 +159,24 @@ void a7_files_format_mode(mode_t mode, char out[12]) {
     out[10] = '\0';
 }
 
+static bool files_path_has_dotdot(const char *path) {
+    const char *p = path;
+    while (*p != '\0') {
+        while (*p == '/') p++;
+        const char *seg = p;
+        while (*p != '\0' && *p != '/') p++;
+        if ((size_t)(p - seg) == 2u && seg[0] == '.' && seg[1] == '.') {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool a7_files_is_deletable_path(const char *path) {
     if (!path || path[0] != '/') {
         return false;
     }
-    if (strstr(path, "..") != NULL) {
+    if (files_path_has_dotdot(path)) {
         return false;
     }
     /* Restrict in-UI deletion/modification strictly to safe writable user directories */
@@ -179,7 +193,7 @@ bool a7_files_is_deletable_path(const char *path) {
 }
 
 bool a7_files_is_writable_dir(const char *dir_path) {
-    if (!dir_path || dir_path[0] != '/' || strstr(dir_path, "..") != NULL) {
+    if (!dir_path || dir_path[0] != '/' || files_path_has_dotdot(dir_path)) {
         return false;
     }
     if (strcmp(dir_path, "/userdisk") == 0 || strncmp(dir_path, "/userdisk/", 10) == 0) {
@@ -708,7 +722,8 @@ bool a7_files_load_pnm_thumb(const char *path,
     int sw = atoi(w_tok);
     int sh = atoi(h_tok);
     int maxv = atoi(max_tok);
-    if (sw <= 0 || sh <= 0 || sw > 2048 || sh > 2048 || maxv <= 0 || maxv > 255) {
+    if (sw <= 0 || sh <= 0 || sw > 2048 || sh > 2048 ||
+        (uint64_t)sw * (uint64_t)sh > 2000000ULL || maxv <= 0 || maxv > 255) {
         fclose(fp);
         return false;
     }
@@ -757,10 +772,15 @@ static bool load_bmp_thumb(const char *path,
     int32_t h_raw = (int32_t)bmp_le32(hdr + 22);
     uint16_t bpp_bits = bmp_le16(hdr + 28);
     uint32_t comp = bmp_le32(hdr + 30);
+    if (h_raw == 0 || h_raw == INT32_MIN || data_off < 54u || data_off > 0x10000000u) {
+        fclose(fp);
+        return false;
+    }
     bool bottom_up = (h_raw > 0);
     int32_t h = bottom_up ? h_raw : -h_raw;
 
     if (w <= 0 || h <= 0 || w > 2048 || h > 2048 ||
+        (uint64_t)w * (uint64_t)h > 2000000ULL ||
         (bpp_bits != 24 && bpp_bits != 32) || comp != 0) {
         fclose(fp);
         return false;

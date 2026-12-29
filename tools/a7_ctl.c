@@ -46,6 +46,11 @@ static int connect_ipc(const char *sock_path, bool streaming) {
     struct sockaddr_un addr;
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
+    if (strlen(sock_path) >= sizeof(addr.sun_path)) {
+        fprintf(stderr, "a7-ctl: socket path too long: %s\n", sock_path);
+        close(fd);
+        return -1;
+    }
     snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock_path);
 
     if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
@@ -68,10 +73,20 @@ static int send_and_print(const char *sock_path, const char *json_line, bool wat
         close(fd);
         return 1;
     }
-    if (write(fd, out, (size_t)n) != (ssize_t)n) {
-        perror("write");
-        close(fd);
-        return 1;
+    size_t sent = 0;
+    while (sent < (size_t)n) {
+        ssize_t w = write(fd, out + sent, (size_t)n - sent);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            perror("write");
+            close(fd);
+            return 1;
+        }
+        if (w == 0) {
+            close(fd);
+            return 1;
+        }
+        sent += (size_t)w;
     }
 
     FILE *fp = fdopen(fd, "r");
@@ -223,6 +238,10 @@ int main(int argc, char **argv) {
         snprintf(req, sizeof(req), "{\"cmd\":\"events.subscribe\"}");
         watch = true;
     } else if (strcmp(cmd, "raw") == 0 && argc >= 3) {
+        if (strlen(argv[2]) >= sizeof(req)) {
+            fprintf(stderr, "a7-ctl: raw JSON request too long (max %zu bytes)\n", sizeof(req) - 1u);
+            return 2;
+        }
         snprintf(req, sizeof(req), "%s", argv[2]);
     } else {
         print_usage();

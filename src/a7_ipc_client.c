@@ -35,6 +35,10 @@ bool a7_ipc_call(const char *req_json,
     struct sockaddr_un addr;
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
+    if (strlen(sock) >= sizeof(addr.sun_path)) {
+        close(fd);
+        return false;
+    }
     snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock);
 
     if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
@@ -48,9 +52,19 @@ bool a7_ipc_call(const char *req_json,
         close(fd);
         return false;
     }
-    if (write(fd, out, (size_t)n) != (ssize_t)n) {
-        close(fd);
-        return false;
+    size_t sent = 0;
+    while (sent < (size_t)n) {
+        ssize_t w = write(fd, out + sent, (size_t)n - sent);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            return false;
+        }
+        if (w == 0) {
+            close(fd);
+            return false;
+        }
+        sent += (size_t)w;
     }
 
     if (!resp_buf || resp_sz <= 1) {
