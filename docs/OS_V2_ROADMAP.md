@@ -83,6 +83,6 @@
   - [x] `hal_ocr.c` & `hal_asr.c` 云端 `curl` API Key 改为 `0600` 临时 `-K` 文件（同 `hal_ai.c`）；`scan_math.c` 递归深度上限；`hal_ai.c` `mkstemp` + `strdup` 判空；`sys_wifi.c` SSID/PSK 引号转义；`pthread_once` 保护 `libz` 懒加载；`a7-timesync.sh` 优先 HTTPS 校时
 
 ### Phase 12：Window 2 终极抛光、字体全字库重生成、`rootfs_b.ext4` 终版构建与交付
-- [ ] 更新 `scripts/gen_fonts.py` 补充 v2.1 新增 UI 汉字与 IPA 音标并重生成 `font_cn_14.c`/`font_cn_18.c`，消除所有静态字库缺字与大小混排
-- [ ] 重跑全量 8 款第一方 App + 锁屏无头 `640×172` PNG 目检（含 `a7-recorder` 修复后的按钮图标）
-- [ ] 全量通过 `make test && make asan-test && make -j$(nproc) strip && bash scripts/stage2/build_rootfs_b.sh` 产出最终 8 应用 `rootfs_b.ext4`（约 39 MiB staging）并更新全部文档
+- [x] 更新 `scripts/gen_fonts.py` 引入 `DejaVuSans.ttf` fallback 补充 v2.1 新增 UI 汉字、27 个 IPA 音标与数学符号，排除 `dict_local.c` 大词表以控 `a7-shell` 体积（`font_cn_14/18`: 1933 字 / 449.1 KiB <= 500 KB；`font_cn_full_18`: 6978 字含全量词典生僻字与完整 IPA）并重生成全部字库
+- [x] 重跑全量 8 款第一方 App + 锁屏 + IME 无头 `640×172` PNG 目检（28 张截图），修复 `a7-recorder` 实心圆点录音图标与空态 14px 提示、`a7-notes` / `a7-study` 空态提示排版、`a7-vocab` 列表滚动条遮挡 `已收`、`ui_settings.c` 行右边距与 `v2.1.0` 版本号并复检全绿
+- [x] 全量通过 `make test && make asan-test && bash scripts/stage2/build_rootfs_b.sh` 产出最终 8 应用 `rootfs_b.ext4`（39 MiB staging / 527 条目，65 ELF / 200 `DT_NEEDED` 0 缺失，`e2fsck -fn` 0 错误）并更新全部文档

@@ -95,11 +95,14 @@ bool sys_hw_is_stage2(void) { return true; }
 
 size_t app_runner_scan_all(a7_app_manifest_t *out, size_t cap) {
     static const struct { const char *id, *name, *ver, *icon; uint32_t col; } k_apps[] = {
-        {"a7-study",  "AI扫题学习", "2.0.0", "ai",    0x5E5CE6u},
-        {"a7-notes",  "错题与笔记", "2.0.0", "note",  0xFF9F0Au},
-        {"a7-calc",   "科学计算器", "2.0.0", "calc",  0x3482FFu},
-        {"a7-clock",  "专注时钟",   "2.0.0", "clock", 0x30D158u},
-        {"a7-reader", "离线阅读",   "2.0.0", "book",  0x0A84FFu},
+        {"a7-study",        "AI扫题学习", "2.1.0", "ai",    0x5E5CE6u},
+        {"a7-vocab",        "单词记忆",   "2.1.0", "vocab", 0x30D158u},
+        {"a7-notes",        "错题与笔记", "2.1.0", "note",  0xFF9F0Au},
+        {"a7-calc",         "科学计算器", "2.1.0", "calc",  0x3482FFu},
+        {"a7-clock",        "专注时钟",   "2.1.0", "clock", 0x30D158u},
+        {"a7-reader",       "离线阅读",   "2.1.0", "book",  0x0A84FFu},
+        {"a7-recorder",     "录音笔记",   "2.1.0", "mic",   0xFF453Au},
+        {"demo-scan-voice", "扫词语音",   "2.1.0", "scan",  0x64D2FFu},
     };
     size_t n = sizeof(k_apps) / sizeof(k_apps[0]);
     if (n > cap) n = cap;

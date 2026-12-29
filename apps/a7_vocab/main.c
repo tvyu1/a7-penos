@@ -1148,6 +1148,7 @@ static void build_tab_search(vocab_ctx_t *v, lv_obj_t *body) {
                           LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_add_flag(v->search_list, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_scroll_dir(v->search_list, LV_DIR_VER);
+    lv_obj_set_scrollbar_mode(v->search_list, LV_SCROLLBAR_MODE_OFF);
 
     /* Right Full Meaning & 1-Tap Add Card: 372x100 */
     lv_obj_t *dcard = lv_obj_create(split);

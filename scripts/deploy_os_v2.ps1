@@ -1,9 +1,9 @@
 <#
 .SYNOPSIS
-    A7-PenOS v2.0 Safe Incremental ADB Deployer (Slot B Only)
+    A7-PenOS v2.1 Safe Incremental ADB Deployer (Slot B Only)
 
 .DESCRIPTION
-    Deploys freshly compiled ARMv7 binaries, OS services, and all 6 first-party
+    Deploys freshly compiled ARMv7 binaries, OS services, and all 8 first-party
     native LVGL apps to a connected Youdao Dictionary Pen A7 running Slot B.
     - Strictly refuses to write if the pen is booted on Stock Slot A.
     - Safely pauses a7-watchdog.sh via /tmp/a7os.pause before replacing binaries.
@@ -51,7 +51,7 @@ Write-Host "[3/5] Pausing watchdog and stopping a7-shell cleanly..." -Foreground
 Invoke-Adb @("shell", "touch /tmp/a7os.pause && killall a7-shell 2>/dev/null || true; sleep 1") | Out-Null
 
 try {
-    Write-Host "[4/5] Deploying OS binaries, services, and 6 first-party apps..." -ForegroundColor Cyan
+    Write-Host "[4/5] Deploying OS binaries, services, and 8 first-party apps..." -ForegroundColor Cyan
     $binList = @("a7-shell", "a7-ctl", "a7-doctor", "a7-ocr", "a7-asr", "a7-ai")
     foreach ($b in $binList) {
         $local = Join-Path $ArmDir $b
@@ -106,4 +106,4 @@ finally {
 
 Write-Host "`nRunning live /usr/bin/a7-doctor health check:" -ForegroundColor Cyan
 & adb -s $Serial shell "/usr/bin/a7-doctor"
-Write-Host "`nA7-PenOS v2.0 deploy completed!" -ForegroundColor Green
+Write-Host "`nA7-PenOS v2.1 deploy completed!" -ForegroundColor Green

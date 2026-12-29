@@ -30,6 +30,9 @@ SYMBOLS_AND_PUNCT = (
     "°·—…×✓✕←→↑↓•"
     "，。：；？！（）【】"
     "、℃《》“”‘’～"
+    # IPA phonetic symbols (for offline dict & vocab cards) + core math symbols
+    "ˈˌːæəɪʊɒʌɜɔʃʒθðŋɡɚɝ"
+    "∀∃∇∉∓∗⊂⊃⊆⊇✖"
 )
 
 # Full A7-PenOS UI lexicon (status bar, home cards, SysMon, Wi-Fi, Quick Controls,
@@ -145,9 +148,16 @@ def read_ttf_cmap(ttf_path: Path) -> Set[int]:
     return cps
 
 
-def build_charset(ttf_cps: Set[int], gb2312_hi_end: int = 0xBC, repo_root: Path | None = None) -> List[int]:
+def build_charset(
+    ttf_cps: Set[int],
+    gb2312_hi_end: int = 0xBC,
+    repo_root: Path | None = None,
+    fallback_cps: Set[int] | None = None,
+    exclude_names: Set[str] | None = None,
+) -> List[int]:
     """Build sorted, deduplicated list of Unicode codepoints to include."""
     chars: Set[int] = set()
+    avail_cps = ttf_cps | (fallback_cps or set())
 
     # 1. Printable ASCII 0x20..0x7E
     for cp in range(0x20, 0x7F):
@@ -156,13 +166,13 @@ def build_charset(ttf_cps: Set[int], gb2312_hi_end: int = 0xBC, repo_root: Path 
     # 2. Symbols and Chinese punctuation
     for ch in SYMBOLS_AND_PUNCT:
         cp = ord(ch)
-        if cp in ttf_cps or cp in SYNTHESIZED_CODEPOINTS:
+        if cp in avail_cps or cp in SYNTHESIZED_CODEPOINTS:
             chars.add(cp)
 
     # 3. A7-PenOS UI lexicon + high-frequency Simplified Chinese
     for ch in UI_LEXICON:
         cp = ord(ch)
-        if cp in ttf_cps:
+        if cp in avail_cps:
             chars.add(cp)
 
     # 3b. Auto-scan all C/H source files in src/, tools/, apps/, and include/ so zero UI glyphs are ever missing
@@ -174,13 +184,15 @@ def build_charset(ttf_cps: Set[int], gb2312_hi_end: int = 0xBC, repo_root: Path 
             for p in base.rglob("*"):
                 if p.suffix not in (".c", ".h", ".cpp", ".json") or "fonts" in p.parts:
                     continue
+                if exclude_names and p.name in exclude_names:
+                    continue
                 try:
                     txt = p.read_text(encoding="utf-8", errors="ignore")
                 except OSError:
                     continue
                 for ch in txt:
                     cp = ord(ch)
-                    if cp > 0x7E and (cp in ttf_cps or cp in SYNTHESIZED_CODEPOINTS):
+                    if cp > 0x7E and (cp in avail_cps or cp in SYNTHESIZED_CODEPOINTS):
                         chars.add(cp)
 
     # 4. GB2312 Level-1 rows 0xB0..gb2312_hi_end
@@ -307,7 +319,12 @@ def pack_4bpp(grid: List[List[int]]) -> bytes:
 
 
 def rasterize_glyph(
-    font: ImageFont.FreeTypeFont, cp: int, size_px: int, ttf_cps: Set[int]
+    font: ImageFont.FreeTypeFont,
+    cp: int,
+    size_px: int,
+    ttf_cps: Set[int],
+    fb_font: ImageFont.FreeTypeFont | None = None,
+    fb_cps: Set[int] | None = None,
 ) -> Tuple[int, int, int, int, int, bytes]:
     """Rasterize one codepoint -> (adv_w_fp, box_w, box_h, ofs_x, ofs_y, packed_bytes)."""
     if cp in SYNTHESIZED_CODEPOINTS and cp not in ttf_cps:
@@ -317,11 +334,15 @@ def rasterize_glyph(
             return adv_w_fp, 0, 0, 0, 0, b""
         return adv_w_fp, len(grid[0]), len(grid), ofs_x, ofs_y, pack_4bpp(grid)
 
+    use_font = font
+    if cp not in ttf_cps and fb_font is not None and fb_cps is not None and cp in fb_cps:
+        use_font = fb_font
+
     ch = chr(cp)
-    adv_px = font.getlength(ch)
+    adv_px = use_font.getlength(ch)
     adv_w_fp = int(round(adv_px * 16.0))
 
-    mask, offset = font.getmask2(ch, mode="L", anchor="ls")
+    mask, offset = use_font.getmask2(ch, mode="L", anchor="ls")
     mw, mh = mask.size
     if mw == 0 or mh == 0:
         return adv_w_fp, 0, 0, 0, 0, b""
@@ -497,12 +518,15 @@ def generate_font_c(
     symbol_name: str,
     fallback_name: str,
     out_path: Path,
+    fb_ttf_path: Path | None = None,
+    fb_cps: Set[int] | None = None,
 ) -> Tuple[int, int, int, int]:
     """Generate one LVGL v9.2.2 C font file.
 
     Returns (glyph_count, bitmap_bytes_len, line_height, base_line).
     """
     font = ImageFont.truetype(str(ttf_path), size_px)
+    fb_font = ImageFont.truetype(str(fb_ttf_path), size_px) if (fb_ttf_path and fb_ttf_path.is_file()) else None
     ascent_m, descent_m = font.getmetrics()
 
     # Match Montserrat baseline alignment cleanly while ensuring all glyphs fit
@@ -516,7 +540,7 @@ def generate_font_c(
 
     for cp in codepoints:
         adv_w_fp, box_w, box_h, ofs_x, ofs_y, packed = rasterize_glyph(
-            font, cp, size_px, ttf_cps
+            font, cp, size_px, ttf_cps, fb_font=fb_font, fb_cps=fb_cps
         )
         bm_idx = len(bitmap_buf)
         bitmap_buf.extend(packed)
@@ -672,6 +696,12 @@ def main() -> int:
         action="store_true",
         help="Also generate src/fonts/font_cn_full_18.c with full GB2312 (6763 CJK) for App SDK OCR/ASR display",
     )
+    parser.add_argument(
+        "--fallback-ttf",
+        type=Path,
+        default=Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+        help="Optional fallback TTF for IPA phonetic and math glyphs missing from primary TTF",
+    )
     args = parser.parse_args()
 
     if not args.ttf.is_file():
@@ -679,7 +709,19 @@ def main() -> int:
         return 1
 
     ttf_cps = read_ttf_cmap(args.ttf)
-    codepoints = build_charset(ttf_cps, gb2312_hi_end=args.gb2312_hi_end, repo_root=repo_root)
+    fb_path: Path | None = args.fallback_ttf if (args.fallback_ttf and args.fallback_ttf.is_file()) else None
+    fb_cps: Set[int] = read_ttf_cmap(fb_path) if fb_path else set()
+    if fb_path:
+        print(f"Fallback TTF loaded: {fb_path} ({len(fb_cps)} codepoints)")
+    # Lean shell subset excludes dict_local.c bulk definitions (still gets full IPA via SYMBOLS_AND_PUNCT);
+    # font_cn_full_18.c scans everything including dict_local.c for complete App OCR/dict rendering.
+    codepoints = build_charset(
+        ttf_cps,
+        gb2312_hi_end=args.gb2312_hi_end,
+        repo_root=repo_root,
+        fallback_cps=fb_cps,
+        exclude_names={"dict_local.c"},
+    )
     print(f"Charset built: {len(codepoints)} unique codepoints (TTF has {len(ttf_cps)} total)")
 
     specs = [
@@ -690,7 +732,8 @@ def main() -> int:
     total_est = 0
     for size_px, sym, fallback, out_path in specs:
         n_glyphs, bm_len, lh, bl = generate_font_c(
-            args.ttf, ttf_cps, codepoints, size_px, sym, fallback, out_path
+            args.ttf, ttf_cps, codepoints, size_px, sym, fallback, out_path,
+            fb_ttf_path=fb_path, fb_cps=fb_cps
         )
         est_rodata = bm_len + (n_glyphs + 1) * 8 + n_glyphs * 2 + 128
         total_est += est_rodata
@@ -706,10 +749,13 @@ def main() -> int:
         return 1
 
     if args.with_full_ocr_18:
-        full_cps = build_charset(ttf_cps, gb2312_hi_end=0xF7, repo_root=repo_root)
+        full_cps = build_charset(
+            ttf_cps, gb2312_hi_end=0xF7, repo_root=repo_root, fallback_cps=fb_cps
+        )
         full_path = args.out_dir / "font_cn_full_18.c"
         n_g, bm_l, lh, bl = generate_font_c(
-            args.ttf, ttf_cps, full_cps, 18, "a7_font_cn_full_18", "lv_font_montserrat_18", full_path
+            args.ttf, ttf_cps, full_cps, 18, "a7_font_cn_full_18", "lv_font_montserrat_18", full_path,
+            fb_ttf_path=fb_path, fb_cps=fb_cps
         )
         est_full = bm_l + (n_g + 1) * 8 + n_g * 2 + 128
         print(

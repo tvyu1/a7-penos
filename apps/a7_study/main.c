@@ -398,10 +398,13 @@ static void apply_scanned_text(study_ctx_t *s, const char *text) {
                      s->dict_entry.pos, s->dict_entry.meaning,
                      s->dict_entry.example[0] ? s->dict_entry.example : "(离线词库命中)");
         }
+        lv_obj_set_style_text_font(s->scan_res_lbl, &a7_font_cn_full_18, 0);
         lv_label_set_text(s->scan_res_lbl, card);
     } else if (s->current_text[0]) {
+        lv_obj_set_style_text_font(s->scan_res_lbl, &a7_font_cn_full_18, 0);
         lv_label_set_text(s->scan_res_lbl, s->current_text);
     } else {
+        lv_obj_set_style_text_font(s->scan_res_lbl, UI_FONT_14, 0);
         lv_label_set_text(s->scan_res_lbl,
                           "压笔扫描题目、段落或英文单词\n"
                           "• 单词秒出离线释义  • 多行/十行/数学自动拼图\n"
@@ -514,16 +517,26 @@ static void *stroke_end_worker(void *arg) {
 
 static void *finalize_worker(void *arg) {
     study_ctx_t *s = (study_ctx_t *)arg;
-    a7_study_payload_t pl;
-    memset(&pl, 0, sizeof(pl));
-    (void)a7_scan_session_finalize(s->scan_sess, &pl);
+    a7_study_payload_t *pl = (a7_study_payload_t *)calloc(1, sizeof(*pl));
+    if (!pl) {
+        pthread_mutex_lock(&s->mu);
+        a7_study_payload_free(&s->pending_payload);
+        memset(&s->pending_payload, 0, sizeof(s->pending_payload));
+        snprintf(s->pending_payload.error, sizeof(s->pending_payload.error), "out of memory");
+        s->final_done = true;
+        s->ocr_busy = false;
+        pthread_mutex_unlock(&s->mu);
+        return NULL;
+    }
+    (void)a7_scan_session_finalize(s->scan_sess, pl);
 
     pthread_mutex_lock(&s->mu);
     a7_study_payload_free(&s->pending_payload);
-    s->pending_payload = pl;
+    s->pending_payload = *pl;
     s->final_done = true;
     s->ocr_busy = false;
     pthread_mutex_unlock(&s->mu);
+    free(pl);
     return NULL;
 }
 
@@ -924,13 +937,13 @@ static void save_current_to_notes(study_ctx_t *s) {
     if (s->has_dict_hit) {
         copy_str(saved.tag, sizeof(saved.tag), "生词");
         copy_str(saved.title, sizeof(saved.title), s->dict_entry.word);
-        snprintf(saved.front, sizeof(saved.front), "%s  %s",
+        snprintf(saved.front, sizeof(saved.front), "%.63s  %.47s",
                  s->dict_entry.word, s->dict_entry.phonetic);
         if (s->last_ai_answer[0]) {
-            snprintf(saved.back, sizeof(saved.back), "[%s] %.160s\n\n%.1800s",
+            snprintf(saved.back, sizeof(saved.back), "[%.15s] %.160s\n\n%.1800s",
                      s->dict_entry.pos, s->dict_entry.meaning, s->last_ai_answer);
         } else {
-            snprintf(saved.back, sizeof(saved.back), "[%s] %.160s\n例: %.160s",
+            snprintf(saved.back, sizeof(saved.back), "[%.15s] %.160s\n例: %.160s",
                      s->dict_entry.pos, s->dict_entry.meaning, s->dict_entry.example);
         }
         copy_str(saved.image_path, sizeof(saved.image_path), s->current_png_path);
@@ -1342,7 +1355,10 @@ static void on_clear_scan_click(lv_event_t *e) {
 
 static void on_ai_act_click(lv_event_t *e) {
     (void)e;
-    if (g_st.ai_busy) {
+    pthread_mutex_lock(&g_st.mu);
+    bool busy = g_st.ai_busy;
+    pthread_mutex_unlock(&g_st.mu);
+    if (busy) {
         g_st.ai_cancel_req = true;
         a7_app_toast(g_st.app, "正在中止 AI 输出...", 1000);
     } else {
@@ -1500,12 +1516,16 @@ static void on_app_tick(a7_app_t *app, uint64_t now_ms, void *ud) {
     s->stroke_done = false;
 
     bool final_done = s->final_done;
-    a7_study_payload_t fin_pl;
-    memset(&fin_pl, 0, sizeof(fin_pl));
+    a7_study_payload_t *fin_pl = NULL;
     if (final_done) {
-        fin_pl = s->pending_payload;
-        memset(&s->pending_payload, 0, sizeof(s->pending_payload));
-        s->final_done = false;
+        fin_pl = (a7_study_payload_t *)calloc(1, sizeof(*fin_pl));
+        if (fin_pl) {
+            *fin_pl = s->pending_payload;
+            memset(&s->pending_payload, 0, sizeof(s->pending_payload));
+            s->final_done = false;
+        } else {
+            final_done = false;
+        }
     }
 
     bool single_done = s->single_done;
@@ -1519,6 +1539,7 @@ static void on_app_tick(a7_app_t *app, uint64_t now_ms, void *ud) {
     uint32_t ai_elapsed = s->ai_elapsed_ms;
     uint32_t ai_first = s->ai_first_ms;
     int ai_tokens = s->ai_total_tokens;
+    size_t ai_stream_len = s->ai_stream_len;
     char ai_model[96];
     char ai_err[256];
     copy_str(ai_model, sizeof(ai_model), s->ai_model_used);
@@ -1555,19 +1576,19 @@ static void on_app_tick(a7_app_t *app, uint64_t now_ms, void *ud) {
         }
     }
 
-    if (final_done) {
+    if (final_done && fin_pl) {
         a7_study_payload_free(&s->last_payload);
-        s->last_payload = fin_pl;
-        s->has_payload = fin_pl.ok;
-        if (fin_pl.ok) {
-            copy_str(s->current_bundle_path, sizeof(s->current_bundle_path), fin_pl.bundle_json_path);
-            copy_str(s->current_png_path, sizeof(s->current_png_path), fin_pl.image_png_path);
-            const char *txt = fin_pl.formatted_text[0] ? fin_pl.formatted_text : fin_pl.plain_text;
+        s->last_payload = *fin_pl;
+        s->has_payload = fin_pl->ok;
+        if (fin_pl->ok) {
+            copy_str(s->current_bundle_path, sizeof(s->current_bundle_path), fin_pl->bundle_json_path);
+            copy_str(s->current_png_path, sizeof(s->current_png_path), fin_pl->image_png_path);
+            const char *txt = fin_pl->formatted_text[0] ? fin_pl->formatted_text : fin_pl->plain_text;
             apply_scanned_text(s, txt);
-            if (fin_pl.stitched_img.data) {
-                a7_scan_gray_to_rgb565_fit(fin_pl.stitched_img.data,
-                                           fin_pl.stitched_img.w,
-                                           fin_pl.stitched_img.h,
+            if (fin_pl->stitched_img.data) {
+                a7_scan_gray_to_rgb565_fit(fin_pl->stitched_img.data,
+                                           fin_pl->stitched_img.w,
+                                           fin_pl->stitched_img.h,
                                            s->thumb_buf, STUDY_THUMB_W, STUDY_THUMB_H, 0x1082u);
                 s->showing_stitched = true;
                 lv_obj_add_flag(s->scan_hint, LV_OBJ_FLAG_HIDDEN);
@@ -1578,6 +1599,7 @@ static void on_app_tick(a7_app_t *app, uint64_t now_ms, void *ud) {
         } else {
             set_scan_pill(s, "合成失败", UI_COL_RED);
         }
+        free(fin_pl);
         sync_scan_controls(s);
         update_status_badge(s);
         pthread_mutex_lock(&s->mu);
@@ -1635,7 +1657,7 @@ static void on_app_tick(a7_app_t *app, uint64_t now_ms, void *ud) {
                      ai_model, (unsigned)ai_first, ai_elapsed / 1000.0, ai_tokens);
         } else {
             snprintf(meta, sizeof(meta), "请求失败: %.150s", ai_err[0] ? ai_err : "网络/配置错误");
-            if (s->ai_stream_len == 0) {
+            if (ai_stream_len == 0) {
                 char msg[384];
                 snprintf(msg, sizeof(msg),
                          "AI 请求失败：%.180s\n\n请检查 Wi-Fi 与 /userdata/a7os/ai.conf 配置，或在「历史」页点击「测试AI连通」。",

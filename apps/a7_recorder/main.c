@@ -491,8 +491,11 @@ static void update_rms_ui(rec_ctx_t *r, int pct, bool animate) {
 }
 
 static void sync_record_tab_ui(rec_ctx_t *r) {
-    bool playing = is_play_busy(r);
-    bool asr_run = is_asr_busy(r);
+    pthread_mutex_lock(&r->mu);
+    bool playing = r->play_busy;
+    bool asr_run = r->asr_busy;
+    bool asr_tab0 = r->asr_from_tab0;
+    pthread_mutex_unlock(&r->mu);
     bool has_latest = (r->latest_wav_path[0] != '\0');
 
     if (r->rec_dot) {
@@ -517,7 +520,7 @@ static void sync_record_tab_ui(rec_ctx_t *r) {
     }
 
     if (r->rec_prev_lbl) {
-        if (asr_run && r->asr_from_tab0) {
+        if (asr_run && asr_tab0) {
             lv_label_set_text(r->rec_prev_lbl, "正在语音转文字，完成后自动存入笔记...");
             lv_obj_set_style_text_font(r->rec_prev_lbl, UI_FONT_14, 0);
             lv_obj_set_style_text_color(r->rec_prev_lbl, UI_COLOR(UI_COL_BLUE), 0);
@@ -546,7 +549,7 @@ static void sync_record_tab_ui(rec_ctx_t *r) {
             lv_label_set_text(r->lbl_rec, LV_SYMBOL_STOP " 停止保存");
         } else {
             lv_obj_set_style_bg_color(r->btn_rec, UI_COLOR(UI_COL_RED), 0);
-            lv_label_set_text(r->lbl_rec, LV_SYMBOL_AUDIO " 开始录音");
+            lv_label_set_text(r->lbl_rec, "● 开始录音");
         }
     }
 
@@ -638,7 +641,9 @@ static void sync_all_ui(rec_ctx_t *r) {
 /* ---------------- Playback & ASR Background Workers ---------------- */
 
 static void stop_playback(rec_ctx_t *r, bool wait_finish) {
+    pthread_mutex_lock(&r->mu);
     r->play_cancel = true;
+    pthread_mutex_unlock(&r->mu);
     if (!wait_finish) return;
     for (int i = 0; i < 45; i++) {
         if (!is_play_busy(r)) break;
@@ -969,6 +974,7 @@ static void refresh_detail_ui(rec_ctx_t *r) {
         if (r->det_name_lbl) lv_label_set_text(r->det_name_lbl, "未选择录音");
         if (r->det_meta_lbl) lv_label_set_text(r->det_meta_lbl, "");
         if (r->det_text_lbl) {
+            lv_obj_set_style_text_font(r->det_text_lbl, UI_FONT_14, 0);
             lv_label_set_text(r->det_text_lbl,
                               "录音文件保存在 /userdisk/a7os/recordings\n"
                               "支持一键语音转文字并自动归档至「笔记」。");
@@ -994,9 +1000,11 @@ static void refresh_detail_ui(rec_ctx_t *r) {
     if (r->det_text_lbl) {
         static char txt_buf[REC_TXT_PREVIEW_MAX];
         if (load_sidecar_txt(e->path, txt_buf, sizeof(txt_buf))) {
+            lv_obj_set_style_text_font(r->det_text_lbl, &a7_font_cn_full_18, 0);
             lv_label_set_text(r->det_text_lbl, txt_buf);
             lv_obj_set_style_text_color(r->det_text_lbl, UI_COLOR(UI_COL_TEXT), 0);
         } else {
+            lv_obj_set_style_text_font(r->det_text_lbl, UI_FONT_14, 0);
             lv_label_set_text(r->det_text_lbl,
                               "尚未转文字，点击下方「转文字」即可识别并自动存入笔记。");
             lv_obj_set_style_text_color(r->det_text_lbl, UI_COLOR(UI_COL_MUTED), 0);

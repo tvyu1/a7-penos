@@ -40,7 +40,7 @@
 #define NOTES_MAX_REC_MS     15000u
 #define NOTES_PTT_HOLD_MS    300u
 #define NOTES_MAX_SCAN_FRM   400u
-#define NOTES_MAX_IMG_BYTES  (8u * 1024u * 1024u)
+#define NOTES_MAX_IMG_BYTES  (4u * 1024u * 1024u)
 
 typedef enum {
     FILTER_ALL = 0,
@@ -314,11 +314,12 @@ static bool load_image_file_to_rgb565(const char *path,
             uint32_t ihdr_h = ((uint32_t)raw[20] << 24) | ((uint32_t)raw[21] << 16) |
                               ((uint32_t)raw[22] << 8)  | (uint32_t)raw[23];
             if (ihdr_w > 0u && ihdr_h > 0u && ihdr_w <= 4800u && ihdr_h <= 4096u &&
-                (uint64_t)ihdr_w * (uint64_t)ihdr_h <= 4000000ULL) {
+                (uint64_t)ihdr_w * (uint64_t)ihdr_h <= 2000000ULL) {
                 lv_draw_buf_t *dbuf = NULL;
                 unsigned pw = 0, ph = 0;
                 unsigned err = lodepng_decode32((unsigned char **)&dbuf, &pw, &ph, raw, got);
-                if (err == 0 && dbuf && pw > 0 && ph > 0 && pw <= 4800u && ph <= 4096u) {
+                if (err == 0 && dbuf && pw > 0 && ph > 0 && pw <= 4800u && ph <= 4096u &&
+                    (uint64_t)pw * (uint64_t)ph <= 2000000ULL) {
                     size_t npx = (size_t)pw * (size_t)ph;
                     uint8_t *gray = (uint8_t *)malloc(npx);
                     if (gray) {
@@ -449,6 +450,7 @@ static void refresh_detail_view(notes_ctx_t *c) {
         lv_label_set_text(c->detail_tag_lbl, "空");
         lv_label_set_text(c->detail_title_lbl, "错题与笔记");
         lv_label_set_text(c->detail_badge_lbl, "");
+        lv_obj_set_style_text_font(c->detail_body_lbl, UI_FONT_14, 0);
         lv_label_set_text(c->detail_body_lbl,
                           "按压笔头随时扫录新笔记，或点击下方“语音记”口述录入。\n"
                           "在搜题应用中收藏的错题也会自动出现在这里。");
@@ -489,6 +491,7 @@ static void refresh_detail_view(notes_ctx_t *c) {
         snprintf(body_buf, sizeof(body_buf), "%s",
                  n->front[0] ? n->front : "(无内容)");
     }
+    lv_obj_set_style_text_font(c->detail_body_lbl, &a7_font_cn_full_18, 0);
     lv_label_set_text(c->detail_body_lbl, body_buf);
     lv_obj_set_style_text_color(c->detail_body_lbl, UI_COLOR(UI_COL_TEXT), 0);
     lv_obj_scroll_to_y(c->detail_scroll, 0, LV_ANIM_OFF);
@@ -688,20 +691,30 @@ static void *scan_finish_worker(void *arg) {
     memset(&sum, 0, sizeof(sum));
     bool ok = a7_scan_session_end_stroke(c->scan_sess, a7_app_now_ms(), &sum);
 
-    a7_study_payload_t pl;
-    memset(&pl, 0, sizeof(pl));
+    a7_study_payload_t *pl = (a7_study_payload_t *)calloc(1, sizeof(*pl));
+    if (!pl) {
+        pthread_mutex_lock(&c->mu);
+        a7_study_payload_free(&c->pending_payload);
+        memset(&c->pending_payload, 0, sizeof(c->pending_payload));
+        snprintf(c->pending_payload.error, sizeof(c->pending_payload.error), "out of memory");
+        c->ocr_busy = false;
+        c->scan_done = true;
+        pthread_mutex_unlock(&c->mu);
+        return NULL;
+    }
     if (ok) {
-        (void)a7_scan_session_finalize(c->scan_sess, &pl);
+        (void)a7_scan_session_finalize(c->scan_sess, pl);
     } else {
-        snprintf(pl.error, sizeof(pl.error), "本次扫描帧数不足");
+        snprintf(pl->error, sizeof(pl->error), "本次扫描帧数不足");
     }
 
     pthread_mutex_lock(&c->mu);
     a7_study_payload_free(&c->pending_payload);
-    c->pending_payload = pl;
+    c->pending_payload = *pl;
     c->ocr_busy = false;
     c->scan_done = true;
     pthread_mutex_unlock(&c->mu);
+    free(pl);
     return NULL;
 }
 
@@ -1054,26 +1067,29 @@ static void on_app_tick(a7_app_t *app, uint64_t now_ms, void *ud) {
 
     /* Poll pen-tip scan OCR completion */
     bool got_scan = false;
-    a7_study_payload_t pl;
-    memset(&pl, 0, sizeof(pl));
+    a7_study_payload_t *pl = NULL;
     pthread_mutex_lock(&c->mu);
     if (c->scan_done) {
-        pl = c->pending_payload;
-        memset(&c->pending_payload, 0, sizeof(c->pending_payload));
-        c->scan_done = false;
-        got_scan = true;
+        pl = (a7_study_payload_t *)calloc(1, sizeof(*pl));
+        if (pl) {
+            *pl = c->pending_payload;
+            memset(&c->pending_payload, 0, sizeof(c->pending_payload));
+            c->scan_done = false;
+            got_scan = true;
+        }
     }
     pthread_mutex_unlock(&c->mu);
 
-    if (got_scan) {
-        if (pl.ok && (pl.formatted_text[0] != '\0' || pl.image_png_path[0] != '\0')) {
-            const char *txt = pl.formatted_text[0] ? pl.formatted_text : pl.plain_text;
-            save_new_captured_note(c, txt, pl.image_png_path, "已扫录新笔记");
+    if (got_scan && pl) {
+        if (pl->ok && (pl->formatted_text[0] != '\0' || pl->image_png_path[0] != '\0')) {
+            const char *txt = pl->formatted_text[0] ? pl->formatted_text : pl->plain_text;
+            save_new_captured_note(c, txt, pl->image_png_path, "已扫录新笔记");
         } else {
-            a7_app_toast(c->app, pl.error[0] ? pl.error : "未识别到文字，请重试", 1500);
+            a7_app_toast(c->app, pl->error[0] ? pl->error : "未识别到文字，请重试", 1500);
             update_status_badge(c);
         }
-        a7_study_payload_free(&pl);
+        a7_study_payload_free(pl);
+        free(pl);
     }
 
     /* Poll ASR voice dictation completion */
