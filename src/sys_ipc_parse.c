@@ -107,14 +107,21 @@ static bool parse_jstr(const char **pp, char *out, size_t out_sz) {
                     return false;
                 }
                 p += 4;
-                if (cp >= 0xD800u && cp <= 0xDBFFu && p[0] == '\\' && p[1] == 'u') {
-                    unsigned int lo = 0;
-                    if (ipc_parse_hex4(p + 2, &lo) && lo >= 0xDC00u && lo <= 0xDFFFu) {
-                        cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
-                        p += 6;
+                if (cp >= 0xD800u && cp <= 0xDBFFu) {
+                    if (p[0] == '\\' && p[1] == 'u') {
+                        unsigned int lo = 0;
+                        if (ipc_parse_hex4(p + 2, &lo) && lo >= 0xDC00u && lo <= 0xDFFFu) {
+                            cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
+                            p += 6;
+                            ipc_append_utf8(cp, out, out_sz, &pos);
+                        }
                     }
+                    /* Ignore lone high surrogate */
+                } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
+                    /* Ignore lone low surrogate */
+                } else {
+                    ipc_append_utf8(cp, out, out_sz, &pos);
                 }
-                ipc_append_utf8(cp, out, out_sz, &pos);
                 continue;
             }
             default:   ch = esc;  break;

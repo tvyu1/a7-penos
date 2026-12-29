@@ -37,7 +37,7 @@ make test                                 # Host C11 core unit tests (calc, note
 make asan-test                            # ASan + LSan + UBSan memory safety regression suite
 make -j$(nproc) strip                     # Multi-core ARMv7-A NEON cross-build & strip
 make -j$(nproc) preview                   # Host headless LVGL 9.2.2 640x172 PNG visual verification (28 screenshots)
-bash scripts/stage2/build_rootfs_b.sh     # Offline Slot B rootfs_b.ext4 (39M staging, 65 ELF, 200 DT_NEEDED 0 missing, e2fsck -fn)
+bash scripts/stage2/build_rootfs_b.sh     # Offline Slot B rootfs_b.ext4 (39M staging, 73 ELF, 226 DT_NEEDED 0 missing, e2fsck -fn)
 ```
 
 Incremental ADB deploy (Slot B only, auto-pauses watchdog and runs `a7-doctor`):
