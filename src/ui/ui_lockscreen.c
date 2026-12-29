@@ -56,6 +56,9 @@ void ui_lockscreen_init(lv_obj_t *layer) {
 
     s_wifi_lbl = lv_label_create(hdr);
     lv_label_set_text(s_wifi_lbl, "Wi-Fi 未连接");
+    lv_obj_set_width(s_wifi_lbl, 260);
+    lv_label_set_long_mode(s_wifi_lbl, LV_LABEL_LONG_DOT);
+    lv_obj_set_style_text_align(s_wifi_lbl, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_font(s_wifi_lbl, UI_FONT_14, 0);
     lv_obj_set_style_text_color(s_wifi_lbl, UI_COLOR(UI_COL_MUTED), 0);
     lv_obj_align(s_wifi_lbl, LV_ALIGN_CENTER, 0, 0);
@@ -154,7 +157,7 @@ void ui_lockscreen_update(const a7_hw_state_t *hw, const a7_wifi_snapshot_t *wif
     if (wifi && s_wifi_lbl) {
         if (wifi->status.connected && wifi->status.ssid[0]) {
             lv_obj_set_style_text_color(s_wifi_lbl, UI_COLOR(UI_COL_GREEN), 0);
-            lv_label_set_text_fmt(s_wifi_lbl, LV_SYMBOL_WIFI " %.24s", wifi->status.ssid);
+            lv_label_set_text_fmt(s_wifi_lbl, LV_SYMBOL_WIFI " %s", wifi->status.ssid);
         } else {
             lv_obj_set_style_text_color(s_wifi_lbl, UI_COLOR(UI_COL_MUTED), 0);
             lv_label_set_text(s_wifi_lbl, "Wi-Fi 未连接");

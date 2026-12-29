@@ -336,6 +336,7 @@ a7_audio_rec_t *a7_audio_rec_start(const char *wav_path, int sample_rate) {
     memset(blank, 0, sizeof(blank));
     if (fwrite(blank, 1, sizeof(blank), fp) != sizeof(blank)) {
         fclose(fp);
+        (void)unlink(wav_path);
         close(fd);
         return NULL;
     }
@@ -343,6 +344,7 @@ a7_audio_rec_t *a7_audio_rec_start(const char *wav_path, int sample_rate) {
     a7_audio_rec_t *rec = (a7_audio_rec_t *)calloc(1, sizeof(*rec));
     if (!rec) {
         fclose(fp);
+        (void)unlink(wav_path);
         close(fd);
         return NULL;
     }
@@ -354,6 +356,7 @@ a7_audio_rec_t *a7_audio_rec_start(const char *wav_path, int sample_rate) {
         free(rec->mono_buf);
         free(rec);
         fclose(fp);
+        (void)unlink(wav_path);
         close(fd);
         return NULL;
     }
@@ -457,7 +460,8 @@ bool a7_audio_rec_stop(a7_audio_rec_t *rec, uint32_t *out_duration_ms) {
 
     bool ok = false;
     if (rec->fp) {
-        uint32_t data_bytes = (uint32_t)(rec->total_frames * 2u);
+        uint64_t bytes_u64 = (uint64_t)rec->total_frames * 2ULL;
+        uint32_t data_bytes = (bytes_u64 > 0xFFFFFFD0ULL) ? 0xFFFFFFD0u : (uint32_t)bytes_u64;
         write_wav_header(rec->fp, rec->rate, 1u, data_bytes);
         ok = (fclose(rec->fp) == 0) && (rec->total_frames > 0);
         rec->fp = NULL;

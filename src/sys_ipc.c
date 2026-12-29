@@ -102,6 +102,11 @@ a7_ipc_t *sys_ipc_init(const char *sock_path, a7_ipc_dispatch_fn fn, void *ud) {
 
     struct sockaddr_un addr;
     memset(&addr, 0, sizeof(addr));
+    if (strlen(path) >= sizeof(addr.sun_path)) {
+        a7_logf("IPC", "socket path too long: %s", path);
+        close(fd);
+        return NULL;
+    }
     addr.sun_family = AF_UNIX;
     snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", path);
 

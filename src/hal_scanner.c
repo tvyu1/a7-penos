@@ -4,6 +4,7 @@
 #include <fcntl.h>
 #include <linux/videodev2.h>
 #include <poll.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -466,18 +467,19 @@ static void unmap_buffers(a7_scanner_t *sc) {
     sc->streaming = false;
 }
 
-static void release_mcu_bridge_once(void) {
-    static bool s_mcu_released = false;
-    if (s_mcu_released) {
-        return;
-    }
+static pthread_once_t g_mcu_release_once = PTHREAD_ONCE_INIT;
+
+static void do_release_mcu_bridge(void) {
     int fd = open(A7_SCAN_MCU_BRIDGE_PATH, O_RDWR | O_CLOEXEC);
     if (fd >= 0) {
         (void)xioctl(fd, A7_MCU_IOC_NOTIFY_DONE, NULL);
         close(fd);
         usleep(120000); /* Give RISC-V MCU 120ms to release amp-shared i2c4 */
     }
-    s_mcu_released = true;
+}
+
+static void release_mcu_bridge_once(void) {
+    (void)pthread_once(&g_mcu_release_once, do_release_mcu_bridge);
 }
 
 a7_scanner_t *a7_scanner_open(const a7_scanner_calib_t *cfg) {
@@ -658,6 +660,7 @@ bool a7_scanner_save_pgm(const a7_scanner_frame_t *frame, const char *path) {
     }
     if (fprintf(fp, "P5\n%u %u\n255\n", frame->width, frame->height) < 0) {
         fclose(fp);
+        (void)unlink(path);
         return false;
     }
     uint32_t stride = (frame->stride >= frame->width) ? frame->stride : frame->width;
@@ -665,10 +668,15 @@ bool a7_scanner_save_pgm(const a7_scanner_frame_t *frame, const char *path) {
         const uint8_t *row = frame->data + (size_t)y * stride;
         if (fwrite(row, 1, frame->width, fp) != frame->width) {
             fclose(fp);
+            (void)unlink(path);
             return false;
         }
     }
-    return fclose(fp) == 0;
+    if (fclose(fp) != 0) {
+        (void)unlink(path);
+        return false;
+    }
+    return true;
 }
 
 bool a7_scanner_capture_once(const char *pgm_path,

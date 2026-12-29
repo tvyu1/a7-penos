@@ -104,3 +104,9 @@
 - [x] `src/scan_math.c`：`convert_math_span_to_latex`、`a7_scan_math_to_latex` 与 `a7_scan_format_line` 改为堆分配临时缓冲，消除 16 层递归下最高 ~18 KiB 栈放大
 - [x] `src/scan_stitch.c`：`a7_scan_save_png_y8()` 与 `a7_scan_save_pgm_y8()` 补齐 `uint64_t` 乘法防 32 位溢出校验、维度上限（`<=8192`）与 `.tmp` + `fsync` + `rename` 原子落盘
 - [x] `tests/test_core.c`：补充 PNG/PGM 溢出拦截、PNG 签名/IHDR 校验与十行重叠行合并去重用例
+
+### Phase 16：HAL/IPC 健壮性与锁屏 UTF-8 截断修复
+- [x] `src/hal_audio.c`：`a7_audio_rec_start()` 失败路径自动 `unlink` 避免残留 44B 空 WAV；`a7_audio_rec_stop()` 钳制 `data_bytes <= 0xFFFFFFD0` 防 RIFF 头 32 位回绕
+- [x] `src/hal_scanner.c`：`release_mcu_bridge_once()` 改用 `pthread_once` 消除理论竞态；`a7_scanner_save_pgm()` 失败路径自动清理残留文件
+- [x] `src/sys_ipc.c`：`bind()` 前校验 `sun_path` 长度防静默截断
+- [x] `src/ui/ui_lockscreen.c`：Wi-Fi 名称改用 `LV_LABEL_LONG_DOT` 自动按字形边界省略，避免中文 SSID 被 `%.24s` 截断成乱码
