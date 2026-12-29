@@ -745,7 +745,10 @@ static void on_app_tick(a7_app_t *app, uint64_t now_ms, void *ud) {
     }
 
     /* Seamlessly honor pen press that arrived while previous OCR was finishing */
-    if (c->pen_down && c->pending_pen_start && !c->ocr_busy && !c->scan_recording) {
+    pthread_mutex_lock(&c->mu);
+    bool ocr_busy_now = c->ocr_busy;
+    pthread_mutex_unlock(&c->mu);
+    if (c->pen_down && c->pending_pen_start && !ocr_busy_now && !c->scan_recording) {
         c->pending_pen_start = false;
         start_pen_scan(c);
     }

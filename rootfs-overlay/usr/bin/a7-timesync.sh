@@ -37,9 +37,12 @@ sync_via_ntp() {
 sync_via_http() {
     [ -x /usr/bin/curl ] || return 1
     ca_arg=""
-    if [ -r /etc/ssl/certs/ca-certificates.crt ]; then
-        ca_arg="--cacert /etc/ssl/certs/ca-certificates.crt"
-    fi
+    for ca in /etc/ssl/certs/ca-certificates.crt /etc/ssl/cert.pem /etc/pki/tls/certs/ca-bundle.crt; do
+        if [ -r "$ca" ]; then
+            ca_arg="--cacert $ca"
+            break
+        fi
+    done
     # Prefer HTTPS first; fall back to HTTP Date only if HTTPS fails (e.g. cold boot clock at 1970 breaks cert time checks).
     for url in \
         "https://connect.rom.miui.com/generate_204" \
@@ -67,13 +70,24 @@ sync_via_http() {
             }
             {
                 day=$2; mon=m[$3]; yr=$4; tm=$5;
-                if (mon != "" && yr ~ /^[0-9]{4}$/ && tm ~ /^[0-9]{2}:[0-9]{2}:[0-9]{2}$/) {
+                if (mon != "" && yr ~ /^[0-9]{4}$/ && (yr + 0) >= 2025 && (yr + 0) <= 2040 &&
+                    day ~ /^[0-9]+$/ && (day + 0) >= 1 && (day + 0) <= 31 &&
+                    tm ~ /^[0-9]{2}:[0-9]{2}:[0-9]{2}$/) {
                     printf "%s-%s-%02d %s", yr, mon, day + 0, tm;
                 }
             }')
         if [ -n "$parsed" ]; then
+            year=$(printf '%s' "$parsed" | cut -c1-4)
+            case "$year" in
+                [0-9][0-9][0-9][0-9]) ;;
+                *) continue ;;
+            esac
+            if [ "$year" -lt 2025 ] || [ "$year" -gt 2040 ]; then
+                log_msg "rejecting out-of-range Date from $url ($parsed)"
+                continue
+            fi
             if date -u -s "$parsed" >/dev/null 2>&1; then
-                log_msg "synced via HTTP Date ($url -> $parsed UTC)"
+                log_msg "synced via HTTP(S) Date ($url -> $parsed UTC)"
                 persist_rtc
                 return 0
             fi

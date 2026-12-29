@@ -135,12 +135,23 @@ static void write_asr_curl_escaped(FILE *fp, const char *s) {
 static bool write_asr_curl_cfg(char *path_buf, size_t path_sz,
                                const a7_asr_config_t *local,
                                const char *wav_path) {
+    if (local->api_key[0] != '\0') {
+        for (const char *p = local->api_key; *p; p++) {
+            if (*p == '\r' || *p == '\n') {
+                return false;
+            }
+        }
+    }
     const char *tmpl = "/tmp/.a7asr_cfg_XXXXXX";
     if (strlen(tmpl) + 1u > path_sz) return false;
     strcpy(path_buf, tmpl);
     int fd = mkstemp(path_buf);
     if (fd < 0) return false;
-    (void)fchmod(fd, 0600);
+    if (fchmod(fd, 0600) != 0) {
+        close(fd);
+        (void)unlink(path_buf);
+        return false;
+    }
     FILE *fp = fdopen(fd, "wb");
     if (!fp) {
         close(fd);
@@ -243,7 +254,7 @@ bool a7_asr_recognize_wav(const a7_asr_config_t *cfg,
             return false;
         }
         a7_asr_clean_text(resp);
-        snprintf(out->text, sizeof(out->text), "%s", resp);
+        snprintf(out->text, sizeof(out->text), "%.*s", (int)(sizeof(out->text) - 1u), resp);
         out->ok = out->text[0] != '\0';
         if (!out->ok) {
             snprintf(out->error, sizeof(out->error), "Hook 未返回识别文字");

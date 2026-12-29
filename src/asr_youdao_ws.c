@@ -38,6 +38,7 @@
 typedef struct ssl_ctx_st SSL_CTX;
 typedef struct ssl_st SSL;
 typedef struct ssl_method_st SSL_METHOD;
+typedef struct X509_VERIFY_PARAM_st X509_VERIFY_PARAM;
 
 #define SSL_VERIFY_NONE              0x00
 #define SSL_VERIFY_PEER              0x01
@@ -58,6 +59,8 @@ typedef SSL *(*fn_SSL_new_t)(SSL_CTX *);
 typedef void (*fn_SSL_free_t)(SSL *);
 typedef int (*fn_SSL_set_fd_t)(SSL *, int);
 typedef int (*fn_SSL_set1_host_t)(SSL *, const char *);
+typedef X509_VERIFY_PARAM *(*fn_SSL_get0_param_t)(SSL *);
+typedef int (*fn_X509_VERIFY_PARAM_set1_host_t)(X509_VERIFY_PARAM *, const char *, size_t);
 typedef long (*fn_SSL_ctrl_t)(SSL *, int, long, void *);
 typedef int (*fn_SSL_connect_t)(SSL *);
 typedef int (*fn_SSL_read_t)(SSL *, void *, int);
@@ -80,6 +83,8 @@ typedef struct {
     fn_SSL_free_t                     SSL_free;
     fn_SSL_set_fd_t                   SSL_set_fd;
     fn_SSL_set1_host_t                SSL_set1_host;
+    fn_SSL_get0_param_t               SSL_get0_param;
+    fn_X509_VERIFY_PARAM_set1_host_t  X509_VERIFY_PARAM_set1_host;
     fn_SSL_ctrl_t                     SSL_ctrl;
     fn_SSL_connect_t                  SSL_connect;
     fn_SSL_read_t                     SSL_read;
@@ -134,7 +139,6 @@ static bool load_openssl(char *err, size_t err_sz) {
     LOAD_SYM(hs, SSL_new, "SSL_new");
     LOAD_SYM(hs, SSL_free, "SSL_free");
     LOAD_SYM(hs, SSL_set_fd, "SSL_set_fd");
-    LOAD_SYM(hs, SSL_set1_host, "SSL_set1_host");
     LOAD_SYM(hs, SSL_ctrl, "SSL_ctrl");
     LOAD_SYM(hs, SSL_connect, "SSL_connect");
     LOAD_SYM(hs, SSL_read, "SSL_read");
@@ -143,6 +147,14 @@ static bool load_openssl(char *err, size_t err_sz) {
     LOAD_SYM(hs, SSL_get_error, "SSL_get_error");
     LOAD_SYM(hs, SSL_pending, "SSL_pending");
 #undef LOAD_SYM
+
+    /* Hostname verification symbols: prefer SSL_set1_host, fallback to SSL_get0_param + X509_VERIFY_PARAM_set1_host */
+    g_ossl.SSL_set1_host = dlsym(hs, "SSL_set1_host");
+    g_ossl.SSL_get0_param = dlsym(hs, "SSL_get0_param");
+    g_ossl.X509_VERIFY_PARAM_set1_host = dlsym(hc, "X509_VERIFY_PARAM_set1_host");
+    if (!g_ossl.X509_VERIFY_PARAM_set1_host) {
+        g_ossl.X509_VERIFY_PARAM_set1_host = dlsym(hs, "X509_VERIFY_PARAM_set1_host");
+    }
 
     g_ossl.OPENSSL_init_ssl(0, NULL);
     g_ossl.loaded = true;
@@ -442,6 +454,7 @@ static int16_t *read_wav_pcm16_mono(const char *path, size_t *out_samples, uint3
         if (body_pos < 0 || (uint64_t)body_pos > fsz_u64) break;
         uint64_t avail = fsz_u64 - (uint64_t)body_pos;
         if (memcmp(ch, "fmt ", 4) == 0 && csz >= 16u && avail >= 16u) {
+            if (csz > 0x7FFFFFF0u) break;
             unsigned char fb[16];
             if (fread(fb, 1, 16, fp) != 16) break;
             chans = (uint16_t)(fb[2] | (fb[3] << 8));
@@ -451,18 +464,21 @@ static int16_t *read_wav_pcm16_mono(const char *path, size_t *out_samples, uint3
             have_fmt = true;
             uint64_t skip = (uint64_t)(csz - 16u) + (uint64_t)(csz & 1u);
             if (skip > 0u) {
-                if (skip > avail - 16u) break;
+                if (skip > 0x7FFFFFF0ULL || skip > avail - 16u) break;
                 if (fseek(fp, (long)skip, SEEK_CUR) != 0) break;
             }
         } else if (memcmp(ch, "data", 4) == 0) {
             data_off = body_pos;
-            uint64_t eff = (csz > 0u && (uint64_t)csz <= avail) ? (uint64_t)csz : avail;
+            uint64_t eff = (csz > 0u && csz <= 0x7FFFFFF0u && (uint64_t)csz <= avail)
+                               ? (uint64_t)csz
+                               : avail;
             if (eff > max_pcm_bytes) eff = max_pcm_bytes;
             data_sz = (uint32_t)eff;
             break;
         } else {
+            if (csz > 0x7FFFFFF0u) break;
             uint64_t skip = (uint64_t)csz + (uint64_t)(csz & 1u);
-            if (skip > avail) break;
+            if (skip > 0x7FFFFFF0ULL || skip > avail) break;
             if (fseek(fp, (long)skip, SEEK_CUR) != 0) break;
         }
     }
@@ -541,13 +557,29 @@ bool a7_asr_youdao_ws_recognize_wav(const a7_asr_config_t *cfg,
         apply_soft_agc(pcm, nsamples);
     }
 
+    typedef struct {
+        char target[1536];
+        char req[2048];
+        char hbuf[4096];
+        char best_text[2048];
+        char final_text[2048];
+        char txt[2048];
+    } ws_scratch_t;
+
+    ws_scratch_t *sc = (ws_scratch_t *)calloc(1, sizeof(*sc));
+    if (!sc) {
+        free(pcm);
+        snprintf(out->error, sizeof(out->error), "内存不足");
+        return false;
+    }
+
     char sn[40];
     resolve_device_sn(cfg, sn);
-    char target[1536];
-    build_ws_target(sn, target, sizeof(target));
+    build_ws_target(sn, sc->target, sizeof(sc->target));
 
     SSL_CTX *ctx = g_ossl.SSL_CTX_new(g_ossl.TLS_client_method());
     if (!ctx) {
+        free(sc);
         free(pcm);
         snprintf(out->error, sizeof(out->error), "SSL_CTX 初始化失败");
         return false;
@@ -561,6 +593,7 @@ bool a7_asr_youdao_ws_recognize_wav(const a7_asr_config_t *cfg,
         g_ossl.SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
     } else {
         g_ossl.SSL_CTX_free(ctx);
+        free(sc);
         free(pcm);
         snprintf(out->error, sizeof(out->error),
                  "缺少 CA 证书，拒绝未校验 TLS（可在 asr.conf 设置 insecure_tls=1）");
@@ -571,6 +604,7 @@ bool a7_asr_youdao_ws_recognize_wav(const a7_asr_config_t *cfg,
     int fd = tcp_connect_timeout(YD_ASR_HOST, YD_ASR_PORT, timeout_sec);
     if (fd < 0) {
         g_ossl.SSL_CTX_free(ctx);
+        free(sc);
         free(pcm);
         snprintf(out->error, sizeof(out->error), "连接有道语音服务失败（请检查 Wi-Fi）");
         return false;
@@ -580,6 +614,7 @@ bool a7_asr_youdao_ws_recognize_wav(const a7_asr_config_t *cfg,
     if (!ssl) {
         close(fd);
         g_ossl.SSL_CTX_free(ctx);
+        free(sc);
         free(pcm);
         snprintf(out->error, sizeof(out->error), "SSL_new 失败");
         return false;
@@ -587,19 +622,33 @@ bool a7_asr_youdao_ws_recognize_wav(const a7_asr_config_t *cfg,
     g_ossl.SSL_set_fd(ssl, fd);
     (void)g_ossl.SSL_ctrl(ssl, SSL_CTRL_SET_TLSEXT_HOSTNAME,
                           TLSEXT_NAMETYPE_host_name, (void *)YD_ASR_HOST);
-    if (verify_tls && g_ossl.SSL_set1_host(ssl, YD_ASR_HOST) != 1) {
-        g_ossl.SSL_free(ssl);
-        close(fd);
-        g_ossl.SSL_CTX_free(ctx);
-        free(pcm);
-        snprintf(out->error, sizeof(out->error), "TLS 主机名校验初始化失败");
-        return false;
+    if (verify_tls) {
+        bool host_ok = false;
+        if (g_ossl.SSL_set1_host) {
+            host_ok = (g_ossl.SSL_set1_host(ssl, YD_ASR_HOST) == 1);
+        } else if (g_ossl.SSL_get0_param && g_ossl.X509_VERIFY_PARAM_set1_host) {
+            X509_VERIFY_PARAM *vparam = g_ossl.SSL_get0_param(ssl);
+            if (vparam) {
+                host_ok = (g_ossl.X509_VERIFY_PARAM_set1_host(
+                               vparam, YD_ASR_HOST, strlen(YD_ASR_HOST)) == 1);
+            }
+        }
+        if (!host_ok) {
+            g_ossl.SSL_free(ssl);
+            close(fd);
+            g_ossl.SSL_CTX_free(ctx);
+            free(sc);
+            free(pcm);
+            snprintf(out->error, sizeof(out->error), "TLS 主机名校验初始化失败");
+            return false;
+        }
     }
 
     if (g_ossl.SSL_connect(ssl) != 1) {
         g_ossl.SSL_free(ssl);
         close(fd);
         g_ossl.SSL_CTX_free(ctx);
+        free(sc);
         free(pcm);
         snprintf(out->error, sizeof(out->error), "TLS 握手失败（请检查网络与系统时间）");
         return false;
@@ -611,38 +660,38 @@ bool a7_asr_youdao_ws_recognize_wav(const a7_asr_config_t *cfg,
     int klen = g_ossl.EVP_EncodeBlock((unsigned char *)wskey, kbytes, 16);
     wskey[klen] = '\0';
 
-    char req[2048];
-    int rlen = snprintf(req, sizeof(req),
+    int rlen = snprintf(sc->req, sizeof(sc->req),
                         "GET %s HTTP/1.1\r\n"
                         "Host: %s\r\n"
                         "Upgrade: websocket\r\n"
                         "Connection: Upgrade\r\n"
                         "Sec-WebSocket-Key: %s\r\n"
                         "Sec-WebSocket-Version: 13\r\n\r\n",
-                        target, YD_ASR_HOST, wskey);
-    if (rlen <= 0 || (size_t)rlen >= sizeof(req) || ssl_write_all(ssl, req, (size_t)rlen) != 0) {
+                        sc->target, YD_ASR_HOST, wskey);
+    if (rlen <= 0 || (size_t)rlen >= sizeof(sc->req) || ssl_write_all(ssl, sc->req, (size_t)rlen) != 0) {
         g_ossl.SSL_shutdown(ssl);
         g_ossl.SSL_free(ssl);
         close(fd);
         g_ossl.SSL_CTX_free(ctx);
+        free(sc);
         free(pcm);
         snprintf(out->error, sizeof(out->error), "WebSocket 握手发送失败");
         return false;
     }
 
-    char hbuf[4096];
     size_t hlen = 0;
-    while (hlen + 1 < sizeof(hbuf)) {
-        if (ssl_read_exact(ssl, hbuf + hlen, 1, fd, 6000) != 0) break;
+    while (hlen + 1 < sizeof(sc->hbuf)) {
+        if (ssl_read_exact(ssl, sc->hbuf + hlen, 1, fd, 6000) != 0) break;
         hlen++;
-        hbuf[hlen] = '\0';
-        if (hlen >= 4 && memcmp(hbuf + hlen - 4, "\r\n\r\n", 4) == 0) break;
+        sc->hbuf[hlen] = '\0';
+        if (hlen >= 4 && memcmp(sc->hbuf + hlen - 4, "\r\n\r\n", 4) == 0) break;
     }
-    if (!strstr(hbuf, " 101 ")) {
+    if (!strstr(sc->hbuf, " 101 ")) {
         g_ossl.SSL_shutdown(ssl);
         g_ossl.SSL_free(ssl);
         close(fd);
         g_ossl.SSL_CTX_free(ctx);
+        free(sc);
         free(pcm);
         snprintf(out->error, sizeof(out->error), "WebSocket 升级被拒绝");
         return false;
@@ -660,13 +709,12 @@ bool a7_asr_youdao_ws_recognize_wav(const a7_asr_config_t *cfg,
         g_ossl.SSL_free(ssl);
         close(fd);
         g_ossl.SSL_CTX_free(ctx);
+        free(sc);
         free(pcm);
         snprintf(out->error, sizeof(out->error), "内存不足");
         return false;
     }
 
-    char best_text[2048] = {0};
-    char final_text[2048] = {0};
     bool got_end = false;
     int end_code = 0;
     bool send_ok = true;
@@ -709,14 +757,14 @@ bool a7_asr_youdao_ws_recognize_wav(const a7_asr_config_t *cfg,
             size_t mlen = 0;
             int op = ws_recv_frame(ssl, fd, &msg, &mlen, 150);
             if (op == 1 && msg) {
-                char txt[2048] = {0};
+                sc->txt[0] = '\0';
                 bool is_final = false, is_end = false;
                 int ec = 0;
-                if (a7_asr_parse_youdao_ws_msg(msg, txt, sizeof(txt), &is_final, &is_end,
+                if (a7_asr_parse_youdao_ws_msg(msg, sc->txt, sizeof(sc->txt), &is_final, &is_end,
                                                &ec, out->error, sizeof(out->error))) {
-                    if (txt[0] != '\0') {
-                        if (is_final) snprintf(final_text, sizeof(final_text), "%s", txt);
-                        snprintf(best_text, sizeof(best_text), "%s", txt);
+                    if (sc->txt[0] != '\0') {
+                        if (is_final) snprintf(sc->final_text, sizeof(sc->final_text), "%s", sc->txt);
+                        snprintf(sc->best_text, sizeof(sc->best_text), "%s", sc->txt);
                     }
                     if (is_end) {
                         got_end = true;
@@ -752,14 +800,14 @@ bool a7_asr_youdao_ws_recognize_wav(const a7_asr_config_t *cfg,
         if (op == 9) {
             (void)ws_send_frame(ssl, 10, msg ? msg : "", mlen);
         } else if (op == 1 && msg) {
-            char txt[2048] = {0};
+            sc->txt[0] = '\0';
             bool is_final = false, is_end = false;
             int ec = 0;
-            if (a7_asr_parse_youdao_ws_msg(msg, txt, sizeof(txt), &is_final, &is_end,
+            if (a7_asr_parse_youdao_ws_msg(msg, sc->txt, sizeof(sc->txt), &is_final, &is_end,
                                            &ec, out->error, sizeof(out->error))) {
-                if (txt[0] != '\0') {
-                    if (is_final) snprintf(final_text, sizeof(final_text), "%s", txt);
-                    snprintf(best_text, sizeof(best_text), "%s", txt);
+                if (sc->txt[0] != '\0') {
+                    if (is_final) snprintf(sc->final_text, sizeof(sc->final_text), "%s", sc->txt);
+                    snprintf(sc->best_text, sizeof(sc->best_text), "%s", sc->txt);
                 }
                 if (is_end) {
                     got_end = true;
@@ -778,12 +826,14 @@ bool a7_asr_youdao_ws_recognize_wav(const a7_asr_config_t *cfg,
 
     out->elapsed_ms = (uint32_t)(mono_ms() - t0);
 
-    const char *chosen = (final_text[0] != '\0') ? final_text : best_text;
+    const char *chosen = (sc->final_text[0] != '\0') ? sc->final_text : sc->best_text;
     if (chosen[0] != '\0') {
         snprintf(out->text, sizeof(out->text), "%s", chosen);
+        free(sc);
         out->ok = true;
         return true;
     }
+    free(sc);
 
     if (!send_ok && out->error[0] == '\0') {
         snprintf(out->error, sizeof(out->error), "音频上传中断");

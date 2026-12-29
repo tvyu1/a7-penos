@@ -81,11 +81,16 @@ static void print_usage(void) {
 }
 
 static void print_result_json(const a7_ocr_result_t *res) {
-    char esc_txt[4096];
-    char esc_raw[4096];
+    char *esc_buf = (char *)malloc(2u * 4096u);
+    if (!esc_buf) {
+        printf("{\"ok\":false,\"error\":\"out of memory\"}\n");
+        return;
+    }
+    char *esc_txt = esc_buf;
+    char *esc_raw = esc_buf + 4096u;
     char esc_err[320];
-    a7_json_escape(res->text, esc_txt, sizeof(esc_txt));
-    a7_json_escape(res->raw_text, esc_raw, sizeof(esc_raw));
+    a7_json_escape(res->text, esc_txt, 4096u);
+    a7_json_escape(res->raw_text, esc_raw, 4096u);
     a7_json_escape(res->error, esc_err, sizeof(esc_err));
     printf("{\"ok\":%s,\"provider\":\"%s\",\"format\":\"%s\",\"has_math\":%s,"
            "\"frames\":%u,\"elapsed_ms\":%u,\"text\":\"%s\",\"raw_text\":\"%s\",\"error\":\"%s\"}\n",
@@ -98,18 +103,24 @@ static void print_result_json(const a7_ocr_result_t *res) {
            esc_txt,
            esc_raw,
            esc_err);
+    free(esc_buf);
 }
 
 static void print_payload_json(const a7_study_payload_t *pl, const char *provider) {
-    char esc_txt[8192];
-    char esc_plain[8192];
-    char esc_latex[8192];
+    char *esc_buf = (char *)malloc(3u * 8192u);
+    if (!esc_buf) {
+        printf("{\"ok\":false,\"error\":\"out of memory\"}\n");
+        return;
+    }
+    char *esc_txt   = esc_buf;
+    char *esc_plain = esc_buf + 8192u;
+    char *esc_latex = esc_buf + 16384u;
     char esc_png[512];
     char esc_json[512];
     char esc_err[320];
-    a7_json_escape(pl->formatted_text, esc_txt, sizeof(esc_txt));
-    a7_json_escape(pl->plain_text, esc_plain, sizeof(esc_plain));
-    a7_json_escape(pl->latex_text, esc_latex, sizeof(esc_latex));
+    a7_json_escape(pl->formatted_text, esc_txt, 8192u);
+    a7_json_escape(pl->plain_text, esc_plain, 8192u);
+    a7_json_escape(pl->latex_text, esc_latex, 8192u);
     a7_json_escape(pl->image_png_path, esc_png, sizeof(esc_png));
     a7_json_escape(pl->bundle_json_path, esc_json, sizeof(esc_json));
     a7_json_escape(pl->error, esc_err, sizeof(esc_err));
@@ -143,6 +154,7 @@ static void print_payload_json(const a7_study_payload_t *pl, const char *provide
            esc_plain,
            esc_latex,
            esc_err);
+    free(esc_buf);
 }
 
 static int run_stream_scan(const a7_ocr_config_t *cfg,
@@ -174,11 +186,16 @@ static int run_stream_scan(const a7_ocr_config_t *cfg,
     a7_scan_options_from_ocr_cfg(cfg, &sopt);
     a7_scan_session_t *sess = a7_scan_session_create(ocr, &sopt);
     if (!sess) {
+        bool used_npu = a7_ocr_is_npu_ready(ocr);
         a7_ocr_deinit(ocr);
         a7_scanner_close(sc);
         if (gpio_fd >= 0) close(gpio_fd);
         (void)a7_scanner_set_led(0);
         printf("{\"ok\":false,\"error\":\"session create failed\"}\n");
+        if (used_npu) {
+            fflush(NULL);
+            _exit(1);
+        }
         return 1;
     }
 
@@ -250,26 +267,43 @@ static int run_stream_scan(const a7_ocr_config_t *cfg,
     if (gpio_fd >= 0) close(gpio_fd);
 
     if (a7_scan_session_stroke_count(sess) == 0) {
+        bool used_npu = a7_ocr_is_npu_ready(ocr);
         a7_scan_session_destroy(sess);
         a7_ocr_deinit(ocr);
         printf("{\"ok\":false,\"error\":\"%s\"}\n",
                g_stop ? "cancelled" : "timeout waiting for pen tip");
+        if (used_npu) {
+            fflush(NULL);
+            _exit(1);
+        }
         return 1;
     }
 
-    a7_study_payload_t pl;
-    bool ok = a7_scan_session_finalize(sess, &pl);
+    a7_study_payload_t *pl = (a7_study_payload_t *)calloc(1, sizeof(*pl));
+    if (!pl) {
+        bool used_npu = a7_ocr_is_npu_ready(ocr);
+        a7_scan_session_destroy(sess);
+        a7_ocr_deinit(ocr);
+        printf("{\"ok\":false,\"error\":\"out of memory\"}\n");
+        if (used_npu) {
+            fflush(NULL);
+            _exit(1);
+        }
+        return 1;
+    }
+    bool ok = a7_scan_session_finalize(sess, pl);
     if (ok && explicit_png_out && explicit_png_out[0] != '\0' &&
-        pl.stitched_img.data && pl.stitched_img.w > 0 && pl.stitched_img.h > 0) {
-        if (a7_scan_save_png_y8(explicit_png_out, pl.stitched_img.data,
-                                pl.stitched_img.w, pl.stitched_img.h)) {
-            snprintf(pl.image_png_path, sizeof(pl.image_png_path), "%s", explicit_png_out);
+        pl->stitched_img.data && pl->stitched_img.w > 0 && pl->stitched_img.h > 0) {
+        if (a7_scan_save_png_y8(explicit_png_out, pl->stitched_img.data,
+                                pl->stitched_img.w, pl->stitched_img.h)) {
+            snprintf(pl->image_png_path, sizeof(pl->image_png_path), "%s", explicit_png_out);
         }
     }
 
-    print_payload_json(&pl, a7_ocr_provider_name(cfg->provider));
+    print_payload_json(pl, a7_ocr_provider_name(cfg->provider));
     bool used_npu = a7_ocr_is_npu_ready(ocr);
-    a7_study_payload_free(&pl);
+    a7_study_payload_free(pl);
+    free(pl);
     a7_scan_session_destroy(sess);
     a7_ocr_deinit(ocr);
     int rc = ok ? 0 : 1;

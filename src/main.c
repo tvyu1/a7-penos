@@ -430,7 +430,11 @@ static void on_ipc_request(const a7_ipc_req_t *req,
     }
 
     if (strcmp(req->cmd, "app.list") == 0) {
-        a7_app_manifest_t apps[A7_MAX_EXTERNAL_APPS];
+        a7_app_manifest_t *apps = (a7_app_manifest_t *)calloc(A7_MAX_EXTERNAL_APPS, sizeof(*apps));
+        if (!apps) {
+            snprintf(resp, resp_sz, "{\"ok\":false,\"error\":\"oom\"}");
+            return;
+        }
         size_t n = app_runner_scan_all(apps, A7_MAX_EXTERNAL_APPS);
         size_t pos = 0;
         pos += (size_t)snprintf(resp + pos, resp_sz - pos,
@@ -446,6 +450,7 @@ static void on_ipc_request(const a7_ipc_req_t *req,
             if (w <= 0 || pos + (size_t)w + 4 >= resp_sz) break;
             pos += (size_t)w;
         }
+        free(apps);
         snprintf(resp + pos, resp_sz - pos, "]}");
         return;
     }

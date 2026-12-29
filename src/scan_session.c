@@ -294,25 +294,30 @@ static size_t utf8_visible_len(const char *s) {
  * in the active session (with no meaningfully fuller text). */
 static bool is_duplicate_stroke_text(const a7_scan_session_t *sess, const char *raw_text) {
     if (!sess || sess->count == 0 || !raw_text || raw_text[0] == '\0') return false;
-    a7_doc_line_t inc[A7_TENLINE_MAX_ROWS];
-    size_t icnt = split_raw_text_lines(raw_text, inc, A7_TENLINE_MAX_ROWS);
-    if (icnt == 0) return false;
 
+    a7_doc_line_t *inc = (a7_doc_line_t *)calloc(A7_TENLINE_MAX_ROWS, sizeof(*inc));
     a7_doc_line_t *existing = (a7_doc_line_t *)calloc(A7_TENLINE_MAX_DOC_LINES, sizeof(*existing));
-    if (!existing) return false;
-    size_t ecnt = 0;
-    for (uint32_t i = 0; i < sess->count; i++) {
-        if (sess->strokes[i].kind == A7_STRIP_KIND_FIGURE || sess->strokes[i].dup_skipped) continue;
-        a7_doc_line_t sl[A7_TENLINE_MAX_ROWS];
-        size_t sc = split_raw_text_lines(sess->strokes[i].raw_text, sl, A7_TENLINE_MAX_ROWS);
-        ecnt = a7_scan_tenline_merge_lines(existing, ecnt, A7_TENLINE_MAX_DOC_LINES, sl, sc);
-    }
-    if (ecnt == 0) {
+    a7_doc_line_t *sl = (a7_doc_line_t *)calloc(A7_TENLINE_MAX_ROWS, sizeof(*sl));
+    if (!inc || !existing || !sl) {
+        free(inc);
         free(existing);
+        free(sl);
         return false;
     }
 
-    bool all_covered = true;
+    bool all_covered = false;
+    size_t icnt = split_raw_text_lines(raw_text, inc, A7_TENLINE_MAX_ROWS);
+    if (icnt == 0) goto done;
+
+    size_t ecnt = 0;
+    for (uint32_t i = 0; i < sess->count; i++) {
+        if (sess->strokes[i].kind == A7_STRIP_KIND_FIGURE || sess->strokes[i].dup_skipped) continue;
+        size_t sc = split_raw_text_lines(sess->strokes[i].raw_text, sl, A7_TENLINE_MAX_ROWS);
+        ecnt = a7_scan_tenline_merge_lines(existing, ecnt, A7_TENLINE_MAX_DOC_LINES, sl, sc);
+    }
+    if (ecnt == 0) goto done;
+
+    all_covered = true;
     for (size_t k = 0; k < icnt; k++) {
         bool covered = false;
         size_t in_len = utf8_visible_len(inc[k].text);
@@ -331,7 +336,11 @@ static bool is_duplicate_stroke_text(const a7_scan_session_t *sess, const char *
             break;
         }
     }
+
+done:
+    free(inc);
     free(existing);
+    free(sl);
     return all_covered;
 }
 
@@ -475,12 +484,16 @@ static void generate_session_id(uint32_t seq, char *out, size_t sz) {
     struct tm tmv;
     memset(&tmv, 0, sizeof(tmv));
     if (localtime_r(&t, &tmv)) {
-        snprintf(out, sz, "scan_%04d%02d%02d_%02d%02d%02d_%03u",
-                 tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday,
-                 tmv.tm_hour, tmv.tm_min, tmv.tm_sec,
-                 seq % 1000u);
+        unsigned yr = (unsigned)(tmv.tm_year + 1900) % 10000u;
+        unsigned mo = (unsigned)(tmv.tm_mon + 1) % 100u;
+        unsigned dy = (unsigned)tmv.tm_mday % 100u;
+        unsigned hr = (unsigned)tmv.tm_hour % 100u;
+        unsigned mi = (unsigned)tmv.tm_min % 100u;
+        unsigned sc = (unsigned)tmv.tm_sec % 100u;
+        snprintf(out, sz, "scan_%04u%02u%02u_%02u%02u%02u_%03u",
+                 yr, mo, dy, hr, mi, sc, seq % 1000u);
     } else {
-        snprintf(out, sz, "scan_%06u", seq);
+        snprintf(out, sz, "scan_%06u", seq % 1000000u);
     }
 }
 
@@ -633,7 +646,10 @@ bool a7_scan_session_finalize(a7_scan_session_t *sess, a7_study_payload_t *out) 
      * crops (crop_y0..crop_y1) + left text alignment (align_x0) so overlapped rows and
      * sliced edge rows are cleanly removed from the stitched page image too! */
     a7_doc_line_t *doc_lines = (a7_doc_line_t *)calloc(A7_TENLINE_MAX_DOC_LINES, sizeof(*doc_lines));
-    if (!doc_lines) {
+    a7_doc_line_t *inc = (a7_doc_line_t *)calloc(A7_TENLINE_MAX_ROWS, sizeof(*inc));
+    if (!doc_lines || !inc) {
+        free(doc_lines);
+        free(inc);
         snprintf(out->error, sizeof(out->error), "out of memory");
         return false;
     }
@@ -661,7 +677,6 @@ bool a7_scan_session_finalize(a7_scan_session_t *sess, a7_study_payload_t *out) 
 
         if (st->raw_text[0] == '\0') continue;
 
-        a7_doc_line_t inc[A7_TENLINE_MAX_ROWS];
         size_t icnt = split_raw_text_lines(st->raw_text, inc, A7_TENLINE_MAX_ROWS);
         if (icnt == 0) continue;
 
@@ -731,6 +746,8 @@ bool a7_scan_session_finalize(a7_scan_session_t *sess, a7_study_payload_t *out) 
             }
         }
     }
+
+    free(inc);
 
     /* Pass 2: Compose seamlessly deduplicated & aligned canvas:
      * continuous text/math stacked cleanly on top-left, figures right-aligned below */

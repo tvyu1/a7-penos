@@ -380,9 +380,22 @@ bool a7_ocr_recognize_tenline_y8(a7_ocr_t *ocr,
     a7_gray_img_t strip = { (uint8_t *)gray_y8, w, h };
     uint8_t bg = a7_scan_estimate_paper_bg(&strip);
 
-    a7_text_row_t rows[A7_TENLINE_MAX_ROWS];
+    a7_text_row_t *rows = (a7_text_row_t *)calloc(A7_TENLINE_MAX_ROWS, sizeof(*rows));
+    a7_doc_line_t *doc = (a7_doc_line_t *)calloc(A7_TENLINE_MAX_ROWS, sizeof(*doc));
+    a7_ocr_row_box_t *kept_boxes = (a7_ocr_row_box_t *)calloc(A7_TENLINE_MAX_ROWS, sizeof(*kept_boxes));
+    if (!rows || !doc || !kept_boxes) {
+        free(rows);
+        free(doc);
+        free(kept_boxes);
+        snprintf(out->error, sizeof(out->error), "out of memory");
+        return false;
+    }
+
     size_t nrows = a7_scan_segment_text_rows(&strip, rows, A7_TENLINE_MAX_ROWS);
     if (nrows == 0) {
+        free(rows);
+        free(doc);
+        free(kept_boxes);
         out->elapsed_ms = (uint32_t)(ocr_now_ms() - t0);
         snprintf(out->error, sizeof(out->error), "未检测到完整文字行");
         return false;
@@ -394,8 +407,6 @@ bool a7_ocr_recognize_tenline_y8(a7_ocr_t *ocr,
     uint32_t avg_h = (uint32_t)(sum_h / nrows);
     if (avg_h < 16u) avg_h = 16u;
 
-    a7_doc_line_t doc[A7_TENLINE_MAX_ROWS];
-    a7_ocr_row_box_t kept_boxes[A7_TENLINE_MAX_ROWS];
     size_t dcnt = 0;
     ocr->last_row_box_count = 0;
 
@@ -436,6 +447,9 @@ bool a7_ocr_recognize_tenline_y8(a7_ocr_t *ocr,
     }
 
     if (dcnt == 0) {
+        free(rows);
+        free(doc);
+        free(kept_boxes);
         out->elapsed_ms = (uint32_t)(ocr_now_ms() - t0);
         snprintf(out->error, sizeof(out->error), "一目十行未识别到有效文字");
         return false;
@@ -452,6 +466,9 @@ bool a7_ocr_recognize_tenline_y8(a7_ocr_t *ocr,
     a7_scan_tenline_render_doc(doc, dcnt, ocr->cfg.math_mode, ocr->cfg.format,
                                out->text, sizeof(out->text), &out->has_math);
 
+    free(rows);
+    free(doc);
+    free(kept_boxes);
     out->elapsed_ms = (uint32_t)(ocr_now_ms() - t0);
     out->ok = (out->text[0] != '\0');
     return out->ok;
@@ -607,7 +624,7 @@ static bool recognize_file_external(a7_ocr_t *ocr, const char *pgm_path,
 
     if (ocr->cfg.provider == A7_OCR_PROVIDER_HOOK) {
         if (access(ocr->cfg.hook_cmd, X_OK) != 0) {
-            snprintf(out->error, sizeof(out->error), "hook missing: %s", ocr->cfg.hook_cmd);
+            snprintf(out->error, sizeof(out->error), "hook missing: %.140s", ocr->cfg.hook_cmd);
             return false;
         }
         char *argv[] = { (char *)ocr->cfg.hook_cmd, (char *)pgm_path, NULL };
@@ -616,7 +633,7 @@ static bool recognize_file_external(a7_ocr_t *ocr, const char *pgm_path,
             return false;
         }
         a7_ocr_clean_text(resp);
-        snprintf(out->text, sizeof(out->text), "%s", resp);
+        snprintf(out->text, sizeof(out->text), "%.*s", (int)(sizeof(out->text) - 1u), resp);
         out->ok = out->text[0] != '\0';
         if (!out->ok) {
             snprintf(out->error, sizeof(out->error), "hook returned empty text");
@@ -634,13 +651,27 @@ static bool recognize_file_external(a7_ocr_t *ocr, const char *pgm_path,
             return false;
         }
 
+        if (ocr->cfg.api_key[0] != '\0') {
+            for (const char *p = ocr->cfg.api_key; *p; p++) {
+                if (*p == '\r' || *p == '\n') {
+                    snprintf(out->error, sizeof(out->error), "invalid api_key (CR/LF forbidden)");
+                    return false;
+                }
+            }
+        }
+
         char cfg_path[] = "/tmp/.a7ocr_cfg_XXXXXX";
         int cfd = mkstemp(cfg_path);
         if (cfd < 0) {
             snprintf(out->error, sizeof(out->error), "curl config temp file failed");
             return false;
         }
-        (void)fchmod(cfd, 0600);
+        if (fchmod(cfd, 0600) != 0) {
+            close(cfd);
+            (void)unlink(cfg_path);
+            snprintf(out->error, sizeof(out->error), "curl config fchmod failed");
+            return false;
+        }
         FILE *cfp = fdopen(cfd, "wb");
         if (!cfp) {
             close(cfd);

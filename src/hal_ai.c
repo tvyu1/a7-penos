@@ -547,7 +547,11 @@ static bool write_curl_cfg_file(char *path_buf, size_t path_sz,
     strcpy(path_buf, tmpl);
     int fd = mkstemp(path_buf);
     if (fd < 0) return false;
-    (void)fchmod(fd, 0600);
+    if (fchmod(fd, 0600) != 0) {
+        close(fd);
+        unlink(path_buf);
+        return false;
+    }
     FILE *fp = fdopen(fd, "wb");
     if (!fp) { close(fd); unlink(path_buf); return false; }
 
@@ -604,7 +608,11 @@ static bool write_curl_cfg_file(char *path_buf, size_t path_sz,
     write_curl_escaped(fp, url);
     fputc('\n', fp);
 
-    return fclose(fp) == 0;
+    if (fclose(fp) != 0) {
+        unlink(path_buf);
+        return false;
+    }
+    return true;
 }
 
 static bool write_temp_body(char *path_buf, size_t path_sz, const char *body, size_t len) {
@@ -613,7 +621,11 @@ static bool write_temp_body(char *path_buf, size_t path_sz, const char *body, si
     strcpy(path_buf, tmpl);
     int fd = mkstemp(path_buf);
     if (fd < 0) return false;
-    (void)fchmod(fd, 0600);
+    if (fchmod(fd, 0600) != 0) {
+        close(fd);
+        unlink(path_buf);
+        return false;
+    }
     size_t written = 0;
     while (written < len) {
         ssize_t n = write(fd, body + written, len - written);
@@ -625,7 +637,11 @@ static bool write_temp_body(char *path_buf, size_t path_sz, const char *body, si
         }
         written += (size_t)n;
     }
-    return close(fd) == 0;
+    if (close(fd) != 0) {
+        unlink(path_buf);
+        return false;
+    }
+    return true;
 }
 
 static void format_http_error(int http_status, const char *api_err, char *out, size_t out_sz) {
@@ -1262,31 +1278,41 @@ bool a7_ai_ask_study_bundle(const a7_ai_config_t *cfg,
     jtxt[rlen] = '\0';
     free(raw);
 
-    char scan_text[4096] = {0};
-    char png_path[256] = {0};
-    if (!extract_simple_json_str(jtxt, "latex_text", scan_text, sizeof(scan_text))) {
-        (void)extract_simple_json_str(jtxt, "plain_text", scan_text, sizeof(scan_text));
+    struct bundle_buf {
+        char scan_text[4096];
+        char png_path[256];
+        char prompt[5120];
+    };
+    struct bundle_buf *bb = (struct bundle_buf *)calloc(1, sizeof(*bb));
+    if (!bb) {
+        free(jtxt);
+        snprintf(out->error, sizeof(out->error), "内存不足");
+        return false;
     }
-    (void)extract_simple_json_str(jtxt, "png_path", png_path, sizeof(png_path));
+    if (!extract_simple_json_str(jtxt, "latex_text", bb->scan_text, sizeof(bb->scan_text))) {
+        (void)extract_simple_json_str(jtxt, "plain_text", bb->scan_text, sizeof(bb->scan_text));
+    }
+    (void)extract_simple_json_str(jtxt, "png_path", bb->png_path, sizeof(bb->png_path));
     free(jtxt);
 
     const char *q = (question_override && question_override[0])
                         ? question_override
                         : "请结合扫描内容给出清晰的解答步骤与核心知识点总结。";
 
-    char prompt[5120];
-    if (scan_text[0] != '\0') {
-        snprintf(prompt, sizeof(prompt),
+    if (bb->scan_text[0] != '\0') {
+        snprintf(bb->prompt, sizeof(bb->prompt),
                  "%s\n\n【词典笔扫描识别文本】\n%s",
-                 q, scan_text);
+                 q, bb->scan_text);
     } else {
-        snprintf(prompt, sizeof(prompt), "%s", q);
+        snprintf(bb->prompt, sizeof(bb->prompt), "%s", q);
     }
 
-    const char *img = (include_image && png_path[0] && access(png_path, R_OK) == 0)
-                          ? png_path : NULL;
+    const char *img = (include_image && bb->png_path[0] && access(bb->png_path, R_OK) == 0)
+                          ? bb->png_path : NULL;
 
-    return a7_ai_ask(cfg, NULL, prompt, img, stream_cb, ud, out);
+    bool ok = a7_ai_ask(cfg, NULL, bb->prompt, img, stream_cb, ud, out);
+    free(bb);
+    return ok;
 }
 
 /* ---------------- Stateful Multi-Turn Conversation Manager ---------------- */
@@ -1347,9 +1373,11 @@ size_t a7_ai_chat_turn_count(const a7_ai_chat_t *chat) {
     return chat ? (chat->count / 2u) : 0u;
 }
 
-static void chat_push_history(a7_ai_chat_t *chat, a7_ai_role_t role, const char *text) {
+static bool chat_push_history(a7_ai_chat_t *chat, a7_ai_role_t role, const char *text) {
     size_t cap = chat->max_turns * 2u;
     if (cap > A7_AI_MAX_MESSAGES - 2u) cap = A7_AI_MAX_MESSAGES - 2u;
+    char *dup = strdup(text ? text : "");
+    if (!dup) return false;
     while (chat->count >= cap && chat->count >= 2u) {
         free(chat->history[0].content);
         free(chat->history[1].content);
@@ -1357,12 +1385,13 @@ static void chat_push_history(a7_ai_chat_t *chat, a7_ai_role_t role, const char 
         chat->count -= 2u;
     }
     if (chat->count < A7_AI_MAX_MESSAGES) {
-        char *dup = strdup(text ? text : "");
-        if (!dup) return;
         chat->history[chat->count].role = role;
         chat->history[chat->count].content = dup;
         chat->count++;
+        return true;
     }
+    free(dup);
+    return false;
 }
 
 bool a7_ai_chat_send(a7_ai_chat_t *chat,
@@ -1398,8 +1427,15 @@ bool a7_ai_chat_send(a7_ai_chat_t *chat,
 
     bool ok = a7_ai_chat_complete(&chat->cfg, &req, stream_cb, ud, out);
     if (ok && out->content && out->content[0] != '\0') {
-        chat_push_history(chat, A7_AI_ROLE_USER, user_text ? user_text : "");
-        chat_push_history(chat, A7_AI_ROLE_ASSISTANT, out->content);
+        if (chat_push_history(chat, A7_AI_ROLE_USER, user_text ? user_text : "")) {
+            if (!chat_push_history(chat, A7_AI_ROLE_ASSISTANT, out->content)) {
+                if (chat->count > 0) {
+                    chat->count--;
+                    free(chat->history[chat->count].content);
+                    chat->history[chat->count].content = NULL;
+                }
+            }
+        }
     }
     return ok;
 }

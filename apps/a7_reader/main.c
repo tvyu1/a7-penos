@@ -701,7 +701,11 @@ static void scan_library(reader_ctx_t *r) {
 /* ---------------- UI Refresh Helpers ---------------- */
 
 static void update_status_badge(reader_ctx_t *r) {
-    if (r->ocr_busy) {
+    pthread_mutex_lock(&r->mu);
+    bool ocr_b = r->ocr_busy;
+    pthread_mutex_unlock(&r->mu);
+
+    if (ocr_b) {
         a7_app_set_status(r->app, "识别中", UI_COL_BLUE);
     } else if (r->scan_recording) {
         a7_app_set_status(r->app, "扫词中", UI_COL_GREEN);
@@ -1019,33 +1023,37 @@ static void *scan_finish_worker(void *arg) {
     memset(&sum, 0, sizeof(sum));
     bool ok = a7_scan_session_end_stroke(r->scan_sess, a7_app_now_ms(), &sum);
 
-    a7_study_payload_t pl;
-    memset(&pl, 0, sizeof(pl));
-    if (ok) {
-        (void)a7_scan_session_finalize(r->scan_sess, &pl);
+    a7_study_payload_t *pl = (a7_study_payload_t *)calloc(1, sizeof(*pl));
+    if (pl && ok) {
+        (void)a7_scan_session_finalize(r->scan_sess, pl);
     }
 
     pthread_mutex_lock(&r->mu);
     r->scan_text[0] = '\0';
     r->scan_err[0] = '\0';
     r->scan_ok = false;
-    if (ok && pl.ok) {
-        const char *txt = pl.plain_text[0] ? pl.plain_text : pl.formatted_text;
+    if (ok && pl && pl->ok) {
+        const char *txt = pl->plain_text[0] ? pl->plain_text : pl->formatted_text;
         if (txt && txt[0] != '\0') {
             r_copy_str(r->scan_text, sizeof(r->scan_text), txt);
             r->scan_ok = true;
         } else {
             snprintf(r->scan_err, sizeof(r->scan_err), "未识别到单词");
         }
+    } else if (!pl) {
+        snprintf(r->scan_err, sizeof(r->scan_err), "内存不足");
     } else {
         snprintf(r->scan_err, sizeof(r->scan_err), "%s",
-                 pl.error[0] ? pl.error : "扫描帧数不足，请重试");
+                 pl->error[0] ? pl->error : "扫描帧数不足，请重试");
     }
     r->ocr_busy = false;
     r->scan_done = true;
     pthread_mutex_unlock(&r->mu);
 
-    a7_study_payload_free(&pl);
+    if (pl) {
+        a7_study_payload_free(pl);
+        free(pl);
+    }
     return NULL;
 }
 

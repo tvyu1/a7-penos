@@ -403,17 +403,24 @@ static void *stroke_finish_worker(void *arg) {
 
     bool do_final = ok && (!d->scan_opt.multi_line ||
                            a7_scan_session_stroke_count(d->scan_sess) >= A7_SCAN_MAX_STROKES);
-    a7_study_payload_t pl;
-    memset(&pl, 0, sizeof(pl));
+    a7_study_payload_t *pl = NULL;
     if (do_final) {
-        (void)a7_scan_session_finalize(d->scan_sess, &pl);
+        pl = (a7_study_payload_t *)calloc(1, sizeof(*pl));
+        if (pl) {
+            (void)a7_scan_session_finalize(d->scan_sess, pl);
+        }
     }
 
     pthread_mutex_lock(&d->mu);
     d->ocr_busy = false;
     if (do_final) {
         a7_study_payload_free(&d->pending_payload);
-        d->pending_payload = pl;
+        if (pl) {
+            d->pending_payload = *pl;
+        } else {
+            memset(&d->pending_payload, 0, sizeof(d->pending_payload));
+            snprintf(d->pending_payload.error, sizeof(d->pending_payload.error), "out of memory");
+        }
         d->final_done = true;
     } else {
         d->last_stroke_sum = sum;
@@ -421,21 +428,32 @@ static void *stroke_finish_worker(void *arg) {
         d->stroke_done = true;
     }
     pthread_mutex_unlock(&d->mu);
+    free(pl);
     return NULL;
 }
 
 static void *session_finalize_worker(void *arg) {
     demo_ctx_t *d = (demo_ctx_t *)arg;
-    a7_study_payload_t pl;
-    memset(&pl, 0, sizeof(pl));
-    (void)a7_scan_session_finalize(d->scan_sess, &pl);
+    a7_study_payload_t *pl = (a7_study_payload_t *)calloc(1, sizeof(*pl));
+    if (!pl) {
+        pthread_mutex_lock(&d->mu);
+        a7_study_payload_free(&d->pending_payload);
+        memset(&d->pending_payload, 0, sizeof(d->pending_payload));
+        snprintf(d->pending_payload.error, sizeof(d->pending_payload.error), "out of memory");
+        d->ocr_busy = false;
+        d->final_done = true;
+        pthread_mutex_unlock(&d->mu);
+        return NULL;
+    }
+    (void)a7_scan_session_finalize(d->scan_sess, pl);
 
     pthread_mutex_lock(&d->mu);
     a7_study_payload_free(&d->pending_payload);
-    d->pending_payload = pl;
+    d->pending_payload = *pl;
     d->ocr_busy = false;
     d->final_done = true;
     pthread_mutex_unlock(&d->mu);
+    free(pl);
     return NULL;
 }
 
@@ -597,7 +615,7 @@ static void finish_pen_scan(demo_ctx_t *d) {
 
 static void on_primary_scan_clicked(lv_event_t *e) {
     demo_ctx_t *d = (demo_ctx_t *)lv_event_get_user_data(e);
-    if (d->ocr_busy || d->scan_recording) return;
+    if (d_is_ocr_busy(d) || d->scan_recording) return;
 
     if (a7_scan_session_is_pending(d->scan_sess)) {
         trigger_session_finalize(d);
@@ -767,8 +785,12 @@ static void on_view_card_clicked(lv_event_t *e) {
 /* ---------------- Voice Actions ---------------- */
 
 static void start_asr_job(demo_ctx_t *d) {
-    if (d->asr_busy || !d->voice_has_wav) return;
+    if (!d->voice_has_wav) return;
     pthread_mutex_lock(&d->mu);
+    if (d->asr_busy) {
+        pthread_mutex_unlock(&d->mu);
+        return;
+    }
     d->asr_busy = true;
     pthread_mutex_unlock(&d->mu);
     sync_voice_btn(d);
@@ -787,7 +809,7 @@ static void start_asr_job(demo_ctx_t *d) {
 }
 
 static void start_voice_rec(demo_ctx_t *d) {
-    if (d->voice_recording || d->asr_busy) return;
+    if (d->voice_recording || d_is_asr_busy(d)) return;
     if (d->mode != MODE_VOICE) {
         switch_mode(d, MODE_VOICE);
     }
@@ -826,7 +848,7 @@ static void stop_voice_rec_and_recognize(demo_ctx_t *d) {
 
 static void on_voice_btn_clicked(lv_event_t *e) {
     demo_ctx_t *d = (demo_ctx_t *)lv_event_get_user_data(e);
-    if (d->asr_busy) return;
+    if (d_is_asr_busy(d)) return;
     if (d->voice_recording) {
         stop_voice_rec_and_recognize(d);
     } else {
@@ -975,7 +997,7 @@ static void on_app_tick(a7_app_t *app, uint64_t now_ms, void *ud) {
         }
 
         /* 10s multi-line continuation countdown & auto-finalize */
-        if (!d->ocr_busy && !d->scan_recording && !d->pen_down && !d->pending_pen_start &&
+        if (!d_is_ocr_busy(d) && !d->scan_recording && !d->pen_down && !d->pending_pen_start &&
             a7_scan_session_is_pending(d->scan_sess)) {
             uint32_t rem = a7_scan_session_remaining_ms(d->scan_sess, now_ms);
             if (rem == 0u) {
@@ -1048,25 +1070,27 @@ static void on_app_tick(a7_app_t *app, uint64_t now_ms, void *ud) {
 
     /* Poll finalized study payload */
     bool got_final = false;
-    a7_study_payload_t pl;
-    memset(&pl, 0, sizeof(pl));
+    a7_study_payload_t *pl = NULL;
     pthread_mutex_lock(&d->mu);
     if (d->final_done) {
-        pl = d->pending_payload;
-        memset(&d->pending_payload, 0, sizeof(d->pending_payload));
-        d->final_done = false;
-        got_final = true;
+        pl = (a7_study_payload_t *)calloc(1, sizeof(*pl));
+        if (pl) {
+            *pl = d->pending_payload;
+            memset(&d->pending_payload, 0, sizeof(d->pending_payload));
+            d->final_done = false;
+            got_final = true;
+        }
     }
     pthread_mutex_unlock(&d->mu);
 
-    if (got_final) {
+    if (got_final && pl) {
         a7_study_payload_free(&d->last_payload);
-        d->last_payload = pl;
-        d->has_payload = pl.ok;
+        d->last_payload = *pl;
+        d->has_payload = pl->ok;
         sync_scan_controls(d);
 
-        if (pl.stitched_img.data && pl.stitched_img.w > 0 && pl.stitched_img.h > 0) {
-            a7_scan_gray_to_rgb565_fit(pl.stitched_img.data, pl.stitched_img.w, pl.stitched_img.h,
+        if (pl->stitched_img.data && pl->stitched_img.w > 0 && pl->stitched_img.h > 0) {
+            a7_scan_gray_to_rgb565_fit(pl->stitched_img.data, pl->stitched_img.w, pl->stitched_img.h,
                                        d->thumb_buf, DEMO_THUMB_W, DEMO_THUMB_H, 0x10A2u);
             d->showing_stitched_thumb = true;
             if (d->scan_hint) lv_obj_add_flag(d->scan_hint, LV_OBJ_FLAG_HIDDEN);
@@ -1082,19 +1106,20 @@ static void on_app_tick(a7_app_t *app, uint64_t now_ms, void *ud) {
         if (d->scan_meta_lbl) {
             lv_label_set_text_fmt(d->scan_meta_lbl,
                                   "%s · %u行+%u图 · %ux%u · %ums",
-                                  a7_ocr_format_name(pl.format),
-                                  pl.text_line_count, pl.figure_count,
-                                  pl.stitched_img.w, pl.stitched_img.h, pl.elapsed_ms);
+                                  a7_ocr_format_name(pl->format),
+                                  pl->text_line_count, pl->figure_count,
+                                  pl->stitched_img.w, pl->stitched_img.h, pl->elapsed_ms);
         }
         if (d->scan_res_lbl) {
-            if (pl.ok && pl.formatted_text[0] != '\0') {
-                lv_label_set_text(d->scan_res_lbl, pl.formatted_text);
+            if (pl->ok && pl->formatted_text[0] != '\0') {
+                lv_label_set_text(d->scan_res_lbl, pl->formatted_text);
                 lv_obj_set_style_text_color(d->scan_res_lbl, UI_COLOR(UI_COL_TEXT), 0);
             } else {
-                lv_label_set_text(d->scan_res_lbl, pl.error[0] ? pl.error : "未识别到文字，请重试");
+                lv_label_set_text(d->scan_res_lbl, pl->error[0] ? pl->error : "未识别到文字，请重试");
                 lv_obj_set_style_text_color(d->scan_res_lbl, UI_COLOR(UI_COL_ORANGE), 0);
             }
         }
+        free(pl);
         update_status_badge(d);
     }
 
@@ -1129,7 +1154,7 @@ static void on_app_tick(a7_app_t *app, uint64_t now_ms, void *ud) {
     }
 
     /* If user pressed pen while previous OCR was busy, seamlessly begin recording now */
-    if (d->pen_down && d->pending_pen_start && !d->ocr_busy && !d->scan_recording) {
+    if (d->pen_down && d->pending_pen_start && !d_is_ocr_busy(d) && !d->scan_recording) {
         d->pending_pen_start = false;
         start_pen_scan(d);
     }
@@ -1497,8 +1522,15 @@ int main(int argc, char **argv) {
     g_demo.app = a7_app_init(&cfg);
     if (!g_demo.app) {
         fprintf(stderr, "demo-scan-voice: a7_app_init failed\n");
+        bool used_npu = g_demo.ocr && a7_ocr_is_npu_ready(g_demo.ocr);
         a7_scan_session_destroy(g_demo.scan_sess);
         a7_ocr_deinit(g_demo.ocr);
+        pthread_mutex_destroy(&g_demo.scan_mu);
+        pthread_mutex_destroy(&g_demo.mu);
+        if (used_npu) {
+            fflush(NULL);
+            _exit(1);
+        }
         return 1;
     }
 

@@ -551,6 +551,7 @@ bool a7_audio_probe_wav(const char *wav_path, a7_wav_info_t *out) {
         if (body_pos < 0 || (uint64_t)body_pos > fsz_u64) break;
         uint64_t avail = fsz_u64 - (uint64_t)body_pos;
         if (memcmp(chdr, "fmt ", 4) == 0 && csz >= 16u && avail >= 16u) {
+            if (csz > 0x7FFFFFF0u) break;
             uint8_t fbuf[16];
             if (fread(fbuf, 1, sizeof(fbuf), fp) != sizeof(fbuf)) break;
             audio_fmt = read_le16(fbuf + 0);
@@ -560,16 +561,21 @@ bool a7_audio_probe_wav(const char *wav_path, a7_wav_info_t *out) {
             have_fmt = true;
             uint64_t skip = (uint64_t)(csz - 16u) + (uint64_t)(csz & 1u);
             if (skip > 0u) {
-                if (skip > avail - 16u || fseek(fp, (long)skip, SEEK_CUR) != 0) break;
+                if (skip > 0x7FFFFFF0ULL || skip > avail - 16u ||
+                    fseek(fp, (long)skip, SEEK_CUR) != 0) break;
             }
         } else if (memcmp(chdr, "data", 4) == 0) {
-            uint64_t eff = ((uint64_t)csz <= avail) ? (uint64_t)csz : avail;
-            out->data_bytes = (eff > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : (uint32_t)eff;
+            uint64_t eff = (csz <= 0x7FFFFFF0u && (uint64_t)csz <= avail)
+                               ? (uint64_t)csz
+                               : avail;
+            out->data_bytes = (eff > 0x7FFFFFF0ULL) ? 0x7FFFFFF0u : (uint32_t)eff;
             have_data = true;
             break;
         } else {
+            if (csz > 0x7FFFFFF0u) break;
             uint64_t skip = (uint64_t)csz + (uint64_t)(csz & 1u);
-            if (skip > avail || fseek(fp, (long)skip, SEEK_CUR) != 0) break;
+            if (skip > 0x7FFFFFF0ULL || skip > avail ||
+                fseek(fp, (long)skip, SEEK_CUR) != 0) break;
         }
     }
     fclose(fp);
@@ -622,6 +628,7 @@ bool a7_audio_play_wav_ex(const char *wav_path, const volatile bool *cancel_flag
         if (body_pos < 0 || (uint64_t)body_pos > fsz_u64) break;
         uint64_t avail = fsz_u64 - (uint64_t)body_pos;
         if (memcmp(chdr, "fmt ", 4) == 0 && csz >= 16u && avail >= 16u) {
+            if (csz > 0x7FFFFFF0u) break;
             uint8_t fbuf[16];
             if (fread(fbuf, 1, sizeof(fbuf), fp) != sizeof(fbuf)) break;
             fmt = read_le16(fbuf + 0);
@@ -631,16 +638,21 @@ bool a7_audio_play_wav_ex(const char *wav_path, const volatile bool *cancel_flag
             have_fmt = true;
             uint64_t skip = (uint64_t)(csz - 16u) + (uint64_t)(csz & 1u);
             if (skip > 0u) {
-                if (skip > avail - 16u || fseek(fp, (long)skip, SEEK_CUR) != 0) break;
+                if (skip > 0x7FFFFFF0ULL || skip > avail - 16u ||
+                    fseek(fp, (long)skip, SEEK_CUR) != 0) break;
             }
         } else if (memcmp(chdr, "data", 4) == 0) {
-            uint64_t eff = ((uint64_t)csz <= avail) ? (uint64_t)csz : avail;
-            data_bytes = (eff > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : (uint32_t)eff;
+            uint64_t eff = (csz <= 0x7FFFFFF0u && (uint64_t)csz <= avail)
+                               ? (uint64_t)csz
+                               : avail;
+            data_bytes = (eff > 0x7FFFFFF0ULL) ? 0x7FFFFFF0u : (uint32_t)eff;
             have_data = true;
             break;
         } else {
+            if (csz > 0x7FFFFFF0u) break;
             uint64_t skip = (uint64_t)csz + (uint64_t)(csz & 1u);
-            if (skip > avail || fseek(fp, (long)skip, SEEK_CUR) != 0) break;
+            if (skip > 0x7FFFFFF0ULL || skip > avail ||
+                fseek(fp, (long)skip, SEEK_CUR) != 0) break;
         }
     }
     if (!have_fmt || !have_data || fmt != 1 || bits != 16 ||
