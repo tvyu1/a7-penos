@@ -153,3 +153,8 @@
 - [x] `src/ai_parse.c` & `tools/a7_doctor.c`：收紧 `172.` 内网判断为标准 RFC 1918 `172.16.0.0/12`；`ai_parse.c` 忽略孤立 UTF-16 代理项并校验 `json_val_to_int()` 的 `ERANGE`/`INT_MIN..INT_MAX`
 - [x] `scripts/stage2/build_rootfs_b.sh`：最终 `DT_NEEDED` 严格校验覆盖 `/usr/share/a7os/apps` 全部内置应用
 - [x] `tests/test_core.c`：新增 `test_v10_rfc1918_srs_clamp_and_prefs_edges()` 覆盖 `172.16/12` 边界、UTF-16 代理对/孤立项、SRS 异常值钳制与 `prefs` 边界
+
+### Phase 23：全仓库收尾审计（IPC 代理项对齐、核心算子复核与文档数据同步）
+- [x] `src/sys_ipc_parse.c`：`parse_jstr()` 对齐全仓库 UTF-16 规则，忽略孤立高低代理项
+- [x] 复核 `src/scan_math.c`、`src/scan_stitch.c`、`src/scan_tenline.c`、`src/sys_wifi_parse.c`、`src/a7_playerd_ctl.c`、`src/sys_ipc.c`、`src/sys_log.c`、`src/hal_display.c`、`src/hal_input.c`、`src/hal_gesture.c`、`src/hal_audio.c` 与 `tools/a7_boot_key.c`（确认原子写、边界校验与信号安全均就绪）
+- [x] `README.md`：同步 Slot B 镜像 `DT_NEEDED` 终检统计为 `73 ELF, 226 DT_NEEDED 0 missing`
