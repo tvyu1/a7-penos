@@ -51,7 +51,7 @@ cmd_install() {
         exit 1
     fi
     # Guard against path traversal and symlinks/hardlinks/devices in archive
-    if tar -tzf "$pkg" 2>/dev/null | grep -Eq '(^/|^\.\./|/\.\./|/\.\.$)'; then
+    if tar -tzf "$pkg" 2>/dev/null | grep -Eq '(^/|(^|/)\.\.(/|$))'; then
         echo "a7-pkg: unsafe archive path detected" >&2
         exit 1
     fi

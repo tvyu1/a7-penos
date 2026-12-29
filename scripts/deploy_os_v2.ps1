@@ -1,9 +1,9 @@
 <#
 .SYNOPSIS
-    A7-PenOS v2.1 Safe Incremental ADB Deployer (Slot B Only)
+    A7-PenOS v2.2 Safe Incremental ADB Deployer (Slot B Only)
 
 .DESCRIPTION
-    Deploys freshly compiled ARMv7 binaries, OS services, and all 8 first-party
+    Deploys freshly compiled ARMv7 binaries, OS services, and all 9 first-party
     native LVGL apps to a connected Youdao Dictionary Pen A7 running Slot B.
     - Strictly refuses to write if the pen is booted on Stock Slot A.
     - Safely pauses a7-watchdog.sh via /tmp/a7os.pause before replacing binaries.
@@ -51,7 +51,7 @@ Write-Host "[3/5] Pausing watchdog and stopping a7-shell cleanly..." -Foreground
 Invoke-Adb @("shell", "touch /tmp/a7os.pause && killall a7-shell 2>/dev/null || true; sleep 1") | Out-Null
 
 try {
-    Write-Host "[4/5] Deploying OS binaries, services, and 8 first-party apps..." -ForegroundColor Cyan
+    Write-Host "[4/5] Deploying OS binaries, services, and 9 first-party apps..." -ForegroundColor Cyan
     $binList = @("a7-shell", "a7-ctl", "a7-doctor", "a7-ocr", "a7-asr", "a7-ai")
     foreach ($b in $binList) {
         $local = Join-Path $ArmDir $b
@@ -65,6 +65,7 @@ try {
     $scripts = @(
         @{ Local = "rootfs-overlay\usr\bin\a7-timesync.sh"; Remote = "/usr/bin/a7-timesync.sh" },
         @{ Local = "rootfs-overlay\usr\bin\a7-pkg";         Remote = "/usr/bin/a7-pkg" },
+        @{ Local = "rootfs-overlay\usr\bin\a7-backup";      Remote = "/usr/bin/a7-backup" },
         @{ Local = "rootfs-overlay\etc\init.d\S25timesync"; Remote = "/etc/init.d/S25timesync" }
     )
     foreach ($s in $scripts) {
@@ -83,6 +84,7 @@ try {
         @{ Id = "a7-clock";        Dir = "a7_clock" },
         @{ Id = "a7-reader";       Dir = "a7_reader" },
         @{ Id = "a7-recorder";     Dir = "a7_recorder" },
+        @{ Id = "a7-term";         Dir = "a7_term" },
         @{ Id = "demo-scan-voice"; Dir = "demo_scan_voice" }
     )
     foreach ($a in $apps) {
@@ -106,4 +108,4 @@ finally {
 
 Write-Host "`nRunning live /usr/bin/a7-doctor health check:" -ForegroundColor Cyan
 & adb -s $Serial shell "/usr/bin/a7-doctor"
-Write-Host "`nA7-PenOS v2.1 deploy completed!" -ForegroundColor Green
+Write-Host "`nA7-PenOS v2.2 deploy completed!" -ForegroundColor Green

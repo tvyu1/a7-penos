@@ -326,6 +326,7 @@ install_builtin_app "a7-calc"         "a7_calc"
 install_builtin_app "a7-clock"        "a7_clock"
 install_builtin_app "a7-reader"       "a7_reader"
 install_builtin_app "a7-recorder"     "a7_recorder"
+install_builtin_app "a7-term"         "a7_term"
 install_builtin_app "demo-scan-voice" "demo_scan_voice"
 if [ -f /etc/ssl/certs/ca-certificates.crt ]; then
     mkdir -p "$STAGING/etc/ssl/certs"

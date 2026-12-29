@@ -1,4 +1,5 @@
 #include "ui/ui_control_center.h"
+#include "a7os/notify.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -16,11 +17,17 @@
 #define CC_WLAN_STATE    "/sys/class/net/wlan0/operstate"
 #define CC_DEBUG_LOG_F   "/userdata/a7os/debug_log"
 
+typedef enum {
+    CC_VIEW_MAIN   = 0,
+    CC_VIEW_DEBUG  = 1,
+    CC_VIEW_NOTIFY = 2,
+} cc_view_t;
+
 static a7_cc_config_t s_cfg;
 static bool           s_inited = false;
 static bool           s_open = false;
 static bool           s_dragging = false;
-static bool           s_debug_expanded = false;
+static cc_view_t      s_view = CC_VIEW_MAIN;
 static bool           s_syncing = false;
 static int            s_saved_vol = 20;
 static bool           s_led_on = false;
@@ -33,6 +40,8 @@ static lv_image_dsc_t s_prev_dsc;
 /* Root & header widgets */
 static lv_obj_t *s_panel = NULL;
 static lv_obj_t *s_hdr_info = NULL;
+static lv_obj_t *s_ntf_toggle_btn = NULL;
+static lv_obj_t *s_ntf_toggle_lbl = NULL;
 static lv_obj_t *s_dbg_toggle_btn = NULL;
 static lv_obj_t *s_dbg_toggle_lbl = NULL;
 
@@ -69,6 +78,11 @@ static lv_obj_t *s_led_btn = NULL;
 static lv_obj_t *s_led_lbl = NULL;
 static lv_obj_t *s_ov_btn = NULL;
 static lv_obj_t *s_ov_lbl = NULL;
+
+/* Notification Drawer */
+static lv_obj_t *s_notify_view = NULL;
+static lv_obj_t *s_ntf_hdr_lbl = NULL;
+static lv_obj_t *s_ntf_list = NULL;
 
 /* ---------------- Utility & Hardware Helpers ---------------- */
 
@@ -257,21 +271,157 @@ static void set_tile_state(lv_obj_t *btn, lv_obj_t *lbl, bool active,
     lv_obj_set_style_text_color(lbl, lv_color_hex(active ? 0xFFFFFFu : 0xC8CDD8u), 0);
 }
 
+static void sync_notify_toggle_badge(void) {
+    if (!s_ntf_toggle_btn || !s_ntf_toggle_lbl) return;
+    size_t unread = a7_notify_unread_count();
+    if (unread > 0u) {
+        lv_obj_set_style_bg_color(s_ntf_toggle_btn, lv_color_hex(0x2563EBu), 0);
+        lv_label_set_text_fmt(s_ntf_toggle_lbl, "通知 %u", (unsigned)unread);
+        lv_obj_set_style_text_color(s_ntf_toggle_lbl, lv_color_hex(0xFFFFFFu), 0);
+    } else if (s_view == CC_VIEW_NOTIFY) {
+        lv_obj_set_style_bg_color(s_ntf_toggle_btn, lv_color_hex(0x2563EBu), 0);
+        lv_label_set_text(s_ntf_toggle_lbl, "通知");
+        lv_obj_set_style_text_color(s_ntf_toggle_lbl, lv_color_hex(0xFFFFFFu), 0);
+    } else {
+        lv_obj_set_style_bg_color(s_ntf_toggle_btn, lv_color_hex(0x202432u), 0);
+        lv_label_set_text(s_ntf_toggle_lbl, "通知");
+        lv_obj_set_style_text_color(s_ntf_toggle_lbl, lv_color_hex(0xD1D5DBu), 0);
+    }
+}
+
+static void rebuild_notify_view(void) {
+    if (!s_notify_view || !s_ntf_list || !s_ntf_hdr_lbl) return;
+
+    (void)a7_notify_mark_all_read();
+
+    a7_notify_item_t *items =
+        (a7_notify_item_t *)calloc(A7_NOTIFY_MAX_ITEMS, sizeof(*items));
+    size_t count = items ? a7_notify_list(items, A7_NOTIFY_MAX_ITEMS) : 0u;
+
+    lv_label_set_text_fmt(s_ntf_hdr_lbl, "系统通知 (%u)", (unsigned)count);
+    lv_obj_clean(s_ntf_list);
+
+    const lv_font_t *f14 = s_cfg.font_14;
+    const lv_font_t *f12 = s_cfg.font_12 ? s_cfg.font_12 : s_cfg.font_14;
+
+    if (count == 0u) {
+        lv_obj_t *empty_box = lv_obj_create(s_ntf_list);
+        lv_obj_remove_style_all(empty_box);
+        lv_obj_set_size(empty_box, 596, 78);
+        lv_obj_remove_flag(empty_box, LV_OBJ_FLAG_SCROLLABLE);
+
+        lv_obj_t *elbl = lv_label_create(empty_box);
+        lv_label_set_text(elbl, "暂无系统通知");
+        if (f14) lv_obj_set_style_text_font(elbl, f14, 0);
+        lv_obj_set_style_text_color(elbl, lv_color_hex(0x6B7280u), 0);
+        lv_obj_center(elbl);
+    } else {
+        for (size_t i = 0u; i < count; i++) {
+            uint32_t accent = 0x3B82F6u; /* INFO: blue */
+            if (items[i].level == A7_NOTIFY_WARN) accent = 0xF59E0Bu; /* WARN: amber */
+            else if (items[i].level == A7_NOTIFY_ERR) accent = 0xEF4444u; /* ERR: red */
+
+            lv_obj_t *card = lv_obj_create(s_ntf_list);
+            lv_obj_remove_style_all(card);
+            lv_obj_set_size(card, 596, LV_SIZE_CONTENT);
+            lv_obj_set_style_bg_color(card, lv_color_hex(0x1B1E28u), 0);
+            lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
+            lv_obj_set_style_radius(card, 9, 0);
+            lv_obj_set_style_clip_corner(card, true, 0);
+            lv_obj_set_style_pad_right(card, 8, 0);
+            lv_obj_set_style_pad_column(card, 8, 0);
+            lv_obj_set_flex_flow(card, LV_FLEX_FLOW_ROW);
+            lv_obj_set_flex_align(card, LV_FLEX_ALIGN_START,
+                                  LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+            lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+
+            lv_obj_t *stripe = lv_obj_create(card);
+            lv_obj_remove_style_all(stripe);
+            lv_obj_set_size(stripe, 4, 34);
+            lv_obj_set_style_bg_color(stripe, lv_color_hex(accent), 0);
+            lv_obj_set_style_bg_opa(stripe, LV_OPA_COVER, 0);
+            lv_obj_remove_flag(stripe, LV_OBJ_FLAG_SCROLLABLE);
+
+            lv_obj_t *col = lv_obj_create(card);
+            lv_obj_remove_style_all(col);
+            lv_obj_set_size(col, 574, LV_SIZE_CONTENT);
+            lv_obj_set_style_pad_ver(col, 4, 0);
+            lv_obj_set_style_pad_row(col, 2, 0);
+            lv_obj_set_flex_flow(col, LV_FLEX_FLOW_COLUMN);
+            lv_obj_set_flex_align(col, LV_FLEX_ALIGN_START,
+                                  LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
+            lv_obj_remove_flag(col, LV_OBJ_FLAG_SCROLLABLE);
+
+            lv_obj_t *top = lv_obj_create(col);
+            lv_obj_remove_style_all(top);
+            lv_obj_set_size(top, 574, LV_SIZE_CONTENT);
+            lv_obj_set_style_pad_column(top, 6, 0);
+            lv_obj_set_flex_flow(top, LV_FLEX_FLOW_ROW);
+            lv_obj_set_flex_align(top, LV_FLEX_ALIGN_START,
+                                  LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+            lv_obj_remove_flag(top, LV_OBJ_FLAG_SCROLLABLE);
+
+            lv_obj_t *pill = lv_obj_create(top);
+            lv_obj_remove_style_all(pill);
+            lv_obj_set_size(pill, LV_SIZE_CONTENT, 16);
+            lv_obj_set_style_bg_color(pill, lv_color_hex(0x252B3Bu), 0);
+            lv_obj_set_style_bg_opa(pill, LV_OPA_COVER, 0);
+            lv_obj_set_style_radius(pill, 6, 0);
+            lv_obj_set_style_pad_hor(pill, 5, 0);
+            lv_obj_remove_flag(pill, LV_OBJ_FLAG_SCROLLABLE);
+
+            lv_obj_t *plbl = lv_label_create(pill);
+            lv_label_set_text(plbl, items[i].app[0] ? items[i].app : "系统");
+            if (f12) lv_obj_set_style_text_font(plbl, f12, 0);
+            lv_obj_set_style_text_color(plbl, lv_color_hex(accent), 0);
+            lv_obj_center(plbl);
+
+            lv_obj_t *tlbl = lv_label_create(top);
+            lv_obj_set_flex_grow(tlbl, 1);
+            lv_label_set_long_mode(tlbl, LV_LABEL_LONG_DOT);
+            lv_label_set_text(tlbl, items[i].title[0] ? items[i].title : "通知");
+            if (f12) lv_obj_set_style_text_font(tlbl, f12, 0);
+            lv_obj_set_style_text_color(tlbl, lv_color_hex(0xF3F4F6u), 0);
+
+            if (items[i].body[0] != '\0') {
+                lv_obj_t *blbl = lv_label_create(col);
+                lv_obj_set_width(blbl, 574);
+                lv_label_set_long_mode(blbl, LV_LABEL_LONG_DOT);
+                lv_label_set_text(blbl, items[i].body);
+                if (f12) lv_obj_set_style_text_font(blbl, f12, 0);
+                lv_obj_set_style_text_color(blbl, lv_color_hex(0x9CA3AFu), 0);
+            }
+        }
+    }
+
+    free(items);
+}
+
 static void sync_drawer_visibility(void) {
     if (!s_main_view || !s_debug_view) return;
-    if (s_debug_expanded) {
+    if (s_view == CC_VIEW_DEBUG) {
         lv_obj_add_flag(s_main_view, LV_OBJ_FLAG_HIDDEN);
+        if (s_notify_view) lv_obj_add_flag(s_notify_view, LV_OBJ_FLAG_HIDDEN);
         lv_obj_remove_flag(s_debug_view, LV_OBJ_FLAG_HIDDEN);
         lv_obj_set_style_bg_color(s_dbg_toggle_btn, lv_color_hex(0x2F7CF6u), 0);
         lv_label_set_text(s_dbg_toggle_lbl, "调试 ▲");
         lv_obj_set_style_text_color(s_dbg_toggle_lbl, lv_color_hex(0xFFFFFFu), 0);
+    } else if (s_view == CC_VIEW_NOTIFY && s_notify_view) {
+        lv_obj_add_flag(s_main_view, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(s_debug_view, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_flag(s_notify_view, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_style_bg_color(s_dbg_toggle_btn, lv_color_hex(0x202432u), 0);
+        lv_label_set_text(s_dbg_toggle_lbl, "调试 ▼");
+        lv_obj_set_style_text_color(s_dbg_toggle_lbl, lv_color_hex(0xD1D5DBu), 0);
     } else {
         lv_obj_add_flag(s_debug_view, LV_OBJ_FLAG_HIDDEN);
+        if (s_notify_view) lv_obj_add_flag(s_notify_view, LV_OBJ_FLAG_HIDDEN);
         lv_obj_remove_flag(s_main_view, LV_OBJ_FLAG_HIDDEN);
         lv_obj_set_style_bg_color(s_dbg_toggle_btn, lv_color_hex(0x202432u), 0);
         lv_label_set_text(s_dbg_toggle_lbl, "调试 ▼");
         lv_obj_set_style_text_color(s_dbg_toggle_lbl, lv_color_hex(0xD1D5DBu), 0);
     }
+    sync_notify_toggle_badge();
 }
 
 static void sync_media_card(void) {
@@ -381,6 +531,7 @@ void a7_cc_refresh(void) {
     bool ov_en = s_cfg.get_overlay_enabled ? s_cfg.get_overlay_enabled(s_cfg.ud) : false;
     set_tile_state(s_ov_btn, s_ov_lbl, ov_en, 0x2F7CF6u, "悬浮窗 开", "悬浮窗 关");
 
+    sync_notify_toggle_badge();
     sync_media_card();
     s_syncing = false;
     s_last_refresh_ms = cc_now_ms();
@@ -390,7 +541,33 @@ void a7_cc_refresh(void) {
 
 static void on_dbg_toggle_clicked(lv_event_t *e) {
     (void)e;
-    s_debug_expanded = !s_debug_expanded;
+    s_view = (s_view == CC_VIEW_DEBUG) ? CC_VIEW_MAIN : CC_VIEW_DEBUG;
+    sync_drawer_visibility();
+    a7_cc_refresh();
+}
+
+static void on_ntf_toggle_clicked(lv_event_t *e) {
+    (void)e;
+    if (s_view == CC_VIEW_NOTIFY) {
+        s_view = CC_VIEW_MAIN;
+    } else {
+        s_view = CC_VIEW_NOTIFY;
+        rebuild_notify_view();
+    }
+    sync_drawer_visibility();
+    a7_cc_refresh();
+}
+
+static void on_ntf_clear_clicked(lv_event_t *e) {
+    (void)e;
+    (void)a7_notify_clear();
+    rebuild_notify_view();
+    sync_notify_toggle_badge();
+}
+
+static void on_ntf_back_clicked(lv_event_t *e) {
+    (void)e;
+    s_view = CC_VIEW_MAIN;
     sync_drawer_visibility();
     a7_cc_refresh();
 }
@@ -599,7 +776,7 @@ void a7_cc_init(lv_obj_t *layer_top, const a7_cc_config_t *cfg) {
     s_inited = true;
     s_open = false;
     s_dragging = false;
-    s_debug_expanded = false;
+    s_view = CC_VIEW_MAIN;
 
     memset(&s_prev_dsc, 0, sizeof(s_prev_dsc));
     s_prev_dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
@@ -647,6 +824,11 @@ void a7_cc_init(lv_obj_t *layer_top, const a7_cc_config_t *cfg) {
     s_dbg_toggle_btn = make_btn(s_panel, 74, 22, "调试 ▼", 0x202432u, 0xD1D5DBu, f12, 11, &s_dbg_toggle_lbl);
     lv_obj_set_pos(s_dbg_toggle_btn, rx, 4);
     lv_obj_add_event_cb(s_dbg_toggle_btn, on_dbg_toggle_clicked, LV_EVENT_CLICKED, NULL);
+
+    rx -= 74;
+    s_ntf_toggle_btn = make_btn(s_panel, 68, 22, "通知", 0x202432u, 0xD1D5DBu, f12, 11, &s_ntf_toggle_lbl);
+    lv_obj_set_pos(s_ntf_toggle_btn, rx, 4);
+    lv_obj_add_event_cb(s_ntf_toggle_btn, on_ntf_toggle_clicked, LV_EVENT_CLICKED, NULL);
 
     /* ==================== MAIN VIEW (y=30..158) ==================== */
     s_main_view = lv_obj_create(s_panel);
@@ -811,6 +993,63 @@ void a7_cc_init(lv_obj_t *layer_top, const a7_cc_config_t *cfg) {
 
     lv_obj_add_flag(s_debug_view, LV_OBJ_FLAG_HIDDEN);
 
+    /* ==================== NOTIFICATION DRAWER (y=30..156) ==================== */
+    s_notify_view = lv_obj_create(s_panel);
+    lv_obj_remove_style_all(s_notify_view);
+    lv_obj_set_pos(s_notify_view, 10, 30);
+    lv_obj_set_size(s_notify_view, A7_CC_W - 20, 126);
+    lv_obj_set_style_bg_color(s_notify_view, lv_color_hex(0x13161Fu), 0);
+    lv_obj_set_style_bg_opa(s_notify_view, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(s_notify_view, 15, 0);
+    lv_obj_set_style_pad_hor(s_notify_view, 10, 0);
+    lv_obj_set_style_pad_ver(s_notify_view, 6, 0);
+    lv_obj_set_style_pad_row(s_notify_view, 5, 0);
+    lv_obj_set_flex_flow(s_notify_view, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(s_notify_view, LV_FLEX_ALIGN_START,
+                          LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_remove_flag(s_notify_view, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *nhdr = lv_obj_create(s_notify_view);
+    lv_obj_remove_style_all(nhdr);
+    lv_obj_set_size(nhdr, 600, 24);
+    lv_obj_set_flex_flow(nhdr, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(nhdr, LV_FLEX_ALIGN_SPACE_BETWEEN,
+                          LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_remove_flag(nhdr, LV_OBJ_FLAG_SCROLLABLE);
+
+    s_ntf_hdr_lbl = lv_label_create(nhdr);
+    if (f12) lv_obj_set_style_text_font(s_ntf_hdr_lbl, f12, 0);
+    lv_obj_set_style_text_color(s_ntf_hdr_lbl, lv_color_hex(0xE5E7EBu), 0);
+    lv_label_set_text(s_ntf_hdr_lbl, "系统通知 (0)");
+
+    lv_obj_t *nacts = lv_obj_create(nhdr);
+    lv_obj_remove_style_all(nacts);
+    lv_obj_set_size(nacts, LV_SIZE_CONTENT, 22);
+    lv_obj_set_style_pad_column(nacts, 6, 0);
+    lv_obj_set_flex_flow(nacts, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(nacts, LV_FLEX_ALIGN_END,
+                          LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_remove_flag(nacts, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *b_ntf_clr = make_btn(nacts, 66, 22, "全部清空", 0x2D2026u, 0xFCA5A5u, f12, 9, NULL);
+    lv_obj_add_event_cb(b_ntf_clr, on_ntf_clear_clicked, LV_EVENT_CLICKED, NULL);
+
+    lv_obj_t *b_ntf_back = make_btn(nacts, 76, 22, "返回主面板", 0x232736u, 0xD1D5DBu, f12, 9, NULL);
+    lv_obj_add_event_cb(b_ntf_back, on_ntf_back_clicked, LV_EVENT_CLICKED, NULL);
+
+    s_ntf_list = lv_obj_create(s_notify_view);
+    lv_obj_remove_style_all(s_ntf_list);
+    lv_obj_set_size(s_ntf_list, 600, 85);
+    lv_obj_set_style_pad_row(s_ntf_list, 5, 0);
+    lv_obj_set_flex_flow(s_ntf_list, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(s_ntf_list, LV_FLEX_ALIGN_START,
+                          LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_add_flag(s_ntf_list, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_scroll_dir(s_ntf_list, LV_DIR_VER);
+    lv_obj_set_scrollbar_mode(s_ntf_list, LV_SCROLLBAR_MODE_OFF);
+
+    lv_obj_add_flag(s_notify_view, LV_OBJ_FLAG_HIDDEN);
+
     /* Bottom pull handle pill */
     lv_obj_t *handle = lv_obj_create(s_panel);
     lv_obj_remove_style_all(handle);
@@ -829,16 +1068,53 @@ void a7_cc_deinit(void) {
         lv_obj_delete(s_panel);
         s_panel = NULL;
     }
+    s_hdr_info = NULL;
+    s_ntf_toggle_btn = NULL;
+    s_ntf_toggle_lbl = NULL;
+    s_dbg_toggle_btn = NULL;
+    s_dbg_toggle_lbl = NULL;
+    s_main_view = NULL;
+    s_prev_img = NULL;
+    s_prev_badge = NULL;
+    s_prev_badge_lbl = NULL;
+    s_m_title = NULL;
+    s_m_sub = NULL;
+    s_m_time = NULL;
+    s_m_bar = NULL;
+    s_m_play_btn = NULL;
+    s_m_play_lbl = NULL;
+    s_br_sl = NULL;
+    s_br_val = NULL;
+    s_vol_sl = NULL;
+    s_vol_val = NULL;
+    s_mute_btn = NULL;
+    s_mute_lbl = NULL;
+    s_wifi_btn = NULL;
+    s_wifi_lbl = NULL;
+    s_debug_view = NULL;
+    s_adb_btn = NULL;
+    s_adb_lbl = NULL;
+    s_ssh_btn = NULL;
+    s_ssh_lbl = NULL;
+    s_log_btn = NULL;
+    s_log_lbl = NULL;
+    s_led_btn = NULL;
+    s_led_lbl = NULL;
+    s_ov_btn = NULL;
+    s_ov_lbl = NULL;
+    s_notify_view = NULL;
+    s_ntf_hdr_lbl = NULL;
+    s_ntf_list = NULL;
     s_inited = false;
     s_open = false;
     s_dragging = false;
-    s_debug_expanded = false;
+    s_view = CC_VIEW_MAIN;
 }
 
 void a7_cc_set_drag_y(int32_t offset_y) {
     if (!s_panel) return;
     if (!s_dragging && !s_open) {
-        s_debug_expanded = false;
+        s_view = CC_VIEW_MAIN;
         sync_drawer_visibility();
         a7_cc_refresh();
         lv_obj_remove_flag(s_panel, LV_OBJ_FLAG_HIDDEN);
@@ -853,7 +1129,7 @@ void a7_cc_set_drag_y(int32_t offset_y) {
 void a7_cc_open(bool animate) {
     if (!s_panel) return;
     if (!s_open && !s_dragging) {
-        s_debug_expanded = false;
+        s_view = CC_VIEW_MAIN;
         sync_drawer_visibility();
     }
     a7_cc_refresh();
@@ -883,7 +1159,7 @@ void a7_cc_close(bool animate) {
     bool was = s_open || s_dragging;
     s_open = false;
     s_dragging = false;
-    s_debug_expanded = false;
+    s_view = CC_VIEW_MAIN;
     sync_drawer_visibility();
     lv_anim_delete(s_panel, anim_y_cb);
     if (animate) {

@@ -51,6 +51,13 @@ size_t a7_dict_search_prefix(const char *prefix,
                              a7_dict_entry_t *out,
                              size_t max_out);
 
+/* Reverse Chinese-to-English lookup against built-in and custom Chinese definitions.
+ * Prioritizes exact gloss segment matches before general substring matches,
+ * deduplicates by English word, and returns match count [0..max_out]. */
+size_t a7_dict_search_cn(const char *cn_query,
+                         a7_dict_entry_t *out,
+                         size_t max_out);
+
 /* Load optional custom TSV dictionary: word<TAB>phonetic<TAB>pos<TAB>meaning[<TAB>example] */
 bool   a7_dict_load_custom(const char *tsv_path);
 size_t a7_dict_custom_count(void);
