@@ -1,4 +1,4 @@
-# A7-PenOS v2.1 完整操作系统开发总表与跨窗口接力账本
+# A7-PenOS v2.2 完整操作系统开发总表与跨窗口接力账本
 
 > **设备目标**：有道词典笔 A7（Rockchip RV1106G 单核 ARMv7-A NEON，uClibc-ng，90.0 MiB RAM / 0 Swap，640×172 RGB565 DRM）
 > **当前环境**：无实机连接（全程离线开发、宿主机 TDD 单元测试、宿主机无头 LVGL `640×172` 渲染截图目检、ARMv7 多核交叉编译、离线 `rootfs_b.ext4` 整包构建与 `e2fsck -fn` 校验）
@@ -158,3 +158,16 @@
 - [x] `src/sys_ipc_parse.c`：`parse_jstr()` 对齐全仓库 UTF-16 规则，忽略孤立高低代理项
 - [x] 复核 `src/scan_math.c`、`src/scan_stitch.c`、`src/scan_tenline.c`、`src/sys_wifi_parse.c`、`src/a7_playerd_ctl.c`、`src/sys_ipc.c`、`src/sys_log.c`、`src/hal_display.c`、`src/hal_input.c`、`src/hal_gesture.c`、`src/hal_audio.c` 与 `tools/a7_boot_key.c`（确认原子写、边界校验与信号安全均就绪）
 - [x] `README.md`：同步 Slot B 镜像 `DT_NEEDED` 终检统计为 `73 ELF, 226 DT_NEEDED 0 missing`
+
+---
+
+## v2.2 系统核心体验跃升（Phase 24：中文拼音输入法、剪贴板/通知总线、系统终端与 16,200 次 ASan Fuzz）
+
+### Phase 24：A7-PenOS v2.2 完整系统能力补齐
+- [x] **纯 C11 中文拼音输入法引擎**（`include/a7os/pinyin.h` + `src/ime_pinyin.c`）：414 标准普通话音节（严格字典序二分）、2,725 常用汉字、742 高频 2–4 字词组、5 级候选排序（整词/首字母缩写/全音节/前缀音节/最长前导音节）与零重复表下一字联想，ARM 体积仅 ~37 KB `.rodata`
+- [x] **全局软键盘升级中文拼音与剪贴板粘贴**（`src/ui/ui_kbd.c`）：新增第 4 模式「拼音」（顶部 26px 横滑候选/联想条 + 一键 `拼`/`abc`/`123` 切换 + 顶栏 `粘贴` 按钮），候选条与实时输入预览使用 `&a7_font_ft_14` 全字库回退（无头 `640×172` 目检 0 豆腐块、0 折行）
+- [x] **系统剪贴板与全局通知总线**（`include/a7os/clipboard.h` + `src/sys_clipboard.c`、`include/a7os/notify.h` + `src/sys_notify.c`）：12 条历史去重剪贴板与 16 条分级通知（INFO/WARN/ERR），均采用 `mkstemp` + `fchmod(0600)` + `fsync` + `rename` 原子持久化；接入下拉控制中心「通知」抽屉（含未读角标与一键清空）、低电量告警推送及 `a7-ctl clip` / `a7-ctl notify` IPC 命令
+- [x] **离线汉英反查**（`a7_dict_search_cn()` in `src/dict_local.c` + `apps/a7_vocab/main.c`）：输入中文（配合拼音键盘）毫秒级离线反查英文单词，按词条精确度排序去重
+- [x] **第 9 款第一方原生 App：`apps/a7_term/`（系统终端与体检备份）** + `/usr/bin/a7-backup`：三标签（终端快捷命令与自由输入 / `a7-doctor --json` 图形体检 / 安全不含密钥备份校验与二步确认恢复），同步完成 16 个 BusyBox `ash` 脚本 POSIX 体检并修复 `a7-timesync.sh` 两处 GNU `sed`/`awk` 移植性隐患
+- [x] **16,200 次确定性 ASan/UBSan Fuzz 压测套件**（`tests/test_fuzz.c` + `make fuzz-test`）：覆盖全系统 16 个解析与存储模块，实战捕获并彻底修复了 `src/scan_math.c` `utf8_next()` 遇到超长 UTF-8 编码（`0xC1 0xA1`）触发的真实死循环缺陷
+- [x] **9 应用终版 `rootfs_b.ext4` 校验**：`a7-shell` 保持纯 C11 零 `libstdc++`（1.3 MiB，仅依赖 `libdrm.so.2` + `libc.so.0`），74 ELF / 228 `DT_NEEDED` 0 缺失，40 MiB Staging，`e2fsck -fn` 0 错误
