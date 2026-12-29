@@ -768,6 +768,9 @@ void ui_manager_on_back(void) {
     if (!s_ctx) {
         return;
     }
+    if (ui_lockscreen_is_visible()) {
+        return;
+    }
     if (ui_manager_has_modal()) {
         ui_manager_close_modal();
         return;

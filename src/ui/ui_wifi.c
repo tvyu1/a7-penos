@@ -93,6 +93,9 @@ static void apply_kb_layer(int layer) {
 }
 
 static void hide_pw_overlay(void) {
+    if (s_pw_ta) {
+        lv_textarea_set_text(s_pw_ta, "");
+    }
     if (s_pw_overlay) {
         lv_obj_add_flag(s_pw_overlay, LV_OBJ_FLAG_HIDDEN);
     }

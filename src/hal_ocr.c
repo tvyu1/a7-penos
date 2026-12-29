@@ -619,21 +619,30 @@ static void write_ocr_curl_escaped(FILE *fp, const char *s) {
 
 static bool recognize_file_external(a7_ocr_t *ocr, const char *pgm_path,
                                     a7_ocr_result_t *out) {
-    char resp[4096];
+    size_t resp_sz = 4096u;
+    char *resp = (char *)malloc(resp_sz);
+    if (!resp) {
+        snprintf(out->error, sizeof(out->error), "oom");
+        return false;
+    }
+    resp[0] = '\0';
     int exit_code = -1;
 
     if (ocr->cfg.provider == A7_OCR_PROVIDER_HOOK) {
         if (access(ocr->cfg.hook_cmd, X_OK) != 0) {
             snprintf(out->error, sizeof(out->error), "hook missing: %.140s", ocr->cfg.hook_cmd);
+            free(resp);
             return false;
         }
         char *argv[] = { (char *)ocr->cfg.hook_cmd, (char *)pgm_path, NULL };
-        if (!run_cmd_capture(argv, resp, sizeof(resp), &exit_code)) {
+        if (!run_cmd_capture(argv, resp, resp_sz, &exit_code)) {
             snprintf(out->error, sizeof(out->error), "hook failed rc=%d", exit_code);
+            free(resp);
             return false;
         }
         a7_ocr_clean_text(resp);
         snprintf(out->text, sizeof(out->text), "%.*s", (int)(sizeof(out->text) - 1u), resp);
+        free(resp);
         out->ok = out->text[0] != '\0';
         if (!out->ok) {
             snprintf(out->error, sizeof(out->error), "hook returned empty text");
@@ -644,10 +653,12 @@ static bool recognize_file_external(a7_ocr_t *ocr, const char *pgm_path,
     if (ocr->cfg.provider == A7_OCR_PROVIDER_HTTP_API) {
         if (ocr->cfg.url[0] == '\0') {
             snprintf(out->error, sizeof(out->error), "ocr.conf url is empty");
+            free(resp);
             return false;
         }
         if (access("/usr/bin/curl", X_OK) != 0) {
             snprintf(out->error, sizeof(out->error), "/usr/bin/curl not installed");
+            free(resp);
             return false;
         }
 
@@ -655,6 +666,7 @@ static bool recognize_file_external(a7_ocr_t *ocr, const char *pgm_path,
             for (const char *p = ocr->cfg.api_key; *p; p++) {
                 if (*p == '\r' || *p == '\n') {
                     snprintf(out->error, sizeof(out->error), "invalid api_key (CR/LF forbidden)");
+                    free(resp);
                     return false;
                 }
             }
@@ -664,12 +676,14 @@ static bool recognize_file_external(a7_ocr_t *ocr, const char *pgm_path,
         int cfd = mkstemp(cfg_path);
         if (cfd < 0) {
             snprintf(out->error, sizeof(out->error), "curl config temp file failed");
+            free(resp);
             return false;
         }
         if (fchmod(cfd, 0600) != 0) {
             close(cfd);
             (void)unlink(cfg_path);
             snprintf(out->error, sizeof(out->error), "curl config fchmod failed");
+            free(resp);
             return false;
         }
         FILE *cfp = fdopen(cfd, "wb");
@@ -677,6 +691,7 @@ static bool recognize_file_external(a7_ocr_t *ocr, const char *pgm_path,
             close(cfd);
             (void)unlink(cfg_path);
             snprintf(out->error, sizeof(out->error), "curl config fdopen failed");
+            free(resp);
             return false;
         }
 
@@ -713,24 +728,29 @@ static bool recognize_file_external(a7_ocr_t *ocr, const char *pgm_path,
         if (fclose(cfp) != 0) {
             (void)unlink(cfg_path);
             snprintf(out->error, sizeof(out->error), "curl config write failed");
+            free(resp);
             return false;
         }
 
         char *argv[] = { (char *)"/usr/bin/curl", (char *)"-K", cfg_path, NULL };
-        bool ran = run_cmd_capture(argv, resp, sizeof(resp), &exit_code);
+        bool ran = run_cmd_capture(argv, resp, resp_sz, &exit_code);
         (void)unlink(cfg_path);
         if (!ran) {
             snprintf(out->error, sizeof(out->error), "curl failed rc=%d", exit_code);
+            free(resp);
             return false;
         }
-        if (!a7_ocr_parse_json_response(resp, out->text, sizeof(out->text),
-                                        out->error, sizeof(out->error))) {
+        bool parsed = a7_ocr_parse_json_response(resp, out->text, sizeof(out->text),
+                                                 out->error, sizeof(out->error));
+        free(resp);
+        if (!parsed) {
             return false;
         }
         out->ok = out->text[0] != '\0';
         return out->ok;
     }
 
+    free(resp);
     snprintf(out->error, sizeof(out->error), "unsupported provider");
     return false;
 }
@@ -774,14 +794,16 @@ bool a7_ocr_scan_finish(a7_ocr_t *ocr, a7_ocr_result_t *out) {
          * freshly stitched long strip via direct yocr_recognize, preserving layout! */
         if (ocr->cfg.ten_line_mode && ocr->last_stitched_y8 &&
             ocr->last_stitched_w >= 48u && ocr->last_stitched_h >= 48u) {
-            a7_ocr_result_t tl;
-            if (a7_ocr_recognize_tenline_y8(ocr, ocr->last_stitched_y8,
-                                            ocr->last_stitched_w, ocr->last_stitched_h, &tl)) {
-                *out = tl;
+            a7_ocr_result_t *tl = (a7_ocr_result_t *)calloc(1, sizeof(*tl));
+            if (tl && a7_ocr_recognize_tenline_y8(ocr, ocr->last_stitched_y8,
+                                                    ocr->last_stitched_w, ocr->last_stitched_h, tl)) {
+                *out = *tl;
+                free(tl);
                 out->frame_count = ocr->frame_count;
                 out->elapsed_ms = (uint32_t)(ocr_now_ms() - t0);
                 return true;
             }
+            free(tl);
         }
 
         int err_code = 0;

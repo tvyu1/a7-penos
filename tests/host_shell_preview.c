@@ -172,7 +172,7 @@ int main(int argc, char **argv) {
     lv_obj_set_style_text_color(scr, UI_COLOR(UI_COL_TEXT), 0);
 
     /* 1. Render Home Launcher */
-    build_topbar(scr, "A7-PenOS v2.0");
+    build_topbar(scr, "A7-PenOS v2.1");
     lv_obj_t *content = lv_obj_create(scr);
     ui_style_clear_container(content);
     lv_obj_set_pos(content, 0, UI_TOPBAR_H);

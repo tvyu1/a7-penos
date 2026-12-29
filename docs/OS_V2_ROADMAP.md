@@ -110,3 +110,8 @@
 - [x] `src/hal_scanner.c`：`release_mcu_bridge_once()` 改用 `pthread_once` 消除理论竞态；`a7_scanner_save_pgm()` 失败路径自动清理残留文件
 - [x] `src/sys_ipc.c`：`bind()` 前校验 `sun_path` 长度防静默截断
 - [x] `src/ui/ui_lockscreen.c`：Wi-Fi 名称改用 `LV_LABEL_LONG_DOT` 自动按字形边界省略，避免中文 SSID 被 `%.24s` 截断成乱码
+
+### Phase 17：OCR 栈清减、锁屏返回键拦截、Wi-Fi 密码内存清理与预览对齐
+- [x] `src/hal_ocr.c`：`recognize_file_external()` 与 `a7_ocr_scan_finish()` 堆化 `resp[4096]` 与 `a7_ocr_result_t tl`（消除两处 >4 KiB 栈帧）
+- [x] `src/ui/ui_manager.c`：`ui_manager_on_back()` 在锁屏可见时拦截返回手势，防止锁屏下误切页
+- [x] `src/ui/ui_wifi.c`：关闭密码弹窗时立即清空密码框文本缓冲；`tests/host_shell_preview.c` 顶栏版本号对齐至 `v2.1`
