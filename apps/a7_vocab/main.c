@@ -10,6 +10,7 @@
  */
 
 #include "a7os/app.h"
+#include "a7os/clipboard.h"
 #include "a7os/dict.h"
 #include "a7os/ime.h"
 #include "a7os/notes.h"
@@ -103,6 +104,7 @@ typedef struct {
     lv_obj_t      *detail_pos_pill;
     lv_obj_t      *detail_pos_lbl;
     lv_obj_t      *detail_phon_lbl;
+    lv_obj_t      *detail_copy_btn;
     lv_obj_t      *detail_add_btn;
     lv_obj_t      *detail_add_lbl;
     lv_obj_t      *detail_meaning_lbl;
@@ -634,6 +636,7 @@ static void update_search_detail(vocab_ctx_t *v) {
         lv_label_set_text(v->detail_phon_lbl, "");
         lv_label_set_text(v->detail_meaning_lbl, "点选左侧单词查看释义");
         lv_label_set_text(v->detail_example_lbl, "内置离线词库支持即时前缀检索");
+        if (v->detail_copy_btn) lv_obj_add_flag(v->detail_copy_btn, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(v->detail_add_btn, LV_OBJ_FLAG_HIDDEN);
         return;
     }
@@ -662,6 +665,7 @@ static void update_search_detail(vocab_ctx_t *v) {
     }
 
     bool in_deck = v_deck_contains(&v->deck, ent->word);
+    if (v->detail_copy_btn) lv_obj_remove_flag(v->detail_copy_btn, LV_OBJ_FLAG_HIDDEN);
     lv_obj_remove_flag(v->detail_add_btn, LV_OBJ_FLAG_HIDDEN);
     if (in_deck) {
         lv_obj_set_style_bg_color(v->detail_add_btn, UI_COLOR(UI_COL_SURFACE_HI), 0);
@@ -715,6 +719,65 @@ static void on_clear_search_clicked(lv_event_t *e) {
     vocab_ctx_t *v = &g_vocab;
     v->search_query[0] = '\0';
     load_search_results(v);
+}
+
+static void v_utf8_trim_tail(char *s) {
+    if (!s) return;
+    size_t len = strlen(s);
+    if (len == 0u || ((unsigned char)s[len - 1u] & 0x80u) == 0u) return;
+    size_t pos = len;
+    while (pos > 0u && ((unsigned char)s[pos - 1u] & 0xC0u) == 0x80u) {
+        pos--;
+    }
+    if (pos == 0u) {
+        s[0] = '\0';
+        return;
+    }
+    unsigned char lead = (unsigned char)s[pos - 1u];
+    size_t need = (lead >= 0xF0u) ? 4u : (lead >= 0xE0u) ? 3u : (lead >= 0xC0u) ? 2u : 1u;
+    if ((len - (pos - 1u)) < need) {
+        s[pos - 1u] = '\0';
+    }
+}
+
+static void copy_vocab_entry(vocab_ctx_t *v, const char *word, const char *meaning) {
+    if (!v || !word || word[0] == '\0') return;
+    char buf[A7_CLIP_MAX_TEXT];
+    if (meaning && meaning[0] != '\0') {
+        snprintf(buf, sizeof(buf), "%s  %s", word, meaning);
+    } else {
+        snprintf(buf, sizeof(buf), "%s", word);
+    }
+    v_utf8_trim_tail(buf);
+    (void)a7_clip_set(buf, "vocab");
+    a7_app_toast(v->app, "已复制词条", 1400);
+}
+
+static void on_study_word_copy_clicked(lv_event_t *e) {
+    (void)e;
+    vocab_ctx_t *v = &g_vocab;
+    a7_srs_card_t *card = current_due_card(v);
+    if (!card) return;
+
+    a7_dict_entry_t entry;
+    memset(&entry, 0, sizeof(entry));
+    const char *meaning = NULL;
+    if (a7_dict_lookup(card->word, &entry, NULL, 0u) && entry.meaning[0] != '\0') {
+        meaning = entry.meaning;
+    } else {
+        meaning = v_find_note_meaning(v, card->word);
+    }
+    copy_vocab_entry(v, card->word, meaning);
+}
+
+static void on_detail_copy_clicked(lv_event_t *e) {
+    (void)e;
+    vocab_ctx_t *v = &g_vocab;
+    if (v->search_count == 0u && !v->search_custom_fallback) return;
+    const char *meaning = (!v->search_custom_fallback && v->search_detail_entry.meaning[0] != '\0')
+                              ? v->search_detail_entry.meaning
+                              : NULL;
+    copy_vocab_entry(v, v->search_detail_entry.word, meaning);
 }
 
 static void on_add_to_srs_clicked(lv_event_t *e) {
@@ -963,7 +1026,7 @@ static void build_tab_study(vocab_ctx_t *v, lv_obj_t *body) {
     lv_obj_add_flag(v->study_back_box, LV_OBJ_FLAG_EVENT_BUBBLE);
     lv_obj_add_flag(v->study_back_box, LV_OBJ_FLAG_HIDDEN);
 
-    /* Top row: English word + POS pill + phonetic */
+    /* Top row: English word + POS pill + phonetic (tap word header to copy entry) */
     lv_obj_t *top_row = lv_obj_create(v->study_back_box);
     ui_style_clear_container(top_row);
     lv_obj_set_size(top_row, 510, 24);
@@ -971,7 +1034,8 @@ static void build_tab_study(vocab_ctx_t *v, lv_obj_t *body) {
     lv_obj_set_flex_align(top_row, LV_FLEX_ALIGN_START,
                           LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_style_pad_column(top_row, 8, 0);
-    lv_obj_add_flag(top_row, LV_OBJ_FLAG_EVENT_BUBBLE);
+    lv_obj_add_flag(top_row, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(top_row, on_study_word_copy_clicked, LV_EVENT_CLICKED, NULL);
 
     v->study_back_word = lv_label_create(top_row);
     lv_obj_set_style_text_font(v->study_back_word, &lv_font_montserrat_18, 0);
@@ -980,6 +1044,7 @@ static void build_tab_study(vocab_ctx_t *v, lv_obj_t *body) {
 
     v->study_back_pos_pill = lv_obj_create(top_row);
     ui_style_clear_container(v->study_back_pos_pill);
+    lv_obj_remove_flag(v->study_back_pos_pill, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_set_size(v->study_back_pos_pill, LV_SIZE_CONTENT, 20);
     lv_obj_set_style_bg_color(v->study_back_pos_pill, UI_COLOR(UI_COL_TINT_INDIGO), 0);
     lv_obj_set_style_bg_opa(v->study_back_pos_pill, LV_OPA_COVER, 0);
@@ -1198,9 +1263,14 @@ static void build_tab_search(vocab_ctx_t *v, lv_obj_t *body) {
     lv_obj_set_style_pad_column(dhdr, 6, 0);
 
     v->detail_word_lbl = lv_label_create(dhdr);
+    lv_obj_set_width(v->detail_word_lbl, LV_SIZE_CONTENT);
+    lv_obj_set_style_max_width(v->detail_word_lbl, 150, 0);
+    lv_label_set_long_mode(v->detail_word_lbl, LV_LABEL_LONG_CLIP);
     lv_obj_set_style_text_font(v->detail_word_lbl, &lv_font_montserrat_18, 0);
     lv_obj_set_style_text_color(v->detail_word_lbl, UI_COLOR(UI_COL_TEXT), 0);
     lv_label_set_text(v->detail_word_lbl, "");
+    lv_obj_add_flag(v->detail_word_lbl, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(v->detail_word_lbl, on_detail_copy_clicked, LV_EVENT_CLICKED, NULL);
 
     v->detail_pos_pill = lv_obj_create(dhdr);
     ui_style_clear_container(v->detail_pos_pill);
@@ -1221,10 +1291,14 @@ static void build_tab_search(vocab_ctx_t *v, lv_obj_t *body) {
     lv_obj_set_style_text_color(v->detail_phon_lbl, UI_COLOR(UI_COL_MUTED), 0);
     lv_label_set_text(v->detail_phon_lbl, "");
 
+    v->detail_copy_btn = make_pill_btn(dhdr, "复制", UI_COL_SURFACE_HI,
+                                       24, 10, on_detail_copy_clicked, NULL, NULL);
+    lv_obj_set_width(v->detail_copy_btn, 46);
+
     v->detail_add_btn = make_pill_btn(dhdr, "加入背诵", UI_COL_GREEN,
                                       24, 10, on_add_to_srs_clicked, NULL,
                                       &v->detail_add_lbl);
-    lv_obj_set_width(v->detail_add_btn, 76);
+    lv_obj_set_width(v->detail_add_btn, 72);
 
     v->detail_meaning_lbl = lv_label_create(dcard);
     lv_obj_set_width(v->detail_meaning_lbl, 352);

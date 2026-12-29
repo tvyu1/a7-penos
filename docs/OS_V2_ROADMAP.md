@@ -1,4 +1,4 @@
-# A7-PenOS v2.2 完整操作系统开发总表与跨窗口接力账本
+# A7-PenOS v2.3 完整操作系统开发总表与跨窗口接力账本
 
 > **设备目标**：有道词典笔 A7（Rockchip RV1106G 单核 ARMv7-A NEON，uClibc-ng，90.0 MiB RAM / 0 Swap，640×172 RGB565 DRM）
 > **当前环境**：无实机连接（全程离线开发、宿主机 TDD 单元测试、宿主机无头 LVGL `640×172` 渲染截图目检、ARMv7 多核交叉编译、离线 `rootfs_b.ext4` 整包构建与 `e2fsck -fn` 校验）
@@ -171,3 +171,18 @@
 - [x] **第 9 款第一方原生 App：`apps/a7_term/`（系统终端与体检备份）** + `/usr/bin/a7-backup`：三标签（终端快捷命令与自由输入 / `a7-doctor --json` 图形体检 / 安全不含密钥备份校验与二步确认恢复），同步完成 16 个 BusyBox `ash` 脚本 POSIX 体检并修复 `a7-timesync.sh` 两处 GNU `sed`/`awk` 移植性隐患
 - [x] **16,200 次确定性 ASan/UBSan Fuzz 压测套件**（`tests/test_fuzz.c` + `make fuzz-test`）：覆盖全系统 16 个解析与存储模块，实战捕获并彻底修复了 `src/scan_math.c` `utf8_next()` 遇到超长 UTF-8 编码（`0xC1 0xA1`）触发的真实死循环缺陷
 - [x] **9 应用终版 `rootfs_b.ext4` 校验**：`a7-shell` 保持纯 C11 零 `libstdc++`（1.3 MiB，仅依赖 `libdrm.so.2` + `libc.so.0`），74 ELF / 228 `DT_NEEDED` 0 缺失，40 MiB Staging，`e2fsck -fn` 0 错误
+
+---
+
+## v2.3 跨应用深度融合、全仓 `<4 KiB` 栈帧清零与 B 槽真机全链路实测（Phase 25）
+
+### Phase 25：A7-PenOS v2.3 联机实测与终极抛光
+- [x] **跨应用系统剪贴板与通知联动**：`a7-study`、`a7-calc`、`a7-vocab`、`a7-notes`、`a7-recorder`、`a7-term` 全部接入一键 `a7_clip_set()` 复制与 toast 反馈；`a7-clock` 番茄钟完成、`a7-recorder` 语音转写完成、`a7-term` 系统备份完成及 `a7-timesync.sh` 校时完成全部接入 `a7_notify_push()` / `a7-ctl notify push`
+- [x] **文件管理与 Wi-Fi 拼音输入法深度融合**（`src/ui/ui_files.c`、`src/ui/ui_wifi.c`）：文件重命名与 TXT 编辑器接入 `a7_ime_open()` 中文拼音输入与 `&a7_font_ft_14` 全字库渲染，长按菜单新增「复制路径」、编辑器新增「复制文本」；Wi-Fi 密码弹窗新增剪贴板粘贴与安全擦除
+- [x] **全仓自研 C 代码 `-Wframe-larger-than=4096` 零警告**：堆化 `src/main.c`、`tools/a7_doctor.c`、`tools/a7_ocr_cli.c` 最后 5 处 `>4 KiB` 栈帧，全系统 0 警告编译
+- [x] **B 槽真机端到端实测与机端专属 Bug 根治**：
+  - [x] 修复 `scripts/deploy_os_v2.ps1` 在 PowerShell `$ErrorActionPreference = "Stop"` 下误将 `adb` 守护启动 stderr 判为异常的问题，热部署 9 应用与全部服务至真实 B 槽设备成功
+  - [x] 真机 `/usr/bin/a7-doctor v2.3.0` 体检 **16 OK / 0 FAIL / 1 WARN**（仅未填 `ai.conf` 密钥），桌面待机 CPU **1%**，可用内存 **74.9 MiB / 90.0 MiB**，`a7-term` / `a7-study` 运行中剩余内存 **73.7 / 72.8 MiB**
+  - [x] 实测捕获并根治 `apps/a7_term/app.json` 绝对路径不一致导致启动器漏扫的问题（实机 `a7-ctl app list` 与 `a7-pkg list` 完整识别 11 款应用 = 9 系统 + 2 用户）
+  - [x] 实测捕获并根治机端 BusyBox `tar` 未编译 `-z` 选项的问题：`a7-backup`、`a7-pkg` 与 `apps/a7_term/main.c` 全面改用 `tar -cf - | gzip -c` 与 `gzip -dc | tar -tf/-xf -`，真机 `a7-backup create/verify/list` 与 `a7-timesync.sh --once` 全部实测通过
+  - [x] 修复 `apps/a7_vocab/main.c` 查词详情页单词被 flex 压缩为 `...` 的视觉细节并复检全绿

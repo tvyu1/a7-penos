@@ -18,6 +18,7 @@
 #include "a7os/app.h"
 #include "a7os/asr.h"
 #include "a7os/audio.h"
+#include "a7os/clipboard.h"
 #include "a7os/dict.h"
 #include "a7os/notes.h"
 #include "a7os/ocr.h"
@@ -1355,6 +1356,62 @@ static void on_ai_summary_click(lv_event_t *e) {
     start_ai_request(&g_st, AI_TASK_SUMMARIZE, NULL);
 }
 
+static void utf8_trim_tail_study(char *s) {
+    if (!s) return;
+    size_t len = strlen(s);
+    if (len == 0u || ((unsigned char)s[len - 1u] & 0x80u) == 0u) return;
+    size_t pos = len;
+    while (pos > 0u && ((unsigned char)s[pos - 1u] & 0xC0u) == 0x80u) {
+        pos--;
+    }
+    if (pos == 0u) {
+        s[0] = '\0';
+        return;
+    }
+    unsigned char lead = (unsigned char)s[pos - 1u];
+    size_t need = (lead >= 0xF0u) ? 4u : (lead >= 0xE0u) ? 3u : (lead >= 0xC0u) ? 2u : 1u;
+    if ((len - (pos - 1u)) < need) {
+        s[pos - 1u] = '\0';
+    }
+}
+
+static void on_copy_study_click(lv_event_t *e) {
+    (void)e;
+    study_ctx_t *s = &g_st;
+    char clip_buf[A7_CLIP_MAX_TEXT];
+    clip_buf[0] = '\0';
+
+    pthread_mutex_lock(&s->mu);
+    if (s->last_ai_answer[0] != '\0') {
+        copy_str(clip_buf, sizeof(clip_buf), s->last_ai_answer);
+    } else if (s->ai_stream_buf && s->ai_stream_len > 0u) {
+        copy_str(clip_buf, sizeof(clip_buf), s->ai_stream_buf);
+    }
+    pthread_mutex_unlock(&s->mu);
+
+    if (clip_buf[0] == '\0') {
+        if (s->has_dict_hit && s->dict_entry.word[0] != '\0') {
+            if (s->dict_entry.meaning[0] != '\0') {
+                snprintf(clip_buf, sizeof(clip_buf), "%.63s  %.440s",
+                         s->dict_entry.word, s->dict_entry.meaning);
+            } else {
+                copy_str(clip_buf, sizeof(clip_buf), s->dict_entry.word);
+            }
+        } else if (s->current_text[0] != '\0') {
+            copy_str(clip_buf, sizeof(clip_buf), s->current_text);
+        }
+    }
+
+    if (clip_buf[0] == '\0') {
+        a7_app_toast(s->app, "暂无可复制内容", 1200);
+        return;
+    }
+
+    utf8_trim_tail_study(clip_buf);
+    (void)a7_clip_set(clip_buf, "study");
+    a7_app_toast(s->app, "已复制到剪贴板", 1500);
+}
+
 static void on_save_note_click(lv_event_t *e) {
     (void)e;
     save_current_to_notes(&g_st);
@@ -1877,13 +1934,14 @@ static void build_ui(study_ctx_t *s) {
     lv_obj_set_style_text_font(s->scan_res_lbl, &a7_font_cn_full_18, 0);
     lv_obj_set_style_text_color(s->scan_res_lbl, UI_COLOR(UI_COL_TEXT), 0);
 
-    /* Bottom AI & Note action bar (y=105, h=26) */
-    make_pill_btn(rcard,   8, 105, 114, 26, "AI 讲题", UI_COL_INDIGO,  on_ai_solve_click,     NULL);
-    make_pill_btn(rcard, 128, 105,  84, 26, "翻译",    UI_COL_BLUE,    on_ai_translate_click, NULL);
-    make_pill_btn(rcard, 218, 105,  84, 26, "总结",    UI_COL_GREEN,   on_ai_summary_click,   NULL);
-    s->btn_save_note = make_pill_btn(rcard, 308, 105, 96, 26, "存错题", UI_COL_ORANGE,
+    /* Bottom AI & Note action bar (y=105, h=26, x=8..484 inside 492px rcard) */
+    make_pill_btn(rcard,   8, 105,  92, 26, "AI 讲题", UI_COL_INDIGO,     on_ai_solve_click,     NULL);
+    make_pill_btn(rcard, 106, 105,  66, 26, "翻译",    UI_COL_BLUE,       on_ai_translate_click, NULL);
+    make_pill_btn(rcard, 178, 105,  66, 26, "总结",    UI_COL_GREEN,      on_ai_summary_click,   NULL);
+    s->btn_save_note = make_pill_btn(rcard, 250, 105, 80, 26, "存错题", UI_COL_ORANGE,
                                      on_save_note_click, &s->lbl_save_note);
-    make_pill_btn(rcard, 410, 105,  74, 26, "清空",    UI_COL_BTN_SEC, on_clear_scan_click,   NULL);
+    make_pill_btn(rcard, 336, 105,  72, 26, "复制",    UI_COL_SURFACE_HI, on_copy_study_click,   NULL);
+    make_pill_btn(rcard, 414, 105,  70, 26, "清空",    UI_COL_BTN_SEC,    on_clear_scan_click,   NULL);
 
     /* ---------- Page 1: AI Streaming Answer + Voice Follow-up ---------- */
     lv_obj_t *p1 = lv_obj_create(root);
@@ -1901,11 +1959,13 @@ static void build_ui(study_ctx_t *s) {
 
     s->ai_meta_lbl = lv_label_create(acard);
     lv_obj_set_pos(s->ai_meta_lbl, 10, 5);
-    lv_obj_set_width(s->ai_meta_lbl, 482);
+    lv_obj_set_width(s->ai_meta_lbl, 430);
     lv_label_set_long_mode(s->ai_meta_lbl, LV_LABEL_LONG_DOT);
     lv_obj_set_style_text_font(s->ai_meta_lbl, UI_FONT_14, 0);
     lv_obj_set_style_text_color(s->ai_meta_lbl, UI_COLOR(UI_COL_MUTED), 0);
     lv_label_set_text(s->ai_meta_lbl, "标准 OpenAI 流式辅导 · 按住语音键可随时追问");
+
+    make_pill_btn(acard, 446, 3, 48, 19, "复制", UI_COL_SURFACE_HI, on_copy_study_click, NULL);
 
     s->ai_ans_scroll = lv_obj_create(acard);
     ui_style_clear_container(s->ai_ans_scroll);

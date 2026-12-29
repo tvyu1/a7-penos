@@ -13,6 +13,7 @@
  */
 #include "a7os/app.h"
 #include "a7os/calc_eval.h"
+#include "a7os/clipboard.h"
 #include "a7os/ocr.h"
 #include "a7os/scanner.h"
 #include "ui/ui_anim.h"
@@ -270,6 +271,17 @@ static void refresh_display(calc_ctx_t *c, bool live_preview) {
         lv_obj_set_style_text_color(c->res_lbl,
                                     UI_COLOR(c->result_is_err ? UI_COL_ORANGE : UI_COL_TEXT), 0);
     }
+}
+
+static void on_result_clicked(lv_event_t *e) {
+    calc_ctx_t *c = (calc_ctx_t *)lv_event_get_user_data(e);
+    if (!c) return;
+    if (c->result_is_err || c->result_str[0] == '\0') {
+        a7_app_toast(c->app, "暂无可复制的计算结果", 1200);
+        return;
+    }
+    (void)a7_clip_set(c->result_str, "calc");
+    a7_app_toast(c->app, "已复制计算结果", 1400);
 }
 
 static void on_hist_item_clicked(lv_event_t *e) {
@@ -871,7 +883,7 @@ static void build_ui(calc_ctx_t *c) {
     lv_obj_set_style_text_align(c->expr_lbl, LV_TEXT_ALIGN_RIGHT, 0);
     lv_obj_align(c->expr_lbl, LV_ALIGN_RIGHT_MID, 0, 0);
 
-    /* 2. Big crisp result label */
+    /* 2. Big crisp result label (tap to copy result to system clipboard) */
     c->res_lbl = lv_label_create(left);
     lv_obj_set_size(c->res_lbl, 220, 26);
     lv_label_set_long_mode(c->res_lbl, LV_LABEL_LONG_SCROLL_CIRCULAR);
@@ -879,6 +891,8 @@ static void build_ui(calc_ctx_t *c) {
     lv_obj_set_style_text_font(c->res_lbl, &a7_font_cn_full_18, 0);
     lv_obj_set_style_text_color(c->res_lbl, UI_COLOR(UI_COL_TEXT), 0);
     lv_obj_set_style_text_align(c->res_lbl, LV_TEXT_ALIGN_RIGHT, 0);
+    lv_obj_add_flag(c->res_lbl, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(c->res_lbl, on_result_clicked, LV_EVENT_CLICKED, c);
 
     /* 3. Scrollable 3-item history list */
     c->hist_list = lv_obj_create(left);

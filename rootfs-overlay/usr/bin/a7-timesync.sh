@@ -22,12 +22,18 @@ persist_rtc() {
     fi
 }
 
+notify_synced() {
+    if [ -S /run/a7os/ipc.sock ] && [ -x /usr/bin/a7-ctl ]; then
+        /usr/bin/a7-ctl notify push "系统校时完成" "$(date '+%Y-%m-%d %H:%M')" info >/dev/null 2>&1 || true
+    fi
+}
+
 sync_via_ntp() {
     command -v ntpd >/dev/null 2>&1 || return 1
     for srv in ntp.aliyun.com ntp.tencent.com cn.pool.ntp.org pool.ntp.org; do
         if ntpd -n -q -p "$srv" >/dev/null 2>&1; then
             log_msg "synced via ntpd ($srv)"
-            persist_rtc
+            persist_rtc && notify_synced
             return 0
         fi
     done
@@ -88,7 +94,7 @@ sync_via_http() {
             fi
             if date -u -s "$parsed" >/dev/null 2>&1; then
                 log_msg "synced via HTTP(S) Date ($url -> $parsed UTC)"
-                persist_rtc
+                persist_rtc && notify_synced
                 return 0
             fi
         fi

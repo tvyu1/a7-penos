@@ -51,11 +51,15 @@ cmd_install() {
         exit 1
     fi
     # Guard against path traversal and symlinks/hardlinks/devices in archive
-    if tar -tzf "$pkg" 2>/dev/null | grep -Eq '(^/|(^|/)\.\.(/|$))'; then
+    if ! gzip -t "$pkg" 2>/dev/null; then
+        echo "a7-pkg: invalid gzip archive: $pkg" >&2
+        exit 1
+    fi
+    if gzip -dc "$pkg" 2>/dev/null | tar -tf - 2>/dev/null | grep -Eq '(^/|(^|/)\.\.(/|$))'; then
         echo "a7-pkg: unsafe archive path detected" >&2
         exit 1
     fi
-    if tar -tvzf "$pkg" 2>/dev/null | grep -Eq '^[lhbcp]'; then
+    if gzip -dc "$pkg" 2>/dev/null | tar -tvf - 2>/dev/null | grep -Eq '^[lhbcp]'; then
         echo "a7-pkg: symlinks/special files not permitted in .a7pkg" >&2
         exit 1
     fi
@@ -64,7 +68,7 @@ cmd_install() {
     mkdir -p "$tmp"
     trap 'rm -rf "$tmp"' EXIT
 
-    tar -xzf "$pkg" -C "$tmp"
+    gzip -dc "$pkg" | tar -xf - -C "$tmp"
     manifest="$(find "$tmp" -maxdepth 2 -type f -name app.json | head -n 1)"
     if [ -z "$manifest" ]; then
         echo "a7-pkg: archive missing app.json" >&2
@@ -151,7 +155,7 @@ cmd_pack() {
             exit 1
             ;;
     esac
-    tar -czf "$out_pkg" -C "$src_dir" .
+    tar -cf - -C "$src_dir" . | gzip -c > "$out_pkg"
     echo "Packed $out_pkg ($(du -sh "$out_pkg" | awk '{print $1}'))"
 }
 

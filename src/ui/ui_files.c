@@ -5,6 +5,8 @@
 #include "ui/ui_toast.h"
 #include "a7_playerd_ctl.h"
 #include "a7os/audio.h"
+#include "a7os/clipboard.h"
+#include "a7os/ime.h"
 #include "sys_files.h"
 #include "sys_log.h"
 
@@ -66,6 +68,7 @@ static lv_obj_t *s_list = NULL;
 static lv_obj_t *s_preview_modal = NULL;
 static lv_obj_t *s_editor_modal = NULL;
 static lv_obj_t *s_name_modal = NULL;
+static lv_obj_t *s_active_ime = NULL;
 
 /* Selected item state */
 static char      s_selected_path[384];
@@ -94,13 +97,7 @@ static lv_obj_t *s_edit_kb = NULL;
 static lv_obj_t *s_edit_kb_lbl = NULL;
 static bool      s_edit_kb_visible = false;
 
-/* Name prompt modal (Create / Rename) */
-typedef enum {
-    NAME_MODE_CREATE = 0,
-    NAME_MODE_RENAME = 1,
-} fm_name_mode_t;
-
-static fm_name_mode_t s_name_mode = NAME_MODE_CREATE;
+/* Name prompt modal (Create File / Directory) */
 static lv_obj_t      *s_name_ta = NULL;
 
 static void reload_directory(const char *path, bool restore_scroll);
@@ -152,9 +149,58 @@ static void sync_input_modal_state(void) {
         bool any_modal = ui_manager_has_modal() ||
                          (s_preview_modal != NULL) ||
                          (s_editor_modal != NULL) ||
-                         (s_name_modal != NULL);
+                         (s_name_modal != NULL) ||
+                         (s_active_ime != NULL);
         hal_input_set_shade_state(s_ctx->input, ui_shade_is_open(), any_modal);
     }
+}
+
+static size_t utf8_safe_trunc_len(const char *s, size_t max_bytes) {
+    if (!s || max_bytes == 0u) return 0u;
+    size_t pos = 0u;
+    while (s[pos] != '\0') {
+        unsigned char b = (unsigned char)s[pos];
+        size_t step = 1u;
+        if ((b & 0x80u) == 0u) step = 1u;
+        else if ((b & 0xE0u) == 0xC0u) step = 2u;
+        else if ((b & 0xF0u) == 0xE0u) step = 3u;
+        else if ((b & 0xF8u) == 0xF0u) step = 4u;
+        size_t avail = 1u;
+        while (avail < step && s[pos + avail] != '\0') {
+            avail++;
+        }
+        if (pos + avail > max_bytes) {
+            break;
+        }
+        pos += avail;
+    }
+    return pos;
+}
+
+static void on_active_ime_deleted(lv_event_t *e) {
+    if (s_active_ime == lv_event_get_target_obj(e)) {
+        s_active_ime = NULL;
+        sync_input_modal_state();
+    }
+}
+
+static void close_active_ime(void) {
+    if (s_active_ime) {
+        lv_obj_t *m = s_active_ime;
+        s_active_ime = NULL;
+        a7_ime_close(m);
+    }
+    sync_input_modal_state();
+}
+
+static lv_obj_t *open_tracked_ime(const a7_ime_opts_t *opts) {
+    close_active_ime();
+    s_active_ime = a7_ime_open(lv_layer_top(), opts);
+    if (s_active_ime) {
+        lv_obj_add_event_cb(s_active_ime, on_active_ime_deleted, LV_EVENT_DELETE, NULL);
+        sync_input_modal_state();
+    }
+    return s_active_ime;
 }
 
 static void sync_toolbar_buttons(void) {
@@ -266,6 +312,7 @@ void ui_files_stop_audio(void) {
 }
 
 static void close_editor_modal(void) {
+    close_active_ime();
     if (s_editor_modal) {
         lv_obj_delete(s_editor_modal);
         s_editor_modal = NULL;
@@ -278,6 +325,7 @@ static void close_editor_modal(void) {
 }
 
 static void close_name_modal(void) {
+    close_active_ime();
     if (s_name_modal) {
         lv_obj_delete(s_name_modal);
         s_name_modal = NULL;
@@ -287,6 +335,7 @@ static void close_name_modal(void) {
 }
 
 static void close_all_modals(void) {
+    close_active_ime();
     close_name_modal();
     close_editor_modal();
     close_preview_modal();
@@ -349,6 +398,48 @@ static void on_edit_cancel_clicked(lv_event_t *e) {
     close_editor_modal();
 }
 
+static void on_edit_ime_done(bool confirmed, const char *text, void *ud) {
+    (void)ud;
+    if (!confirmed || !text || text[0] == '\0' || !s_edit_ta) return;
+    lv_textarea_add_text(s_edit_ta, text);
+}
+
+static void on_edit_pinyin_clicked(lv_event_t *e) {
+    (void)e;
+    if (!s_edit_ta) return;
+    if (s_edit_kb_visible) {
+        s_edit_kb_visible = false;
+        update_editor_layout();
+    }
+    a7_ime_opts_t opt;
+    memset(&opt, 0, sizeof(opt));
+    opt.title = "拼音输入";
+    opt.placeholder = "点「拼」输中文，或「粘贴」剪贴板";
+    opt.max_len = 512u;
+    opt.password_mode = false;
+    opt.on_done = on_edit_ime_done;
+    (void)open_tracked_ime(&opt);
+}
+
+static void on_edit_copy_clicked(lv_event_t *e) {
+    (void)e;
+    if (!s_edit_ta) return;
+    const char *txt = lv_textarea_get_text(s_edit_ta);
+    if (!txt || txt[0] == '\0') {
+        ui_manager_toast("内容为空", 1200);
+        return;
+    }
+    size_t n = utf8_safe_trunc_len(txt, 500u);
+    char clip_buf[501];
+    memcpy(clip_buf, txt, n);
+    clip_buf[n] = '\0';
+    if (a7_clip_set(clip_buf, "files")) {
+        ui_manager_toast("已复制到剪贴板", 1500);
+    } else {
+        ui_manager_toast("复制失败", 1400);
+    }
+}
+
 static void open_text_editor(const char *path, const char *display_name) {
     if (!path || !a7_files_is_deletable_path(path)) {
         ui_toast_show("系统保护目录禁止编辑", 1800);
@@ -389,7 +480,7 @@ static void open_text_editor(const char *path, const char *display_name) {
     lv_obj_set_flex_align(card, LV_FLEX_ALIGN_SPACE_BETWEEN,
                           LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
 
-    /* Topbar (604x24): explicit widths to avoid clipping */
+    /* Topbar (604x24): explicit widths (308 + 8 + 288 = 604) to avoid clipping */
     lv_obj_t *hdr = lv_obj_create(card);
     ui_style_clear_container(hdr);
     lv_obj_set_size(hdr, 604, 24);
@@ -398,22 +489,40 @@ static void open_text_editor(const char *path, const char *display_name) {
                           LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
 
     lv_obj_t *ttl = lv_label_create(hdr);
-    lv_obj_set_width(ttl, 376);
+    lv_obj_set_width(ttl, 308);
     lv_label_set_long_mode(ttl, LV_LABEL_LONG_DOT);
     lv_label_set_text_fmt(ttl, "编辑: %s", display_name ? display_name : path);
-    lv_obj_set_style_text_font(ttl, UI_FONT_14, 0);
+    lv_obj_set_style_text_font(ttl, &a7_font_ft_14, 0);
     lv_obj_set_style_text_color(ttl, UI_COLOR(UI_COL_BLUE), 0);
 
     lv_obj_t *btns = lv_obj_create(hdr);
     ui_style_clear_container(btns);
-    lv_obj_set_size(btns, 214, 24);
+    lv_obj_set_size(btns, 288, 24);
     lv_obj_set_flex_flow(btns, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(btns, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_CENTER,
                           LV_FLEX_ALIGN_CENTER);
-    lv_obj_set_style_pad_column(btns, 6, 0);
+    lv_obj_set_style_pad_column(btns, 4, 0);
+
+    lv_obj_t *py_btn = lv_button_create(btns);
+    lv_obj_set_size(py_btn, 68, 22);
+    ui_style_button(py_btn, UI_COL_INDIGO, UI_COL_TEXT, 11);
+    ui_anim_bind_press_feedback(py_btn);
+    lv_obj_add_event_cb(py_btn, on_edit_pinyin_clicked, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *pyl = lv_label_create(py_btn);
+    lv_label_set_text(pyl, "拼音输入");
+    lv_obj_center(pyl);
+
+    lv_obj_t *cp_btn = lv_button_create(btns);
+    lv_obj_set_size(cp_btn, 46, 22);
+    ui_style_button(cp_btn, UI_COL_SURFACE_HI, UI_COL_TEXT, 11);
+    ui_anim_bind_press_feedback(cp_btn);
+    lv_obj_add_event_cb(cp_btn, on_edit_copy_clicked, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *cpl = lv_label_create(cp_btn);
+    lv_label_set_text(cpl, "复制");
+    lv_obj_center(cpl);
 
     lv_obj_t *kb_btn = lv_button_create(btns);
-    lv_obj_set_size(kb_btn, 72, 22);
+    lv_obj_set_size(kb_btn, 62, 22);
     ui_style_button(kb_btn, UI_COL_SURFACE_HI, UI_COL_TEXT, 11);
     ui_anim_bind_press_feedback(kb_btn);
     lv_obj_add_event_cb(kb_btn, on_edit_kb_toggle, LV_EVENT_CLICKED, NULL);
@@ -422,7 +531,7 @@ static void open_text_editor(const char *path, const char *display_name) {
     lv_obj_center(s_edit_kb_lbl);
 
     lv_obj_t *save_btn = lv_button_create(btns);
-    lv_obj_set_size(save_btn, 64, 22);
+    lv_obj_set_size(save_btn, 48, 22);
     ui_style_button(save_btn, UI_COL_GREEN, UI_COL_TEXT, 11);
     ui_anim_bind_press_feedback(save_btn);
     lv_obj_add_event_cb(save_btn, on_edit_save_clicked, LV_EVENT_CLICKED, NULL);
@@ -431,7 +540,7 @@ static void open_text_editor(const char *path, const char *display_name) {
     lv_obj_center(sl);
 
     lv_obj_t *can_btn = lv_button_create(btns);
-    lv_obj_set_size(can_btn, 58, 22);
+    lv_obj_set_size(can_btn, 48, 22);
     ui_style_button(can_btn, UI_COL_BTN_SEC, UI_COL_TEXT, 11);
     ui_anim_bind_press_feedback(can_btn);
     lv_obj_add_event_cb(can_btn, on_edit_cancel_clicked, LV_EVENT_CLICKED, NULL);
@@ -439,7 +548,7 @@ static void open_text_editor(const char *path, const char *display_name) {
     lv_label_set_text(cl, "取消");
     lv_obj_center(cl);
 
-    /* Textarea */
+    /* Textarea (FreeType 14px font for full CJK support) */
     s_edit_ta = lv_textarea_create(card);
     lv_obj_set_size(s_edit_ta, 604, 120);
     lv_textarea_set_max_length(s_edit_ta, FM_EDIT_MAX_SZ - 1);
@@ -447,7 +556,7 @@ static void open_text_editor(const char *path, const char *display_name) {
     lv_obj_set_style_bg_color(s_edit_ta, UI_COLOR(0x111114u), 0);
     lv_obj_set_style_bg_opa(s_edit_ta, LV_OPA_COVER, 0);
     lv_obj_set_style_text_color(s_edit_ta, UI_COLOR(UI_COL_TEXT), 0);
-    lv_obj_set_style_text_font(s_edit_ta, UI_FONT_14, 0);
+    lv_obj_set_style_text_font(s_edit_ta, &a7_font_ft_14, 0);
     lv_obj_set_style_border_width(s_edit_ta, 1, 0);
     lv_obj_set_style_border_color(s_edit_ta, UI_COLOR(UI_COL_BORDER), 0);
     lv_obj_set_style_radius(s_edit_ta, 10, 0);
@@ -469,9 +578,52 @@ static void open_text_editor(const char *path, const char *display_name) {
     sync_input_modal_state();
 }
 
-/* ---------------- Name Input Modal (Create / Rename) ---------------- */
+/* ---------------- Rename via Shared Pinyin IME & Create Modal ---------------- */
 
-static void submit_name_action(bool create_dir) {
+static void on_rename_ime_done(bool confirmed, const char *text, void *ud) {
+    (void)ud;
+    if (!confirmed) return;
+    if (!text || text[0] == '\0') {
+        ui_manager_toast("名称不能为空", 1400);
+        return;
+    }
+    if (!a7_files_is_valid_name(text)) {
+        ui_manager_toast("名称含非法字符", 1500);
+        return;
+    }
+    if (strcmp(text, s_selected_name) == 0) {
+        return;
+    }
+    char out_path[384];
+    if (a7_files_rename(s_selected_path, text, out_path, sizeof(out_path))) {
+        a7_logf("FILES", "renamed %s -> %s", s_selected_path, out_path);
+        ui_manager_toast("重命名成功", 1400);
+        reload_directory(s_cur_dir, true);
+    } else {
+        ui_manager_toast("重命名失败（可能重名或无权限）", 1800);
+    }
+}
+
+static void open_rename_ime(void) {
+    if (!a7_files_is_deletable_path(s_selected_path)) {
+        ui_manager_toast("系统保护项禁止重命名", 1600);
+        return;
+    }
+    save_current_scroll_pos();
+    close_all_modals();
+
+    a7_ime_opts_t opt;
+    memset(&opt, 0, sizeof(opt));
+    opt.title = "重命名";
+    opt.initial_text = s_selected_name;
+    opt.placeholder = "输入新名称 (支持中文拼音)";
+    opt.max_len = 96u;
+    opt.password_mode = false;
+    opt.on_done = on_rename_ime_done;
+    (void)open_tracked_ime(&opt);
+}
+
+static void submit_create_action(bool create_dir) {
     if (!s_name_ta) return;
     const char *raw = lv_textarea_get_text(s_name_ta);
     if (!raw || raw[0] == '\0') {
@@ -486,16 +638,7 @@ static void submit_name_action(bool create_dir) {
     }
 
     char out_path[384];
-    if (s_name_mode == NAME_MODE_RENAME) {
-        if (a7_files_rename(s_selected_path, name, out_path, sizeof(out_path))) {
-            a7_logf("FILES", "renamed %s -> %s", s_selected_path, out_path);
-            ui_toast_show("重命名成功", 1400);
-            close_name_modal();
-            reload_directory(s_cur_dir, true);
-        } else {
-            ui_toast_show("重命名失败（可能重名或无权限）", 1800);
-        }
-    } else if (create_dir) {
+    if (create_dir) {
         if (a7_files_create_dir(s_cur_dir, name, out_path, sizeof(out_path))) {
             a7_logf("FILES", "mkdir %s", out_path);
             ui_toast_show("目录已创建", 1400);
@@ -525,12 +668,12 @@ static void submit_name_action(bool create_dir) {
 
 static void on_name_ok_file(lv_event_t *e) {
     (void)e;
-    submit_name_action(false);
+    submit_create_action(false);
 }
 
 static void on_name_ok_dir(lv_event_t *e) {
     (void)e;
-    submit_name_action(true);
+    submit_create_action(true);
 }
 
 static void on_name_cancel(lv_event_t *e) {
@@ -538,19 +681,39 @@ static void on_name_cancel(lv_event_t *e) {
     close_name_modal();
 }
 
+static void on_create_ime_done(bool confirmed, const char *text, void *ud) {
+    (void)ud;
+    if (!confirmed || !s_name_ta) return;
+    lv_textarea_set_text(s_name_ta, text ? text : "");
+}
+
+static void on_create_pinyin_clicked(lv_event_t *e) {
+    (void)e;
+    if (!s_name_ta) return;
+    const char *cur = lv_textarea_get_text(s_name_ta);
+    a7_ime_opts_t opt;
+    memset(&opt, 0, sizeof(opt));
+    opt.title = "新建名称";
+    opt.initial_text = (cur && cur[0] != '\0') ? cur : NULL;
+    opt.placeholder = "输入文件名或目录名";
+    opt.max_len = 96u;
+    opt.password_mode = false;
+    opt.on_done = on_create_ime_done;
+    (void)open_tracked_ime(&opt);
+}
+
 static void on_name_kb_event(lv_event_t *e) {
     lv_event_code_t code = lv_event_get_code(e);
     if (code == LV_EVENT_READY) {
-        submit_name_action(false);
+        submit_create_action(false);
     } else if (code == LV_EVENT_CANCEL) {
         close_name_modal();
     }
 }
 
-static void open_name_modal(fm_name_mode_t mode, const char *initial) {
+static void open_create_modal(const char *initial) {
     save_current_scroll_pos();
     close_all_modals();
-    s_name_mode = mode;
 
     lv_obj_t *scr = lv_screen_active();
     if (!scr) return;
@@ -588,50 +751,47 @@ static void open_name_modal(fm_name_mode_t mode, const char *initial) {
     s_name_ta = lv_textarea_create(top);
     lv_textarea_set_one_line(s_name_ta, true);
     lv_textarea_set_max_length(s_name_ta, 96);
-    lv_textarea_set_placeholder_text(s_name_ta,
-                                     mode == NAME_MODE_RENAME ? "输入新名称" : "输入文件名或目录名");
+    lv_textarea_set_placeholder_text(s_name_ta, "输入文件名或目录名");
     if (initial && initial[0]) {
         lv_textarea_set_text(s_name_ta, initial);
     }
-    lv_obj_set_width(s_name_ta, mode == NAME_MODE_CREATE ? 380 : 458);
+    lv_obj_set_width(s_name_ta, 332);
     lv_obj_set_height(s_name_ta, 28);
     lv_obj_set_style_bg_color(s_name_ta, UI_COLOR(0x111114u), 0);
     lv_obj_set_style_text_color(s_name_ta, UI_COLOR(UI_COL_TEXT), 0);
-    lv_obj_set_style_text_font(s_name_ta, UI_FONT_14, 0);
+    lv_obj_set_style_text_font(s_name_ta, &a7_font_ft_14, 0);
     lv_obj_set_style_border_width(s_name_ta, 1, 0);
     lv_obj_set_style_border_color(s_name_ta, UI_COLOR(UI_COL_BLUE), 0);
     lv_obj_set_style_radius(s_name_ta, 8, 0);
     lv_obj_set_style_pad_hor(s_name_ta, 8, 0);
     lv_obj_set_style_pad_ver(s_name_ta, 4, 0);
 
-    if (mode == NAME_MODE_CREATE) {
-        lv_obj_t *f_btn = lv_button_create(top);
-        lv_obj_set_size(f_btn, 76, 26);
-        ui_style_button(f_btn, UI_COL_BLUE, UI_COL_TEXT, 12);
-        ui_anim_bind_press_feedback(f_btn);
-        lv_obj_add_event_cb(f_btn, on_name_ok_file, LV_EVENT_CLICKED, NULL);
-        lv_obj_t *fl = lv_label_create(f_btn);
-        lv_label_set_text(fl, "建TXT");
-        lv_obj_center(fl);
+    lv_obj_t *py_btn = lv_button_create(top);
+    lv_obj_set_size(py_btn, 48, 26);
+    ui_style_button(py_btn, UI_COL_INDIGO, UI_COL_TEXT, 12);
+    ui_anim_bind_press_feedback(py_btn);
+    lv_obj_add_event_cb(py_btn, on_create_pinyin_clicked, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *pyl = lv_label_create(py_btn);
+    lv_label_set_text(pyl, "拼音");
+    lv_obj_center(pyl);
 
-        lv_obj_t *d_btn = lv_button_create(top);
-        lv_obj_set_size(d_btn, 72, 26);
-        ui_style_button(d_btn, UI_COL_ORANGE, UI_COL_TEXT, 12);
-        ui_anim_bind_press_feedback(d_btn);
-        lv_obj_add_event_cb(d_btn, on_name_ok_dir, LV_EVENT_CLICKED, NULL);
-        lv_obj_t *dl = lv_label_create(d_btn);
-        lv_label_set_text(dl, "建目录");
-        lv_obj_center(dl);
-    } else {
-        lv_obj_t *ok_btn = lv_button_create(top);
-        lv_obj_set_size(ok_btn, 76, 26);
-        ui_style_button(ok_btn, UI_COL_BLUE, UI_COL_TEXT, 12);
-        ui_anim_bind_press_feedback(ok_btn);
-        lv_obj_add_event_cb(ok_btn, on_name_ok_file, LV_EVENT_CLICKED, NULL);
-        lv_obj_t *ol = lv_label_create(ok_btn);
-        lv_label_set_text(ol, "确认改名");
-        lv_obj_center(ol);
-    }
+    lv_obj_t *f_btn = lv_button_create(top);
+    lv_obj_set_size(f_btn, 72, 26);
+    ui_style_button(f_btn, UI_COL_BLUE, UI_COL_TEXT, 12);
+    ui_anim_bind_press_feedback(f_btn);
+    lv_obj_add_event_cb(f_btn, on_name_ok_file, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *fl = lv_label_create(f_btn);
+    lv_label_set_text(fl, "建TXT");
+    lv_obj_center(fl);
+
+    lv_obj_t *d_btn = lv_button_create(top);
+    lv_obj_set_size(d_btn, 68, 26);
+    ui_style_button(d_btn, UI_COL_ORANGE, UI_COL_TEXT, 12);
+    ui_anim_bind_press_feedback(d_btn);
+    lv_obj_add_event_cb(d_btn, on_name_ok_dir, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *dl = lv_label_create(d_btn);
+    lv_label_set_text(dl, "建目录");
+    lv_obj_center(dl);
 
     lv_obj_t *can_btn = lv_button_create(top);
     lv_obj_set_size(can_btn, 56, 26);
@@ -667,7 +827,7 @@ static void on_preview_edit_clicked(lv_event_t *e) {
 
 static void on_preview_rename_clicked(lv_event_t *e) {
     (void)e;
-    open_name_modal(NAME_MODE_RENAME, s_selected_name);
+    open_rename_ime();
 }
 
 static void on_delete_confirmed(void *ud) {
@@ -750,6 +910,19 @@ static void on_ctx_move_clicked(lv_event_t *e) {
     char msg[160];
     snprintf(msg, sizeof(msg), "已剪切「%.40s」，到目标目录点「粘贴」", s_clip_name);
     ui_toast_show(msg, 2200);
+}
+
+static void on_ctx_copy_path_clicked(lv_event_t *e) {
+    (void)e;
+    if (s_selected_path[0] == '\0') return;
+    char path_copy[384];
+    snprintf(path_copy, sizeof(path_copy), "%s", s_selected_path);
+    close_preview_modal();
+    if (a7_clip_set(path_copy, "files")) {
+        ui_manager_toast("已复制路径", 1400);
+    } else {
+        ui_manager_toast("复制路径失败", 1400);
+    }
 }
 
 static void on_ctx_details_clicked(lv_event_t *e) {
@@ -853,7 +1026,7 @@ static void show_item_details_modal(void) {
     lv_obj_set_width(ttl, 470);
     lv_label_set_long_mode(ttl, LV_LABEL_LONG_DOT);
     lv_label_set_text_fmt(ttl, "属性详情 · %s", s_selected_name);
-    lv_obj_set_style_text_font(ttl, UI_FONT_14, 0);
+    lv_obj_set_style_text_font(ttl, &a7_font_ft_14, 0);
     lv_obj_set_style_text_color(ttl, UI_COLOR(UI_COL_BLUE), 0);
 
     lv_obj_t *cls_btn = lv_button_create(hdr);
@@ -881,7 +1054,7 @@ static void show_item_details_modal(void) {
                           s_selected_path, kind, mode_str,
                           a7_files_is_deletable_path(s_selected_path) ? "可删改" : "只读保护",
                           sz_str, (unsigned long long)s_selected_size, tbuf);
-    lv_obj_set_style_text_font(info, UI_FONT_14, 0);
+    lv_obj_set_style_text_font(info, &a7_font_ft_14, 0);
     lv_obj_set_style_text_color(info, UI_COLOR(UI_COL_TEXT), 0);
 
     sync_input_modal_state();
@@ -971,7 +1144,7 @@ static void show_file_context_menu(const a7_file_entry_t *entry) {
     } else {
         lv_label_set_text_fmt(ttl, "%s  (%s)", entry->name, sz_str);
     }
-    lv_obj_set_style_text_font(ttl, UI_FONT_14, 0);
+    lv_obj_set_style_text_font(ttl, &a7_font_ft_14, 0);
     lv_obj_set_style_text_color(ttl, UI_COLOR(UI_COL_TEXT), 0);
 
     lv_obj_t *cls_btn = lv_button_create(hdr);
@@ -1012,13 +1185,15 @@ static void show_file_context_menu(const a7_file_entry_t *entry) {
                           LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
 
     if (entry->is_dir) {
-        (void)make_ctx_btn(r2, 258, 36, "移动目录", UI_COL_ORANGE, writable, on_ctx_move_clicked);
-        (void)make_ctx_btn(r2, 258, 36, LV_SYMBOL_TRASH " 删除空目录", UI_COL_RED, writable, on_preview_delete_clicked);
+        (void)make_ctx_btn(r2, 170, 36, LV_SYMBOL_COPY " 复制路径", UI_COL_GREEN, true, on_ctx_copy_path_clicked);
+        (void)make_ctx_btn(r2, 170, 36, "移动目录", UI_COL_ORANGE, writable, on_ctx_move_clicked);
+        (void)make_ctx_btn(r2, 170, 36, LV_SYMBOL_TRASH " 删除空目录", UI_COL_RED, writable, on_preview_delete_clicked);
     } else {
-        (void)make_ctx_btn(r2, 126, 36, LV_SYMBOL_COPY " 复制", UI_COL_GREEN, true, on_ctx_copy_clicked);
-        (void)make_ctx_btn(r2, 126, 36, "移动", UI_COL_ORANGE, writable, on_ctx_move_clicked);
-        (void)make_ctx_btn(r2, 126, 36, "属性详情", UI_COL_SURFACE_HI, true, on_ctx_details_clicked);
-        (void)make_ctx_btn(r2, 126, 36, LV_SYMBOL_TRASH " 删除", UI_COL_RED, writable, on_preview_delete_clicked);
+        (void)make_ctx_btn(r2, 96, 36, LV_SYMBOL_COPY " 复制", UI_COL_GREEN, true, on_ctx_copy_clicked);
+        (void)make_ctx_btn(r2, 108, 36, "复制路径", UI_COL_BLUE, true, on_ctx_copy_path_clicked);
+        (void)make_ctx_btn(r2, 92, 36, "移动", UI_COL_ORANGE, writable, on_ctx_move_clicked);
+        (void)make_ctx_btn(r2, 108, 36, "属性详情", UI_COL_SURFACE_HI, true, on_ctx_details_clicked);
+        (void)make_ctx_btn(r2, 96, 36, LV_SYMBOL_TRASH " 删除", UI_COL_RED, writable, on_preview_delete_clicked);
     }
 
     sync_input_modal_state();
@@ -1089,7 +1264,7 @@ static void show_file_preview(const a7_file_entry_t *entry) {
     lv_obj_set_width(title, title_w);
     lv_label_set_long_mode(title, LV_LABEL_LONG_DOT);
     lv_label_set_text_fmt(title, "%s (%s)", entry->name, sz_str);
-    lv_obj_set_style_text_font(title, UI_FONT_14, 0);
+    lv_obj_set_style_text_font(title, &a7_font_ft_14, 0);
     lv_obj_set_style_text_color(title, UI_COLOR(UI_COL_TEXT), 0);
 
     lv_obj_t *btns = lv_obj_create(hdr);
@@ -1168,7 +1343,7 @@ static void show_file_preview(const a7_file_entry_t *entry) {
         lv_label_set_text_fmt(meta, "图片预览 · %dx%d\n路径: %s\n大小: %s (%llu 字节)",
                               src_w, src_h, s_selected_path, sz_str,
                               (unsigned long long)entry->size);
-        lv_obj_set_style_text_font(meta, UI_FONT_14, 0);
+        lv_obj_set_style_text_font(meta, &a7_font_ft_14, 0);
         lv_obj_set_style_text_color(meta, UI_COLOR(UI_COL_MUTED), 0);
     } else if (is_aud && a7_audio_probe_wav(s_selected_path, &wav_info)) {
         lv_obj_set_flex_flow(body, LV_FLEX_FLOW_ROW);
@@ -1223,7 +1398,7 @@ static void show_file_preview(const a7_file_entry_t *entry) {
         lv_obj_set_width(txt, 548);
         lv_label_set_long_mode(txt, LV_LABEL_LONG_WRAP);
         lv_label_set_text(txt, n > 0 ? preview : "(空文件，点右上角「编辑」写入内容)");
-        lv_obj_set_style_text_font(txt, UI_FONT_14, 0);
+        lv_obj_set_style_text_font(txt, &a7_font_ft_14, 0);
         lv_obj_set_style_text_color(txt, UI_COLOR(UI_COL_TEXT), 0);
     } else {
         struct tm tm_m;
@@ -1243,7 +1418,7 @@ static void show_file_preview(const a7_file_entry_t *entry) {
                               is_img ? "图片格式解码失败或分辨率过大"
                                      : (is_aud ? "仅支持 16-bit PCM WAV 音频预览"
                                                : "二进制文件不支持文本预览"));
-        lv_obj_set_style_text_font(info, UI_FONT_14, 0);
+        lv_obj_set_style_text_font(info, &a7_font_ft_14, 0);
         lv_obj_set_style_text_color(info, UI_COLOR(UI_COL_MUTED), 0);
     }
 
@@ -1311,7 +1486,7 @@ static void on_new_clicked(lv_event_t *e) {
         ui_toast_show("仅支持在用户盘 / 数据区 / tmp 新建", 1800);
         return;
     }
-    open_name_modal(NAME_MODE_CREATE, "note.txt");
+    open_create_modal("note.txt");
 }
 
 static void on_refresh_clicked(lv_event_t *e) {
@@ -1424,7 +1599,7 @@ static void reload_directory(const char *path, bool restore_scroll) {
         lv_obj_set_width(nl, 348);
         lv_label_set_long_mode(nl, LV_LABEL_LONG_DOT);
         lv_label_set_text(nl, e->name);
-        lv_obj_set_style_text_font(nl, UI_FONT_14, 0);
+        lv_obj_set_style_text_font(nl, &a7_font_ft_14, 0);
         lv_obj_set_style_text_color(nl, UI_COLOR(UI_COL_TEXT), 0);
 
         lv_obj_t *szl = lv_label_create(row);
@@ -1531,7 +1706,7 @@ lv_obj_t *ui_files_create(lv_obj_t *parent, a7_ui_ctx_t *ctx) {
     lv_obj_set_flex_grow(s_path_lbl, 1);
     lv_label_set_long_mode(s_path_lbl, LV_LABEL_LONG_DOT);
     lv_label_set_text(s_path_lbl, "/userdisk");
-    lv_obj_set_style_text_font(s_path_lbl, UI_FONT_14, 0);
+    lv_obj_set_style_text_font(s_path_lbl, &a7_font_ft_14, 0);
     lv_obj_set_style_text_color(s_path_lbl, UI_COLOR(UI_COL_BLUE), 0);
 
     s_count_lbl = lv_label_create(bar);
@@ -1593,6 +1768,10 @@ void ui_files_on_hide(void) {
 }
 
 bool ui_files_on_back(void) {
+    if (s_active_ime) {
+        close_active_ime();
+        return true;
+    }
     if (s_name_modal) {
         close_name_modal();
         return true;

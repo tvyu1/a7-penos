@@ -12,7 +12,7 @@
 
 set -e
 
-A7_VERSION="A7-PenOS v2.2"
+A7_VERSION="A7-PenOS v2.3"
 
 # Normalize root prefix: "/" -> "", "/tmp/foo/" -> "/tmp/foo"
 ROOT_RAW="${A7_BACKUP_ROOT:-/}"
@@ -242,7 +242,7 @@ cmd_create() {
     [ -d "${STAGE_DIR}/userdata" ] && _entries="${_entries} userdata"
 
     # shellcheck disable=SC2086
-    (cd "$STAGE_DIR" && tar -czf "$OUT_TMP" $_entries)
+    (cd "$STAGE_DIR" && tar -cf - $_entries | gzip -c > "$OUT_TMP")
 
     if [ "$_include_secrets" -eq 1 ]; then
         chmod 0600 "$OUT_TMP"
@@ -350,7 +350,7 @@ verify_archive_internal() {
         fi
     fi
 
-    _names=$(tar -tzf "$_arc" 2>/dev/null) || {
+    _names=$(gzip -dc "$_arc" 2>/dev/null | tar -tf - 2>/dev/null) || {
         echo "a7-backup: invalid tar.gz archive: $_arc" >&2
         return 1
     }
@@ -373,7 +373,7 @@ verify_archive_internal() {
     fi
 
     # Reject symlinks, hardlinks, block/char devices, and FIFOs
-    _verbose=$(tar -tzvf "$_arc" 2>/dev/null) || {
+    _verbose=$(gzip -dc "$_arc" 2>/dev/null | tar -tvf - 2>/dev/null) || {
         echo "a7-backup: failed to inspect archive metadata: $_arc" >&2
         return 1
     }
@@ -396,7 +396,7 @@ cmd_verify() {
     if ! verify_archive_internal "$_arc"; then
         exit 1
     fi
-    _cnt=$(tar -tzf "$_arc" 2>/dev/null | wc -l | tr -d ' ')
+    _cnt=$(gzip -dc "$_arc" 2>/dev/null | tar -tf - 2>/dev/null | wc -l | tr -d ' ')
     echo "Verified OK: $_arc (${_cnt} entries, manifest.txt present)"
 }
 
@@ -407,7 +407,7 @@ cmd_restore() {
     fi
 
     make_stage_dir
-    tar -xzf "$_arc" -C "$STAGE_DIR"
+    gzip -dc "$_arc" | tar -xf - -C "$STAGE_DIR"
 
     # Defense in depth: ensure no symlinks or special files were unpacked
     _bad=$(find "$STAGE_DIR" ! -type f ! -type d 2>/dev/null | head -n 1 || true)

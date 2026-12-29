@@ -321,8 +321,12 @@ int main(int argc, char **argv) {
     }
 
     (void)a7_ocr_config_ensure_template(A7OS_OCR_CONF_PATH);
-    a7_ocr_config_t cfg;
-    (void)a7_ocr_config_load(A7OS_OCR_CONF_PATH, &cfg);
+    a7_ocr_config_t *cfg = (a7_ocr_config_t *)calloc(1, sizeof(*cfg));
+    if (!cfg) {
+        printf("{\"ok\":false,\"error\":\"out of memory\"}\n");
+        return 1;
+    }
+    (void)a7_ocr_config_load(A7OS_OCR_CONF_PATH, cfg);
 
     const char *cmd = argv[1];
     const char *arg_val = (argc >= 3 && argv[2][0] != '-') ? argv[2] : NULL;
@@ -331,78 +335,80 @@ int main(int argc, char **argv) {
     /* Parse optional flags from argv[2..argc-1] */
     for (int i = 2; i < argc; i++) {
         if (strcmp(argv[i], "--multiline") == 0) {
-            cfg.multi_line = true;
+            cfg->multi_line = true;
         } else if (strcmp(argv[i], "--singleline") == 0) {
-            cfg.multi_line = false;
+            cfg->multi_line = false;
         } else if (strcmp(argv[i], "--tenline") == 0) {
-            cfg.ten_line_mode = true;
+            cfg->ten_line_mode = true;
         } else if (strcmp(argv[i], "--notenline") == 0) {
-            cfg.ten_line_mode = false;
+            cfg->ten_line_mode = false;
         } else if (strcmp(argv[i], "--window-ms") == 0 && i + 1 < argc) {
             int wv = (int)strtol(argv[++i], NULL, 10);
-            if (wv >= 2000 && wv <= 30000) cfg.multi_line_window_ms = wv;
+            if (wv >= 2000 && wv <= 30000) cfg->multi_line_window_ms = wv;
         } else if (strcmp(argv[i], "--math") == 0) {
-            cfg.math_mode = true;
+            cfg->math_mode = true;
         } else if (strcmp(argv[i], "--nomath") == 0) {
-            cfg.math_mode = false;
+            cfg->math_mode = false;
         } else if (strcmp(argv[i], "--format") == 0 && i + 1 < argc) {
-            a7_ocr_format_t f = cfg.format;
-            if (a7_ocr_format_parse(argv[++i], &f)) cfg.format = f;
+            a7_ocr_format_t f = cfg->format;
+            if (a7_ocr_format_parse(argv[++i], &f)) cfg->format = f;
         } else if (strcmp(argv[i], "--save-img") == 0 && i + 1 < argc) {
             explicit_png = argv[++i];
         } else if (strcmp(argv[i], "--bundle-dir") == 0 && i + 1 < argc) {
-            snprintf(cfg.save_dir, sizeof(cfg.save_dir), "%s", argv[++i]);
-            cfg.save_stitched_img = true;
+            snprintf(cfg->save_dir, sizeof(cfg->save_dir), "%s", argv[++i]);
+            cfg->save_stitched_img = true;
         } else if (strcmp(argv[i], "--no-save") == 0) {
-            cfg.save_stitched_img = false;
+            cfg->save_stitched_img = false;
         }
     }
 
     if (strcmp(cmd, "--set-config") == 0) {
-        bool ok = a7_ocr_config_save(A7OS_OCR_CONF_PATH, &cfg);
+        bool ok = a7_ocr_config_save(A7OS_OCR_CONF_PATH, cfg);
         char esc_save[320];
-        a7_json_escape(cfg.save_dir, esc_save, sizeof(esc_save));
+        a7_json_escape(cfg->save_dir, esc_save, sizeof(esc_save));
         printf("{\"ok\":%s,\"multi_line\":%s,\"ten_line\":%s,\"window_ms\":%d,\"math_mode\":%s,"
                "\"format\":\"%s\",\"save_stitched_img\":%s,\"save_dir\":\"%s\"}\n",
                ok ? "true" : "false",
-               cfg.multi_line ? "true" : "false",
-               cfg.ten_line_mode ? "true" : "false",
-               cfg.multi_line_window_ms,
-               cfg.math_mode ? "true" : "false",
-               a7_ocr_format_name(cfg.format),
-               cfg.save_stitched_img ? "true" : "false",
+               cfg->multi_line ? "true" : "false",
+               cfg->ten_line_mode ? "true" : "false",
+               cfg->multi_line_window_ms,
+               cfg->math_mode ? "true" : "false",
+               a7_ocr_format_name(cfg->format),
+               cfg->save_stitched_img ? "true" : "false",
                esc_save);
+        free(cfg);
         return ok ? 0 : 1;
     }
 
     if (strcmp(cmd, "--status") == 0) {
-        a7_ocr_t *ocr = a7_ocr_init(&cfg);
+        a7_ocr_t *ocr = a7_ocr_init(cfg);
         bool npu_dev = (access("/dev/rknpu", R_OK | W_OK) == 0);
         bool npu_ok = ocr && a7_ocr_is_npu_ready(ocr);
         char esc_err[256], esc_save[320], esc_mdir[320], esc_ldir[320];
         a7_json_escape(ocr ? a7_ocr_last_error(ocr) : "init failed", esc_err, sizeof(esc_err));
-        a7_json_escape(cfg.save_dir, esc_save, sizeof(esc_save));
-        a7_json_escape(cfg.model_dir, esc_mdir, sizeof(esc_mdir));
-        a7_json_escape(cfg.lib_dir, esc_ldir, sizeof(esc_ldir));
+        a7_json_escape(cfg->save_dir, esc_save, sizeof(esc_save));
+        a7_json_escape(cfg->model_dir, esc_mdir, sizeof(esc_mdir));
+        a7_json_escape(cfg->lib_dir, esc_ldir, sizeof(esc_ldir));
         printf("{\"ok\":true,\"provider\":\"%s\",\"npu_dev\":%s,\"npu_ready\":%s,"
                "\"multi_line\":%s,\"ten_line\":%s,\"window_ms\":%d,\"math_mode\":%s,\"format\":\"%s\","
                "\"save_stitched_img\":%s,\"save_dir\":\"%s\","
                "\"model_dir\":\"%s\",\"lib_dir\":\"%s\",\"error\":\"%s\"}\n",
-               a7_ocr_provider_name(cfg.provider),
+               a7_ocr_provider_name(cfg->provider),
                npu_dev ? "true" : "false",
                npu_ok ? "true" : "false",
-               cfg.multi_line ? "true" : "false",
-               cfg.ten_line_mode ? "true" : "false",
-               cfg.multi_line_window_ms,
-               cfg.math_mode ? "true" : "false",
-               a7_ocr_format_name(cfg.format),
-               cfg.save_stitched_img ? "true" : "false",
+               cfg->multi_line ? "true" : "false",
+               cfg->ten_line_mode ? "true" : "false",
+               cfg->multi_line_window_ms,
+               cfg->math_mode ? "true" : "false",
+               a7_ocr_format_name(cfg->format),
+               cfg->save_stitched_img ? "true" : "false",
                esc_save,
                esc_mdir,
                esc_ldir,
                esc_err);
         bool used_npu = ocr && a7_ocr_is_npu_ready(ocr);
         a7_ocr_deinit(ocr);
+        free(cfg);
         if (used_npu) {
             fflush(NULL);
             _exit(0);
@@ -411,15 +417,21 @@ int main(int argc, char **argv) {
     }
 
     if (strcmp(cmd, "--pgm") == 0 && arg_val) {
-        a7_ocr_t *ocr = a7_ocr_init(&cfg);
-        a7_ocr_result_t res;
-        memset(&res, 0, sizeof(res));
-        if (!ocr) {
-            snprintf(res.error, sizeof(res.error), "ocr init failed");
-            print_result_json(&res);
+        a7_ocr_result_t *res = (a7_ocr_result_t *)calloc(1, sizeof(*res));
+        if (!res) {
+            free(cfg);
+            printf("{\"ok\":false,\"error\":\"out of memory\"}\n");
             return 1;
         }
-        bool ok = a7_ocr_recognize_pgm(ocr, arg_val, &res);
+        a7_ocr_t *ocr = a7_ocr_init(cfg);
+        if (!ocr) {
+            snprintf(res->error, sizeof(res->error), "ocr init failed");
+            print_result_json(res);
+            free(res);
+            free(cfg);
+            return 1;
+        }
+        bool ok = a7_ocr_recognize_pgm(ocr, arg_val, res);
         if (explicit_png && explicit_png[0] != '\0') {
             uint8_t *g = NULL;
             uint32_t sw = 0, sh = 0;
@@ -428,9 +440,11 @@ int main(int argc, char **argv) {
                 free(g);
             }
         }
-        print_result_json(&res);
+        print_result_json(res);
+        free(res);
         bool used_npu = a7_ocr_is_npu_ready(ocr);
         a7_ocr_deinit(ocr);
+        free(cfg);
         int rc = ok ? 0 : 1;
         if (used_npu) {
             fflush(NULL);
@@ -444,15 +458,22 @@ int main(int argc, char **argv) {
         const char *tmp = "/tmp/a7_ocr_cap.pgm";
         uint32_t w = 0, h = 0;
         if (!a7_scanner_capture_once(tmp, led, 1500, &w, &h)) {
+            free(cfg);
             printf("{\"ok\":false,\"error\":\"scanner capture failed\"}\n");
             return 1;
         }
-        a7_ocr_t *ocr = a7_ocr_init(&cfg);
         a7_ocr_result_t *res = (a7_ocr_result_t *)calloc(1, sizeof(*res));
-        if (!ocr || !res) {
-            if (ocr) a7_ocr_deinit(ocr);
+        if (!res) {
+            (void)unlink(tmp);
+            free(cfg);
+            printf("{\"ok\":false,\"error\":\"out of memory\"}\n");
+            return 1;
+        }
+        a7_ocr_t *ocr = a7_ocr_init(cfg);
+        if (!ocr) {
             free(res);
             (void)unlink(tmp);
+            free(cfg);
             printf("{\"ok\":false,\"error\":\"ocr init failed\"}\n");
             return 1;
         }
@@ -470,6 +491,7 @@ int main(int argc, char **argv) {
         free(res);
         bool used_npu = a7_ocr_is_npu_ready(ocr);
         a7_ocr_deinit(ocr);
+        free(cfg);
         int rc = ok ? 0 : 1;
         if (used_npu) {
             fflush(NULL);
@@ -482,9 +504,12 @@ int main(int argc, char **argv) {
         int wait_ms = arg_val ? (int)strtol(arg_val, NULL, 10) : 8000;
         if (wait_ms < 1000) wait_ms = 1000;
         if (wait_ms > 20000) wait_ms = 20000;
-        return run_stream_scan(&cfg, wait_ms, explicit_png);
+        int rc = run_stream_scan(cfg, wait_ms, explicit_png);
+        free(cfg);
+        return rc;
     }
 
     print_usage();
+    free(cfg);
     return 2;
 }

@@ -1,5 +1,6 @@
 #include "ui/ui_manager.h"
 #include "ui/ui_theme.h"
+#include "a7os/clipboard.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -92,6 +93,16 @@ static void apply_kb_layer(int layer) {
     }
 }
 
+static void secure_wipe(void *buf, size_t len) {
+    if (!buf || len == 0u) {
+        return;
+    }
+    volatile unsigned char *p = (volatile unsigned char *)buf;
+    for (size_t i = 0u; i < len; i++) {
+        p[i] = 0u;
+    }
+}
+
 static void hide_pw_overlay(void) {
     if (s_pw_ta) {
         lv_textarea_set_text(s_pw_ta, "");
@@ -106,8 +117,11 @@ static void submit_pw_connect(void) {
         hide_pw_overlay();
         return;
     }
-    const char *psk = s_pw_ta ? lv_textarea_get_text(s_pw_ta) : "";
-    sys_wifi_request_connect(s_ctx->wifi, s_target_ssid, psk);
+    char psk_buf[128];
+    const char *raw = s_pw_ta ? lv_textarea_get_text(s_pw_ta) : "";
+    snprintf(psk_buf, sizeof(psk_buf), "%s", raw ? raw : "");
+    sys_wifi_request_connect(s_ctx->wifi, s_target_ssid, psk_buf);
+    secure_wipe(psk_buf, sizeof(psk_buf));
     hide_pw_overlay();
 }
 
@@ -171,6 +185,31 @@ static void on_pw_eye_clicked(lv_event_t *e) {
     lv_label_set_text(s_pw_eye_lbl, s_pw_visible ? "隐藏" : "显示");
 }
 
+static void on_pw_paste_clicked(lv_event_t *e) {
+    (void)e;
+    if (!s_pw_ta) {
+        return;
+    }
+    char clip_buf[A7_CLIP_MAX_TEXT];
+    memset(clip_buf, 0, sizeof(clip_buf));
+    if (a7_clip_get(clip_buf, sizeof(clip_buf)) && clip_buf[0] != '\0') {
+        size_t len = strlen(clip_buf);
+        while (len > 0u &&
+               (clip_buf[len - 1u] == '\r' || clip_buf[len - 1u] == '\n')) {
+            clip_buf[--len] = '\0';
+        }
+        if (len > 0u) {
+            lv_textarea_add_text(s_pw_ta, clip_buf);
+            ui_manager_toast("已粘贴密码", 1200);
+        } else {
+            ui_manager_toast("剪贴板为空", 1200);
+        }
+    } else {
+        ui_manager_toast("剪贴板为空", 1200);
+    }
+    secure_wipe(clip_buf, sizeof(clip_buf));
+}
+
 static void on_pw_connect_clicked(lv_event_t *e) {
     (void)e;
     submit_pw_connect();
@@ -228,7 +267,7 @@ static void ensure_ap_rows(size_t needed) {
         lv_label_set_text(ssid_lbl, "");
         lv_label_set_long_mode(ssid_lbl, LV_LABEL_LONG_DOT);
         lv_obj_set_width(ssid_lbl, 252);
-        lv_obj_set_style_text_font(ssid_lbl, UI_FONT_14, 0);
+        lv_obj_set_style_text_font(ssid_lbl, &a7_font_ft_14, 0);
         lv_obj_set_style_text_color(ssid_lbl, UI_COLOR(UI_COL_TEXT), 0);
 
         /* Explicit 126px right cluster (NEVER LV_SIZE_CONTENT with END) */
@@ -274,7 +313,7 @@ static void create_pw_overlay(lv_obj_t *page) {
                           LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_add_flag(s_pw_overlay, LV_OBJ_FLAG_HIDDEN);
 
-    /* Top 32px row: Cancel pill, rounded password textarea, Show/Hide pill, Mi Blue Connect pill */
+    /* Top 32px row: Cancel (56), textarea (376), Paste (54), Show/Hide (54), Connect (68) + 4*6 gaps = 632 */
     lv_obj_t *top = lv_obj_create(s_pw_overlay);
     ui_style_clear_container(top);
     lv_obj_set_size(top, 632, 32);
@@ -284,7 +323,7 @@ static void create_pw_overlay(lv_obj_t *page) {
     lv_obj_set_style_pad_column(top, 6, 0);
 
     lv_obj_t *cancel_btn = lv_button_create(top);
-    lv_obj_set_size(cancel_btn, 58, 28);
+    lv_obj_set_size(cancel_btn, 56, 28);
     ui_style_button(cancel_btn, UI_COL_SURFACE_HI, UI_COL_TEXT, 14);
     lv_obj_add_event_cb(cancel_btn, on_pw_cancel_clicked, LV_EVENT_CLICKED, NULL);
     lv_obj_t *cancel_lbl = lv_label_create(cancel_btn);
@@ -292,7 +331,7 @@ static void create_pw_overlay(lv_obj_t *page) {
     lv_obj_center(cancel_lbl);
 
     s_pw_ta = lv_textarea_create(top);
-    lv_obj_set_size(s_pw_ta, 426, 28);
+    lv_obj_set_size(s_pw_ta, 376, 28);
     lv_textarea_set_one_line(s_pw_ta, true);
     lv_textarea_set_password_mode(s_pw_ta, true);
     lv_textarea_set_max_length(s_pw_ta, 64);
@@ -303,8 +342,16 @@ static void create_pw_overlay(lv_obj_t *page) {
     lv_obj_set_style_radius(s_pw_ta, 14, 0);
     lv_obj_set_style_pad_hor(s_pw_ta, 10, 0);
     lv_obj_set_style_pad_ver(s_pw_ta, 4, 0);
-    lv_obj_set_style_text_font(s_pw_ta, UI_FONT_14, 0);
+    lv_obj_set_style_text_font(s_pw_ta, &a7_font_ft_14, 0);
     lv_obj_set_style_text_color(s_pw_ta, UI_COLOR(UI_COL_TEXT), 0);
+
+    lv_obj_t *paste_btn = lv_button_create(top);
+    lv_obj_set_size(paste_btn, 54, 28);
+    ui_style_button(paste_btn, UI_COL_SURFACE_HI, UI_COL_TEXT, 14);
+    lv_obj_add_event_cb(paste_btn, on_pw_paste_clicked, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *paste_lbl = lv_label_create(paste_btn);
+    lv_label_set_text(paste_lbl, "粘贴");
+    lv_obj_center(paste_lbl);
 
     lv_obj_t *eye_btn = lv_button_create(top);
     lv_obj_set_size(eye_btn, 54, 28);
@@ -315,7 +362,7 @@ static void create_pw_overlay(lv_obj_t *page) {
     lv_obj_center(s_pw_eye_lbl);
 
     lv_obj_t *conn_btn = lv_button_create(top);
-    lv_obj_set_size(conn_btn, 74, 28);
+    lv_obj_set_size(conn_btn, 68, 28);
     ui_style_button(conn_btn, UI_COL_BLUE, UI_COL_TEXT, 14);
     lv_obj_add_event_cb(conn_btn, on_pw_connect_clicked, LV_EVENT_CLICKED, NULL);
     lv_obj_t *conn_lbl = lv_label_create(conn_btn);
@@ -385,7 +432,7 @@ lv_obj_t *ui_wifi_create(lv_obj_t *parent, a7_ui_ctx_t *ctx) {
     lv_label_set_text(s_ssid_lbl, "未连接");
     lv_label_set_long_mode(s_ssid_lbl, LV_LABEL_LONG_DOT);
     lv_obj_set_width(s_ssid_lbl, 160);
-    lv_obj_set_style_text_font(s_ssid_lbl, UI_FONT_14, 0);
+    lv_obj_set_style_text_font(s_ssid_lbl, &a7_font_ft_14, 0);
     lv_obj_set_style_text_color(s_ssid_lbl, UI_COLOR(UI_COL_TEXT), 0);
 
     s_ip_lbl = lv_label_create(left);
@@ -399,7 +446,7 @@ lv_obj_t *ui_wifi_create(lv_obj_t *parent, a7_ui_ctx_t *ctx) {
     lv_label_set_text(s_msg_lbl, "就绪");
     lv_label_set_long_mode(s_msg_lbl, LV_LABEL_LONG_DOT);
     lv_obj_set_width(s_msg_lbl, 160);
-    lv_obj_set_style_text_font(s_msg_lbl, UI_FONT_14, 0);
+    lv_obj_set_style_text_font(s_msg_lbl, &a7_font_ft_14, 0);
     lv_obj_set_style_text_color(s_msg_lbl, UI_COLOR(UI_COL_BLUE), 0);
 
     s_scan_btn = lv_button_create(left);

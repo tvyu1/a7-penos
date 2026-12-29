@@ -29,7 +29,9 @@
 #include "a7os/app.h"
 #include "a7os/asr.h"
 #include "a7os/audio.h"
+#include "a7os/clipboard.h"
 #include "a7os/notes.h"
+#include "a7os/notify.h"
 #include "ui/ui_anim.h"
 #include "ui/ui_theme.h"
 
@@ -1234,6 +1236,25 @@ static void on_app_key(a7_app_t *app, a7_key_event_t ev, void *ud) {
     }
 }
 
+static void utf8_trim_tail_rec(char *s) {
+    if (!s) return;
+    size_t len = strlen(s);
+    if (len == 0u || ((unsigned char)s[len - 1u] & 0x80u) == 0u) return;
+    size_t pos = len;
+    while (pos > 0u && ((unsigned char)s[pos - 1u] & 0xC0u) == 0x80u) {
+        pos--;
+    }
+    if (pos == 0u) {
+        s[0] = '\0';
+        return;
+    }
+    unsigned char lead = (unsigned char)s[pos - 1u];
+    size_t need = (lead >= 0xF0u) ? 4u : (lead >= 0xE0u) ? 3u : (lead >= 0xC0u) ? 2u : 1u;
+    if ((len - (pos - 1u)) < need) {
+        s[pos - 1u] = '\0';
+    }
+}
+
 static void save_transcript_to_notes(rec_ctx_t *r, const char *wav_name,
                                      const char *text, bool *out_saved) {
     a7_note_t note;
@@ -1341,6 +1362,25 @@ static void on_app_tick(a7_app_t *app, uint64_t now_ms, void *ud) {
             bool note_ok = false;
             save_transcript_to_notes(r, wav_name, ares->text, &note_ok);
 
+            char clip_buf[A7_CLIP_MAX_TEXT];
+            snprintf(clip_buf, sizeof(clip_buf), "%s", ares->text);
+            utf8_trim_tail_rec(clip_buf);
+            (void)a7_clip_set(clip_buf, "recorder");
+
+            char preview[156];
+            size_t pw = 0u;
+            for (const char *p = ares->text; *p != '\0' && pw + 1u < sizeof(preview); p++) {
+                if (*p == '\r' || *p == '\n' || *p == '\t') {
+                    if (pw > 0u && preview[pw - 1u] != ' ') preview[pw++] = ' ';
+                } else {
+                    preview[pw++] = *p;
+                }
+            }
+            preview[pw] = '\0';
+            utf8_trim_tail_rec(preview);
+            (void)a7_notify_push(A7_NOTIFY_INFO, "recorder", "录音转写完成",
+                                 preview[0] ? preview : wav_name);
+
             if (from_tab0 || strcmp(r->latest_wav_path, wav_path) == 0) {
                 snprintf(r->latest_transcript, sizeof(r->latest_transcript),
                          "%s", ares->text);
@@ -1352,7 +1392,7 @@ static void on_app_tick(a7_app_t *app, uint64_t now_ms, void *ud) {
             sync_all_ui(r);
 
             a7_app_toast(r->app,
-                         note_ok ? "转写完成，已存入「笔记」" : "转写完成，已保存文字",
+                         note_ok ? "转写完成，已存笔记并复制" : "转写完成，已保存并复制",
                          1800);
         } else {
             sync_all_ui(r);

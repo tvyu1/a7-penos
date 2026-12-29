@@ -23,11 +23,18 @@ $ArmDir   = Join-Path $RepoRoot "build\arm"
 
 function Invoke-Adb {
     param([string[]]$AdbArgs)
-    $out = & adb -s $Serial @AdbArgs 2>&1
-    if ($LASTEXITCODE -ne 0) {
-        throw "adb $($AdbArgs -join ' ') failed: $out"
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $out = & adb -s $Serial @AdbArgs 2>&1
+        $rc = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prev
     }
-    return $out
+    if ($rc -ne 0) {
+        throw "adb $($AdbArgs -join ' ') failed (exit=$rc): $out"
+    }
+    return ($out | Where-Object { $_ -notmatch '^\* daemon ' })
 }
 
 if ($Rebuild) {
@@ -66,7 +73,10 @@ try {
         @{ Local = "rootfs-overlay\usr\bin\a7-timesync.sh"; Remote = "/usr/bin/a7-timesync.sh" },
         @{ Local = "rootfs-overlay\usr\bin\a7-pkg";         Remote = "/usr/bin/a7-pkg" },
         @{ Local = "rootfs-overlay\usr\bin\a7-backup";      Remote = "/usr/bin/a7-backup" },
-        @{ Local = "rootfs-overlay\etc\init.d\S25timesync"; Remote = "/etc/init.d/S25timesync" }
+        @{ Local = "rootfs-overlay\usr\bin\a7-watchdog.sh"; Remote = "/usr/bin/a7-watchdog.sh" },
+        @{ Local = "rootfs-overlay\etc\init.d\S25timesync"; Remote = "/etc/init.d/S25timesync" },
+        @{ Local = "rootfs-overlay\etc\init.d\S90a7-shell"; Remote = "/etc/init.d/S90a7-shell" },
+        @{ Local = "rootfs-overlay\etc\init.d\S95watchdog"; Remote = "/etc/init.d/S95watchdog" }
     )
     foreach ($s in $scripts) {
         $local = Join-Path $RepoRoot $s.Local

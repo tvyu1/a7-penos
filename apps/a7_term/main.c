@@ -33,7 +33,9 @@
 #endif
 
 #include "a7os/app.h"
+#include "a7os/clipboard.h"
 #include "a7os/ime.h"
+#include "a7os/notify.h"
 #include "ui/ui_anim.h"
 #include "ui/ui_theme.h"
 
@@ -144,6 +146,7 @@ typedef struct {
     /* Tab 0 (终端) widgets */
     lv_obj_t       *btn_stop;
     lv_obj_t       *btn_clear;
+    lv_obj_t       *btn_copy;
     lv_obj_t       *term_box;
     lv_obj_t       *term_lbl;
     char            last_ime_cmd[TERM_CMD_MAX];
@@ -1552,22 +1555,19 @@ static void *backup_worker(void *arg) {
             snprintf(msg, sizeof(msg), ok ? "✓ 校验通过: %.64s" : "✕ 校验失败: %.64s",
                      job->target_name);
         } else {
-            /* Fallback: verify gzip+tar archive integrity with tar -tzf */
-            static const char *const k_tar_cands[] = { "/bin/tar", "/usr/bin/tar" };
-            char tar_path[128];
-            if (find_executable(k_tar_cands, 2u, "tar", tar_path, sizeof(tar_path))) {
-                char *argv[] = { tar_path, (char *)"-tzf", job->target_path, NULL };
-                int rc = run_subproc_capture(c, tar_path, argv,
-                                             &c->bak_child_pid, &c->bak_cancel,
-                                             BAK_TIMEOUT_MS, raw, BAK_RAW_CAP,
-                                             &timed_out, &cancelled);
-                ok = (rc == 0 && !timed_out && !cancelled);
-                snprintf(msg, sizeof(msg), ok ? "✓ 归档完整: %.64s" : "✕ 归档损坏: %.64s",
-                         job->target_name);
-            } else {
-                ok = false;
-                snprintf(msg, sizeof(msg), "未找到 a7-backup 或 tar");
-            }
+            /* Fallback: verify gzip+tar archive integrity via gzip -dc | tar -tf - (BusyBox compatible) */
+            char *argv[] = {
+                (char *)"/bin/sh", (char *)"-c",
+                (char *)"gzip -dc \"$1\" >/dev/null && gzip -dc \"$1\" | tar -tf - >/dev/null",
+                (char *)"_", job->target_path, NULL
+            };
+            int rc = run_subproc_capture(c, "/bin/sh", argv,
+                                         &c->bak_child_pid, &c->bak_cancel,
+                                         BAK_TIMEOUT_MS, raw, BAK_RAW_CAP,
+                                         &timed_out, &cancelled);
+            ok = (rc == 0 && !timed_out && !cancelled);
+            snprintf(msg, sizeof(msg), ok ? "✓ 归档完整: %.64s" : "✕ 归档损坏: %.64s",
+                     job->target_name);
         }
     } else if (job->op == BAK_OP_RESTORE) {
         if (!has_cli) {
@@ -2210,6 +2210,36 @@ static void on_clear_clicked(lv_event_t *e) {
     flush_term_output_ui(c, true);
 }
 
+static void on_copy_term_clicked(lv_event_t *e) {
+    term_ctx_t *c = (term_ctx_t *)lv_event_get_user_data(e);
+    if (!c) return;
+
+    char clip_buf[512];
+    size_t take = 0u;
+    pthread_mutex_lock(&c->mu);
+    if (c->term_buf && c->term_len > 0u) {
+        take = (c->term_len > 500u) ? 500u : c->term_len;
+        const char *src = c->term_buf + (c->term_len - take);
+        while (take > 0u && (((unsigned char)*src) & 0xC0u) == 0x80u) {
+            src++;
+            take--;
+        }
+        if (take > 0u) {
+            memcpy(clip_buf, src, take);
+        }
+    }
+    pthread_mutex_unlock(&c->mu);
+    clip_buf[take] = '\0';
+
+    if (take == 0u) {
+        a7_app_toast(c->app, "暂无可复制输出", 1200);
+        return;
+    }
+
+    (void)a7_clip_set(clip_buf, "term");
+    a7_app_toast(c->app, "已复制终端输出", 1400);
+}
+
 static void on_doc_run_clicked(lv_event_t *e) {
     term_ctx_t *c = (term_ctx_t *)lv_event_get_user_data(e);
     start_doctor_run(c);
@@ -2337,6 +2367,10 @@ static void on_app_tick(a7_app_t *app, uint64_t now_ms, void *ud) {
         if (bak_op != BAK_OP_LIST && bak_msg[0] != '\0') {
             a7_app_toast(c->app, bak_msg, 1800);
         }
+        if (bak_op == BAK_OP_CREATE && bak_ok) {
+            (void)a7_notify_push(A7_NOTIFY_INFO, "backup", "系统备份完成",
+                                 "已安全打包至 /userdisk/a7os/backups");
+        }
     }
 
     /* 4. Expire 2-tap restore confirmation after 5 seconds */
@@ -2406,7 +2440,7 @@ static void build_tab_term(term_ctx_t *c, lv_obj_t *body) {
 
     lv_obj_t *chips = lv_obj_create(top_row);
     ui_style_clear_container(chips);
-    lv_obj_set_size(chips, 514, 28);
+    lv_obj_set_size(chips, 470, 28);
     lv_obj_add_flag(chips, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_scroll_dir(chips, LV_DIR_HOR);
     lv_obj_set_scrollbar_mode(chips, LV_SCROLLBAR_MODE_OFF);
@@ -2424,18 +2458,21 @@ static void build_tab_term(term_ctx_t *c, lv_obj_t *body) {
 
     lv_obj_t *rbtns = lv_obj_create(top_row);
     ui_style_clear_container(rbtns);
-    lv_obj_set_size(rbtns, 102, 28);
+    lv_obj_set_size(rbtns, 148, 28);
     lv_obj_set_flex_flow(rbtns, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(rbtns, LV_FLEX_ALIGN_END,
                           LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_style_pad_column(rbtns, 4, 0);
 
     c->btn_stop = make_pill_btn(rbtns, "停止", UI_COL_SURFACE_HI,
-                                48, 24, 10, on_stop_clicked, c, NULL);
+                                46, 24, 10, on_stop_clicked, c, NULL);
     lv_obj_add_state(c->btn_stop, LV_STATE_DISABLED);
 
     c->btn_clear = make_pill_btn(rbtns, "清空", UI_COL_BTN_SEC,
-                                 48, 24, 10, on_clear_clicked, c, NULL);
+                                 46, 24, 10, on_clear_clicked, c, NULL);
+
+    c->btn_copy = make_pill_btn(rbtns, "复制", UI_COL_SURFACE_HI,
+                                46, 24, 10, on_copy_term_clicked, c, NULL);
 
     /* Dark terminal console card (y=36, h=102, w=624) */
     c->term_box = lv_obj_create(page);

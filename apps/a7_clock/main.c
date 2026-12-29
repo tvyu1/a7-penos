@@ -13,6 +13,7 @@
 
 #include "a7os/app.h"
 #include "a7os/audio.h"
+#include "a7os/notify.h"
 #include "ui/ui_anim.h"
 #include "ui/ui_theme.h"
 
@@ -841,9 +842,15 @@ static void on_app_tick(a7_app_t *app, uint64_t now_ms, void *ud) {
             wake_if_dimmed(c);
             if (!c->pomo_is_break) {
                 c->pomo_completed++;
+                char nbody[96];
+                snprintf(nbody, sizeof(nbody), "已完成第 %u 轮专注，自动进入休息",
+                         (unsigned)c->pomo_completed);
+                (void)a7_notify_push(A7_NOTIFY_INFO, "clock", "专注计时完成", nbody);
                 a7_app_toast(c->app, "本轮专注完成！自动进入休息", 2400);
                 pomo_load_phase(c, true, true);
             } else {
+                (void)a7_notify_push(A7_NOTIFY_INFO, "clock", "专注计时完成",
+                                     "休息结束，开始新一轮专注");
                 a7_app_toast(c->app, "休息结束！开始新一轮专注", 2400);
                 pomo_load_phase(c, false, true);
             }

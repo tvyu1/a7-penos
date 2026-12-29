@@ -58,6 +58,15 @@ typedef struct {
     bool     *app_kill_req;
 } app_wait_ctx_t;
 
+typedef struct {
+    a7_prefs_t         prefs;
+    pending_app_t      pending_app;
+    a7_ui_ctx_t        ui_ctx;
+    a7_hw_state_t      hw;
+    a7_wifi_snapshot_t wifi_snap;
+    a7_app_manifest_t  app_copy;
+} shell_runtime_t;
+
 static bool on_app_wait_tick(void *ud) {
     app_wait_ctx_t *w = (app_wait_ctx_t *)ud;
     if (!w) return false;
@@ -489,7 +498,7 @@ static void on_ipc_request(const a7_ipc_req_t *req,
 
     if (strcmp(req->cmd, "sys.version") == 0) {
         snprintf(resp, resp_sz,
-                 "{\"ok\":true,\"name\":\"A7-PenOS\",\"version\":\"2.2.0\","
+                 "{\"ok\":true,\"name\":\"A7-PenOS\",\"version\":\"2.3.0\","
                  "\"build_date\":\"%s\",\"arch\":\"armv7-a-neon\"}",
                  __DATE__);
         return;
@@ -507,7 +516,7 @@ static void on_ipc_request(const a7_ipc_req_t *req,
             dk_free = (unsigned long)(((uint64_t)st_disk.f_bavail * st_disk.f_frsize) / (1024ULL * 1024ULL));
         }
         snprintf(resp, resp_sz,
-                 "{\"ok\":true,\"version\":\"A7-PenOS v2.2.0\","
+                 "{\"ok\":true,\"version\":\"A7-PenOS v2.3.0\","
                  "\"userdata_total_mb\":%lu,\"userdata_free_mb\":%lu,"
                  "\"userdisk_total_mb\":%lu,\"userdisk_free_mb\":%lu}",
                  ud_tot, ud_free, dk_tot, dk_free);
@@ -677,10 +686,16 @@ int main(int argc, char **argv) {
     a7_log_init(sys_hw_is_stage2());
     a7_logf("MAIN", "startup mode=%s", sys_hw_is_stage2() ? "Stage2(B)" : "Stage1(trial)");
 
-    a7_prefs_t prefs;
-    (void)a7_prefs_load(sys_hw_is_stage2(), &prefs);
-    ui_anim_set_enabled(prefs.anim_enabled);
-    (void)sys_hw_set_brightness(prefs.last_brightness);
+    shell_runtime_t *rt = (shell_runtime_t *)calloc(1, sizeof(*rt));
+    if (!rt) {
+        a7_logf("MAIN", "failed to allocate shell runtime state");
+        fprintf(stderr, "a7-shell: out of memory\n");
+        return 1;
+    }
+
+    (void)a7_prefs_load(sys_hw_is_stage2(), &rt->prefs);
+    ui_anim_set_enabled(rt->prefs.anim_enabled);
+    (void)sys_hw_set_brightness(rt->prefs.last_brightness);
 
     lv_init();
     lv_tick_set_cb(monotonic_ms_u32);
@@ -689,6 +704,7 @@ int main(int argc, char **argv) {
     if (!disp) {
         a7_logf("MAIN", "failed to initialize DRM display");
         fprintf(stderr, "a7-shell: failed to initialize DRM display\n");
+        free(rt);
         return 1;
     }
 
@@ -697,6 +713,7 @@ int main(int argc, char **argv) {
         a7_logf("MAIN", "failed to create LVGL display");
         fprintf(stderr, "a7-shell: failed to create LVGL display\n");
         hal_display_deinit(disp);
+        free(rt);
         return 1;
     }
 
@@ -708,31 +725,21 @@ int main(int argc, char **argv) {
 
     a7_wifi_t *wifi = sys_wifi_init();
 
-    pending_app_t pending_app;
-    memset(&pending_app, 0, sizeof(pending_app));
+    rt->ui_ctx.idle_timeout_sec = rt->prefs.idle_timeout_sec;
+    rt->ui_ctx.scan_led_default = rt->prefs.scan_led_default;
+    rt->ui_ctx.lockscreen_enabled = rt->prefs.lockscreen_enabled;
+    rt->ui_ctx.power_profile = rt->prefs.power_profile;
+    ui_manager_init(&rt->ui_ctx, disp, input, wifi, on_request_launch_app,
+                    &rt->pending_app);
 
-    a7_ui_ctx_t ui_ctx;
-    memset(&ui_ctx, 0, sizeof(ui_ctx));
-    ui_ctx.idle_timeout_sec = prefs.idle_timeout_sec;
-    ui_ctx.scan_led_default = prefs.scan_led_default;
-    ui_ctx.lockscreen_enabled = prefs.lockscreen_enabled;
-    ui_ctx.power_profile = prefs.power_profile;
-    ui_manager_init(&ui_ctx, disp, input, wifi, on_request_launch_app,
-                    &pending_app);
-
-    a7_hw_state_t hw;
-    a7_wifi_snapshot_t wifi_snap;
-    memset(&hw, 0, sizeof(hw));
-    memset(&wifi_snap, 0, sizeof(wifi_snap));
-
-    sys_hw_snapshot(&hw);
+    sys_hw_snapshot(&rt->hw);
     if (wifi) {
-        sys_wifi_get_snapshot(wifi, &wifi_snap);
+        sys_wifi_get_snapshot(wifi, &rt->wifi_snap);
     }
-    ui_manager_update(&hw, &wifi_snap);
+    ui_manager_update(&rt->hw, &rt->wifi_snap);
     uint32_t next_lv_ms = lv_timer_handler();
 
-    int saved_brightness = (hw.brightness >= 10) ? hw.brightness : 128;
+    int saved_brightness = (rt->hw.brightness >= 10) ? rt->hw.brightness : 128;
     uint64_t start_ms = monotonic_ms_u64();
     uint64_t last_activity_ms = start_ms;
     uint64_t last_refresh_ms = start_ms;
@@ -747,35 +754,35 @@ int main(int argc, char **argv) {
         .disp = disp,
         .input = input,
         .wifi = wifi,
-        .ui_ctx = &ui_ctx,
-        .hw = &hw,
-        .wifi_snap = &wifi_snap,
+        .ui_ctx = &rt->ui_ctx,
+        .hw = &rt->hw,
+        .wifi_snap = &rt->wifi_snap,
         .saved_brightness = &saved_brightness,
         .last_activity_ms = &last_activity_ms,
         .last_refresh_ms = &last_refresh_ms,
-        .pending_app = &pending_app,
+        .pending_app = &rt->pending_app,
         .app_running = &app_running,
         .app_kill_req = &app_kill_req,
     };
     a7_ipc_t *ipc = sys_ipc_init(A7OS_IPC_SOCK_PATH, on_ipc_request, &ipc_ctx);
 
-    while (g_running && !ui_ctx.request_exit) {
+    while (g_running && !rt->ui_ctx.request_exit) {
         /* Execute external apps safely from top of main loop */
-        if (pending_app.active) {
-            a7_app_manifest_t app_copy = pending_app.app;
-            pending_app.active = false;
+        if (rt->pending_app.active) {
+            rt->app_copy = rt->pending_app.app;
+            rt->pending_app.active = false;
 
             ui_manager_on_sleep_prepare();
-            a7_logf("APP", "launch id=%s exec=%s", app_copy.id, app_copy.exec_path);
+            a7_logf("APP", "launch id=%s exec=%s", rt->app_copy.id, rt->app_copy.exec_path);
             app_running = true;
             app_kill_req = false;
             app_wait_ctx_t wctx = { .ipc = ipc, .app_kill_req = &app_kill_req };
             int term_sig = 0;
-            int app_rc = app_runner_launch_ex(&app_copy, disp, input,
+            int app_rc = app_runner_launch_ex(&rt->app_copy, disp, input,
                                               on_app_wait_tick, &wctx, &term_sig);
             app_running = false;
             app_kill_req = false;
-            a7_logf("APP", "exit id=%s rc=%d sig=%d", app_copy.id, app_rc, term_sig);
+            a7_logf("APP", "exit id=%s rc=%d sig=%d", rt->app_copy.id, app_rc, term_sig);
 
             if (!hal_display_is_on(disp)) {
                 wake_screen(disp, saved_brightness);
@@ -839,8 +846,8 @@ int main(int argc, char **argv) {
             } else {
                 a7_logf("MAIN", "power key short -> wake");
                 wake_screen(disp, saved_brightness);
-                if (ui_ctx.lockscreen_enabled) {
-                    ui_lockscreen_show(&hw, &wifi_snap);
+                if (rt->ui_ctx.lockscreen_enabled) {
+                    ui_lockscreen_show(&rt->hw, &rt->wifi_snap);
                 }
                 screen_on = true;
                 last_activity_ms = now;
@@ -862,8 +869,8 @@ int main(int argc, char **argv) {
             if (!screen_on) {
                 a7_logf("MAIN", "home key -> wake");
                 wake_screen(disp, saved_brightness);
-                if (ui_ctx.lockscreen_enabled) {
-                    ui_lockscreen_show(&hw, &wifi_snap);
+                if (rt->ui_ctx.lockscreen_enabled) {
+                    ui_lockscreen_show(&rt->hw, &rt->wifi_snap);
                 }
                 screen_on = true;
             } else if (ui_lockscreen_is_visible()) {
@@ -908,11 +915,11 @@ int main(int argc, char **argv) {
         }
 
         if (screen_on) {
-            if (ui_ctx.idle_timeout_sec > 0 &&
+            if (rt->ui_ctx.idle_timeout_sec > 0 &&
                 now >= last_activity_ms &&
                 (now - last_activity_ms) >=
-                    (uint64_t)ui_ctx.idle_timeout_sec * 1000u) {
-                a7_logf("MAIN", "idle auto-sleep after %ds", ui_ctx.idle_timeout_sec);
+                    (uint64_t)rt->ui_ctx.idle_timeout_sec * 1000u) {
+                a7_logf("MAIN", "idle auto-sleep after %ds", rt->ui_ctx.idle_timeout_sec);
                 sleep_screen(disp, &saved_brightness);
                 screen_on = false;
             }
@@ -924,27 +931,27 @@ int main(int argc, char **argv) {
             a7_cc_tick(now);
             if (last_refresh_ms == 0 ||
                 (now >= last_refresh_ms && (now - last_refresh_ms) >= 1000u)) {
-                sys_hw_snapshot(&hw);
+                sys_hw_snapshot(&rt->hw);
                 if (wifi) {
-                    sys_wifi_get_snapshot(wifi, &wifi_snap);
+                    sys_wifi_get_snapshot(wifi, &rt->wifi_snap);
                 }
-                ui_manager_update(&hw, &wifi_snap);
+                ui_manager_update(&rt->hw, &rt->wifi_snap);
                 /* Low-battery non-intrusive warning & gentle auto-dim power save */
-                if (hw.bat.charging || hw.bat.capacity_pct >= 15) {
+                if (rt->hw.bat.charging || rt->hw.bat.capacity_pct >= 15) {
                     low_bat_warned_10 = false;
                     low_bat_warned_5 = false;
-                } else if (hw.bat.capacity_pct > 0) {
-                    if (hw.bat.capacity_pct <= 5 && !low_bat_warned_5) {
+                } else if (rt->hw.bat.capacity_pct > 0) {
+                    if (rt->hw.bat.capacity_pct <= 5 && !low_bat_warned_5) {
                         low_bat_warned_5 = true;
                         low_bat_warned_10 = true;
-                        if (hw.brightness > 45) (void)sys_hw_set_brightness(45);
+                        if (rt->hw.brightness > 45) (void)sys_hw_set_brightness(45);
                         ui_manager_toast("电量严重不足 (<=5%)，已自动降低亮度", 3500);
                         (void)a7_notify_push(A7_NOTIFY_WARN, "system", "电量偏低",
                                              "电量严重不足 (<=5%)，已自动降低亮度");
                         if (ipc) sys_ipc_broadcast_event(ipc, "low_battery_critical");
-                    } else if (hw.bat.capacity_pct <= 10 && !low_bat_warned_10) {
+                    } else if (rt->hw.bat.capacity_pct <= 10 && !low_bat_warned_10) {
                         low_bat_warned_10 = true;
-                        if (hw.brightness > 90) (void)sys_hw_set_brightness(90);
+                        if (rt->hw.brightness > 90) (void)sys_hw_set_brightness(90);
                         ui_manager_toast("电量低于 10%，请及时充电", 3000);
                         (void)a7_notify_push(A7_NOTIFY_WARN, "system", "电量偏低",
                                              "电量低于 10%，请及时充电");
@@ -975,6 +982,7 @@ int main(int argc, char **argv) {
     sys_wifi_deinit(wifi);
     hal_input_deinit(input);
     hal_display_deinit(disp);
+    free(rt);
     fflush(NULL);
     _exit(0);
 }

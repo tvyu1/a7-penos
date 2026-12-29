@@ -2,10 +2,10 @@
   "api_version": 1,
   "id": "a7-term",
   "name": "系统终端",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "author": "A7-PenOS",
   "description": "快捷终端 · 系统体检 · 备份恢复",
-  "exec": "/usr/bin/a7-term",
+  "exec": "/usr/share/a7os/apps/a7-term/a7-term",
   "icon": "term",
   "color": "#34D399",
   "permissions": ["system", "storage"]

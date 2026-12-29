@@ -26,7 +26,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define A7_DOCTOR_VERSION        "2.1.0"
+#define A7_DOCTOR_VERSION        "2.3.0"
 #define A7_MAX_CHECKS            24
 #define A7_DETAIL_MAX            320
 #define A7_MANIFEST_MAX_BYTES    8192u
@@ -367,11 +367,19 @@ static bool parse_meminfo_kb(const char *text, const char *key, uint64_t *out_kb
 }
 
 static void check_memory(doctor_report_t *rep) {
-    char buf[4096];
     char detail[A7_DETAIL_MAX];
+    const size_t buf_sz = 4096u;
+    char *buf = (char *)malloc(buf_sz);
+    if (!buf) {
+        snprintf(detail, sizeof(detail), "out of memory reading /proc/meminfo");
+        report_add(rep, "memory", "System Memory", CHK_FAIL, detail);
+        return;
+    }
 
-    if (read_text_file("/proc/meminfo", buf, sizeof(buf)) <= 0) {
-        snprintf(detail, sizeof(detail), "failed to read /proc/meminfo (%s)", strerror(errno));
+    if (read_text_file("/proc/meminfo", buf, buf_sz) <= 0) {
+        int err = errno;
+        free(buf);
+        snprintf(detail, sizeof(detail), "failed to read /proc/meminfo (%s)", strerror(err));
         report_add(rep, "memory", "System Memory", CHK_FAIL, detail);
         return;
     }
@@ -385,6 +393,7 @@ static void check_memory(doctor_report_t *rep) {
         has_avail = parse_meminfo_kb(buf, "MemFree:", &mem_avail);
     }
     (void)parse_meminfo_kb(buf, "SwapTotal:", &swap_total);
+    free(buf);
 
     if (!has_total || !has_avail || mem_total == 0) {
         snprintf(detail, sizeof(detail), "incomplete /proc/meminfo metrics");
@@ -757,16 +766,34 @@ static void check_simple_conf(doctor_report_t *rep,
                               const char *name,
                               const char *path) {
     char detail[A7_DETAIL_MAX];
-    char buf[4096];
 
-    if (!is_reg_readable(path, NULL) || read_text_file(path, buf, sizeof(buf)) < 0) {
+    if (!is_reg_readable(path, NULL)) {
+        snprintf(detail, sizeof(detail), "%s missing or unreadable", path);
+        report_add(rep, id, name, CHK_WARN, detail);
+        return;
+    }
+
+    const size_t buf_sz = 4096u;
+    char *buf = (char *)malloc(buf_sz);
+    if (!buf) {
+        snprintf(detail, sizeof(detail), "%s out of memory", path);
+        report_add(rep, id, name, CHK_WARN, detail);
+        return;
+    }
+
+    if (read_text_file(path, buf, buf_sz) < 0) {
+        free(buf);
         snprintf(detail, sizeof(detail), "%s missing or unreadable", path);
         report_add(rep, id, name, CHK_WARN, detail);
         return;
     }
 
     char provider[64];
-    if (extract_kv_field(buf, "provider", provider, sizeof(provider)) && provider[0] != '\0') {
+    bool has_provider = extract_kv_field(buf, "provider", provider, sizeof(provider)) &&
+                        provider[0] != '\0';
+    free(buf);
+
+    if (has_provider) {
         snprintf(detail, sizeof(detail), "%s readable (provider=%.48s)", path, provider);
     } else {
         snprintf(detail, sizeof(detail), "%s readable", path);
@@ -796,6 +823,13 @@ static bool is_local_lan_url(const char *url) {
     return false;
 }
 
+static void secure_zero(void *p, size_t n) {
+    volatile unsigned char *v = (volatile unsigned char *)p;
+    while (n--) {
+        *v++ = 0;
+    }
+}
+
 static void check_config_ai(doctor_report_t *rep) {
     struct stat st;
     char detail[A7_DETAIL_MAX];
@@ -814,9 +848,19 @@ static void check_config_ai(doctor_report_t *rep) {
     unsigned int perm = (unsigned int)(st.st_mode & 0777u);
     bool insecure_perm = ((st.st_mode & 0077u) != 0);
 
-    char buf[4096];
-    if (read_text_file(A7_PATH_AI_CONF, buf, sizeof(buf)) < 0) {
-        snprintf(detail, sizeof(detail), "%s failed to read (%s)", A7_PATH_AI_CONF, strerror(errno));
+    const size_t buf_sz = 4096u;
+    char *buf = (char *)malloc(buf_sz);
+    if (!buf) {
+        snprintf(detail, sizeof(detail), "%s out of memory", A7_PATH_AI_CONF);
+        report_add(rep, "config_ai", "AI Configuration", CHK_WARN, detail);
+        return;
+    }
+
+    if (read_text_file(A7_PATH_AI_CONF, buf, buf_sz) < 0) {
+        int err = errno;
+        secure_zero(buf, buf_sz);
+        free(buf);
+        snprintf(detail, sizeof(detail), "%s failed to read (%s)", A7_PATH_AI_CONF, strerror(err));
         report_add(rep, "config_ai", "AI Configuration", CHK_WARN, detail);
         return;
     }
@@ -857,13 +901,14 @@ static void check_config_ai(doctor_report_t *rep) {
                 }
             }
         }
-        memset(line, 0, sizeof(line));
+        secure_zero(line, sizeof(line));
         if (!nl) {
             break;
         }
         p = nl + 1;
     }
-    memset(buf, 0, sizeof(buf));
+    secure_zero(buf, buf_sz);
+    free(buf);
 
     bool local_lan = is_local_lan_url(base_url);
     bool configured = has_api_key || local_lan;

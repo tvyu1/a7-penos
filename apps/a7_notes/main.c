@@ -17,6 +17,7 @@
 #include "a7os/app.h"
 #include "a7os/asr.h"
 #include "a7os/audio.h"
+#include "a7os/clipboard.h"
 #include "a7os/notes.h"
 #include "a7os/ocr.h"
 #include "a7os/scan_session.h"
@@ -74,6 +75,7 @@ typedef struct {
     lv_obj_t      *detail_tag_lbl;
     lv_obj_t      *detail_title_lbl;
     lv_obj_t      *detail_badge_lbl;
+    lv_obj_t      *detail_copy_btn;
     lv_obj_t      *detail_scroll;
     lv_obj_t      *detail_body_lbl;
     lv_obj_t      *btn_master;
@@ -452,6 +454,7 @@ static void refresh_detail_view(notes_ctx_t *c) {
         lv_label_set_text(c->detail_tag_lbl, "空");
         lv_label_set_text(c->detail_title_lbl, "错题与笔记");
         lv_label_set_text(c->detail_badge_lbl, "");
+        if (c->detail_copy_btn) lv_obj_add_flag(c->detail_copy_btn, LV_OBJ_FLAG_HIDDEN);
         lv_obj_set_style_text_font(c->detail_body_lbl, UI_FONT_14, 0);
         lv_label_set_text(c->detail_body_lbl,
                           "按压笔头随时扫录新笔记，或点击下方“语音记”口述录入。\n"
@@ -467,6 +470,7 @@ static void refresh_detail_view(notes_ctx_t *c) {
 
     lv_obj_remove_state(c->btn_master, LV_STATE_DISABLED);
     lv_obj_remove_state(c->btn_del, LV_STATE_DISABLED);
+    if (c->detail_copy_btn) lv_obj_remove_flag(c->detail_copy_btn, LV_OBJ_FLAG_HIDDEN);
 
     lv_obj_set_style_bg_color(c->detail_tag_pill, UI_COLOR(tag_accent_color(n->tag)), 0);
     lv_label_set_text(c->detail_tag_lbl, n->tag[0] ? n->tag : "笔记");
@@ -865,6 +869,49 @@ static void on_flash_pill_clicked(lv_event_t *e) {
     apply_view_mode(c);
 }
 
+static void utf8_trim_tail(char *s) {
+    if (!s) return;
+    size_t len = strlen(s);
+    if (len == 0u || ((unsigned char)s[len - 1u] & 0x80u) == 0u) return;
+    size_t pos = len;
+    while (pos > 0u && ((unsigned char)s[pos - 1u] & 0xC0u) == 0x80u) {
+        pos--;
+    }
+    if (pos == 0u) {
+        s[0] = '\0';
+        return;
+    }
+    unsigned char lead = (unsigned char)s[pos - 1u];
+    size_t need = (lead >= 0xF0u) ? 4u : (lead >= 0xE0u) ? 3u : (lead >= 0xC0u) ? 2u : 1u;
+    if ((len - (pos - 1u)) < need) {
+        s[pos - 1u] = '\0';
+    }
+}
+
+static void on_copy_note_clicked(lv_event_t *e) {
+    (void)e;
+    notes_ctx_t *c = &g_notes;
+    const a7_note_t *n = selected_note(c);
+    if (!n) return;
+
+    char clip_buf[A7_CLIP_MAX_TEXT];
+    if (n->front[0] != '\0' && n->back[0] != '\0') {
+        snprintf(clip_buf, sizeof(clip_buf), "%s\n%s", n->front, n->back);
+    } else if (n->front[0] != '\0') {
+        snprintf(clip_buf, sizeof(clip_buf), "%s", n->front);
+    } else if (n->back[0] != '\0') {
+        snprintf(clip_buf, sizeof(clip_buf), "%s", n->back);
+    } else if (n->title[0] != '\0') {
+        snprintf(clip_buf, sizeof(clip_buf), "%s", n->title);
+    } else {
+        a7_app_toast(c->app, "暂无可复制内容", 1200);
+        return;
+    }
+    utf8_trim_tail(clip_buf);
+    (void)a7_clip_set(clip_buf, "notes");
+    a7_app_toast(c->app, "已复制笔记", 1400);
+}
+
 static void on_master_clicked(lv_event_t *e) {
     (void)e;
     notes_ctx_t *c = &g_notes;
@@ -1243,7 +1290,17 @@ static void build_ui(notes_ctx_t *c) {
     lv_obj_set_style_text_font(c->detail_badge_lbl, UI_FONT_14, 0);
     lv_obj_set_style_text_color(c->detail_badge_lbl, UI_COLOR(UI_COL_GREEN), 0);
 
-    /* Detail scrollable body */
+    c->detail_copy_btn = lv_button_create(dhdr);
+    lv_obj_set_size(c->detail_copy_btn, 44, 18);
+    ui_style_button(c->detail_copy_btn, UI_COL_SURFACE_HI, UI_COL_TEXT, 9);
+    ui_anim_bind_press_feedback(c->detail_copy_btn);
+    lv_obj_add_event_cb(c->detail_copy_btn, on_copy_note_clicked, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *dc_lbl = lv_label_create(c->detail_copy_btn);
+    lv_label_set_text(dc_lbl, "复制");
+    lv_obj_set_style_text_font(dc_lbl, UI_FONT_14, 0);
+    lv_obj_center(dc_lbl);
+
+    /* Detail scrollable body (tap to copy front+back to clipboard) */
     c->detail_scroll = lv_obj_create(detail_card);
     ui_style_clear_container(c->detail_scroll);
     lv_obj_set_size(c->detail_scroll, 392, 68);
@@ -1252,13 +1309,16 @@ static void build_ui(notes_ctx_t *c) {
     lv_obj_set_style_radius(c->detail_scroll, 10, 0);
     lv_obj_set_style_pad_all(c->detail_scroll, 6, 0);
     lv_obj_add_flag(c->detail_scroll, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(c->detail_scroll, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_set_scroll_dir(c->detail_scroll, LV_DIR_VER);
+    lv_obj_add_event_cb(c->detail_scroll, on_copy_note_clicked, LV_EVENT_CLICKED, NULL);
 
     c->detail_body_lbl = lv_label_create(c->detail_scroll);
     lv_obj_set_width(c->detail_body_lbl, 376);
     lv_label_set_long_mode(c->detail_body_lbl, LV_LABEL_LONG_WRAP);
     lv_obj_set_style_text_font(c->detail_body_lbl, &a7_font_cn_full_18, 0);
     lv_obj_set_style_text_color(c->detail_body_lbl, UI_COLOR(UI_COL_TEXT), 0);
+    lv_obj_remove_flag(c->detail_body_lbl, LV_OBJ_FLAG_CLICKABLE);
 
     /* Detail bottom action bar */
     lv_obj_t *act_row = lv_obj_create(detail_card);
