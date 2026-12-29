@@ -85,16 +85,12 @@ try {
         Write-Host "  + $($s.Remote)"
     }
 
-    # First-party apps
+    # Lean OS: keep only core demo-scan-voice in /usr/share/a7os/apps/ and prune unwanted bloat apps
+    $pruneApps = @("a7-study", "a7-vocab", "a7-notes", "a7-calc", "a7-clock", "a7-reader", "a7-recorder", "a7-term")
+    foreach ($pid in $pruneApps) {
+        Invoke-Adb @("shell", "rm -rf /usr/share/a7os/apps/$pid") | Out-Null
+    }
     $apps = @(
-        @{ Id = "a7-study";        Dir = "a7_study" },
-        @{ Id = "a7-vocab";        Dir = "a7_vocab" },
-        @{ Id = "a7-notes";        Dir = "a7_notes" },
-        @{ Id = "a7-calc";         Dir = "a7_calc" },
-        @{ Id = "a7-clock";        Dir = "a7_clock" },
-        @{ Id = "a7-reader";       Dir = "a7_reader" },
-        @{ Id = "a7-recorder";     Dir = "a7_recorder" },
-        @{ Id = "a7-term";         Dir = "a7_term" },
         @{ Id = "demo-scan-voice"; Dir = "demo_scan_voice" }
     )
     foreach ($a in $apps) {

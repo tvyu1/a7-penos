@@ -319,14 +319,7 @@ install_builtin_app() {
         chmod 0644 "$STAGING/usr/share/a7os/apps/$app_id/app.json"
     fi
 }
-install_builtin_app "a7-study"        "a7_study"
-install_builtin_app "a7-vocab"        "a7_vocab"
-install_builtin_app "a7-notes"        "a7_notes"
-install_builtin_app "a7-calc"         "a7_calc"
-install_builtin_app "a7-clock"        "a7_clock"
-install_builtin_app "a7-reader"       "a7_reader"
-install_builtin_app "a7-recorder"     "a7_recorder"
-install_builtin_app "a7-term"         "a7_term"
+# Lean OS: only install the core scan-voice demo app; user apps (bilipen, music) live in /userdisk/a7os/apps/
 install_builtin_app "demo-scan-voice" "demo_scan_voice"
 if [ -f /etc/ssl/certs/ca-certificates.crt ]; then
     mkdir -p "$STAGING/etc/ssl/certs"
