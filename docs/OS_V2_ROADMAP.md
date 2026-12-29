@@ -145,3 +145,11 @@
 - [x] `apps/a7_vocab/main.c` & `apps/a7_reader/main.c`：缓存释义与生词保存时裁剪尾部残缺 UTF-8 多字节序列
 - [x] `tools/a7_doctor.c` & `tools/lan_asr_server.py`：`json_skip_val()` 补齐布尔/`null` 分隔符校验；局域网 ASR 服务补齐 `Content-Length` 异常处理、32 MiB 上限与 `wave.Error` 保护
 - [x] `tests/test_core.c`：新增 `test_v9_edge_cases_and_roundtrips()` 覆盖 AI/OCR 配置解析边界、科学计算器错误/优先级/`ans` 边界、扫题包导入错题本完整闭环、SM-2 重置/连续天数与词典热重载
+
+### Phase 22：Wi-Fi 密码擦除、RFC 1918 严格校验、SRS/AI 解析钳制与构建终检补强
+- [x] `src/sys_wifi.c`：在拷贝与连接完成后用 `volatile` 指针擦除 `req_psk` / `psk` / `quoted_psk` 明文密码缓冲
+- [x] `src/sys_prefs.c` & `src/hal_scanner.c`：`a7_prefs_load()` 补齐空指针保护，`a7_prefs_save()` 与 `a7_scanner_set_led()` 改用 `EINTR` 安全循环写并在 `rename` 失败时清理 `.tmp`
+- [x] `src/srs_sm2.c`：JSON 字符串解析补齐 UTF-16 代理对合并并拒绝孤立代理项；`interval_days` 钳制 `<=3650` 防异常存档浮点转整型溢出 UB，计数钳制至 `UINT32_MAX`
+- [x] `src/ai_parse.c` & `tools/a7_doctor.c`：收紧 `172.` 内网判断为标准 RFC 1918 `172.16.0.0/12`；`ai_parse.c` 忽略孤立 UTF-16 代理项并校验 `json_val_to_int()` 的 `ERANGE`/`INT_MIN..INT_MAX`
+- [x] `scripts/stage2/build_rootfs_b.sh`：最终 `DT_NEEDED` 严格校验覆盖 `/usr/share/a7os/apps` 全部内置应用
+- [x] `tests/test_core.c`：新增 `test_v10_rfc1918_srs_clamp_and_prefs_edges()` 覆盖 `172.16/12` 边界、UTF-16 代理对/孤立项、SRS 异常值钳制与 `prefs` 边界

@@ -11,6 +11,8 @@
  */
 #include "a7os/ai.h"
 
+#include <errno.h>
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -212,11 +214,20 @@ bool a7_ai_config_parse(const char *text, a7_ai_config_t *out) {
 
 static bool is_local_url(const char *url) {
     if (!url) return false;
-    return strncmp(url, "http://127.", 11) == 0 ||
-           strncmp(url, "http://localhost", 16) == 0 ||
-           strncmp(url, "http://192.168.", 15) == 0 ||
-           strncmp(url, "http://10.", 10) == 0 ||
-           strncmp(url, "http://172.", 11) == 0;
+    if (strncmp(url, "http://127.", 11) == 0 ||
+        strncmp(url, "http://localhost", 16) == 0 ||
+        strncmp(url, "http://192.168.", 15) == 0 ||
+        strncmp(url, "http://10.", 10) == 0) {
+        return true;
+    }
+    if (strncmp(url, "http://172.", 11) == 0) {
+        const char *q = url + 11;
+        if (q[0] >= '1' && q[0] <= '3' && q[1] >= '0' && q[1] <= '9' && q[2] == '.') {
+            int oct = (q[0] - '0') * 10 + (q[1] - '0');
+            return oct >= 16 && oct <= 31;
+        }
+    }
+    return false;
 }
 
 bool a7_ai_config_is_ready(const a7_ai_config_t *cfg) {
@@ -495,14 +506,21 @@ static const char *parse_json_string(const char *p, strbuf_t *out) {
                 if (!parse_hex4(p, &hi)) return NULL;
                 p += 4;
                 uint32_t cp = hi;
-                if (hi >= 0xD800u && hi <= 0xDBFFu && p[0] == '\\' && p[1] == 'u') {
-                    uint32_t lo = 0;
-                    if (parse_hex4(p + 2, &lo) && lo >= 0xDC00u && lo <= 0xDFFFu) {
-                        cp = 0x10000u + (((hi - 0xD800u) << 10) | (lo - 0xDC00u));
-                        p += 6;
+                if (hi >= 0xD800u && hi <= 0xDBFFu) {
+                    if (p[0] == '\\' && p[1] == 'u') {
+                        uint32_t lo = 0;
+                        if (parse_hex4(p + 2, &lo) && lo >= 0xDC00u && lo <= 0xDFFFu) {
+                            cp = 0x10000u + (((hi - 0xD800u) << 10) | (lo - 0xDC00u));
+                            p += 6;
+                            if (out) sb_append_utf8(out, cp);
+                        }
                     }
+                    /* Lone high surrogate ignored */
+                } else if (hi >= 0xDC00u && hi <= 0xDFFFu) {
+                    /* Lone low surrogate ignored */
+                } else {
+                    if (out) sb_append_utf8(out, cp);
                 }
-                if (out) sb_append_utf8(out, cp);
                 break;
             }
             default:
@@ -612,9 +630,10 @@ static bool json_val_to_cstr(const char *val, char *dst, size_t dst_sz) {
 static bool json_val_to_int(const char *val, int *out) {
     const char *p = skip_ws(val);
     if (!p || ((*p < '0' || *p > '9') && *p != '-')) return false;
+    errno = 0;
     char *endp = NULL;
     long v = strtol(p, &endp, 10);
-    if (!endp || endp == p) return false;
+    if (!endp || endp == p || errno == ERANGE || v < INT_MIN || v > INT_MAX) return false;
     if (out) *out = (int)v;
     return true;
 }

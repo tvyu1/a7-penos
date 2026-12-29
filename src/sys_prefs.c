@@ -195,6 +195,9 @@ static void mkdir_p_simple(const char *path) {
 }
 
 bool a7_prefs_load(bool is_stage2, a7_prefs_t *out) {
+    if (!out) {
+        return false;
+    }
     a7_prefs_defaults(out);
     char dir[128], path[160];
     prefs_paths(is_stage2, dir, sizeof(dir), path, sizeof(path));
@@ -232,12 +235,27 @@ bool a7_prefs_save(bool is_stage2, const a7_prefs_t *prefs) {
     if (fd < 0) {
         return false;
     }
-    ssize_t w = write(fd, buf, (size_t)len);
-    (void)fsync(fd);
-    close(fd);
-    if (w != (ssize_t)len) {
+    size_t total = (size_t)len;
+    size_t written = 0;
+    bool write_ok = true;
+    while (written < total) {
+        ssize_t w = write(fd, buf + written, total - written);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            write_ok = false;
+            break;
+        }
+        if (w == 0) {
+            write_ok = false;
+            break;
+        }
+        written += (size_t)w;
+    }
+    if (write_ok) (void)fsync(fd);
+    if (close(fd) != 0) write_ok = false;
+    if (!write_ok || rename(tmp_path, path) != 0) {
         (void)unlink(tmp_path);
         return false;
     }
-    return rename(tmp_path, path) == 0;
+    return true;
 }

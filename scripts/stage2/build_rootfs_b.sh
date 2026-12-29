@@ -475,7 +475,7 @@ while IFS= read -r -d '' f; do
             verify_missing=$((verify_missing + 1))
         fi
     done < <(extract_needed "$f")
-done < <(find "$STAGING/bin" "$STAGING/sbin" "$STAGING/lib" "$STAGING/usr/bin" "$STAGING/usr/sbin" "$STAGING/usr/lib" \
+done < <(find "$STAGING/bin" "$STAGING/sbin" "$STAGING/lib" "$STAGING/usr/bin" "$STAGING/usr/sbin" "$STAGING/usr/lib" "$STAGING/usr/share/a7os/apps" \
     -path "$STAGING/lib/modules" -prune -o \
     -path "$STAGING/lib/firmware" -prune -o \
     -type f -print0)

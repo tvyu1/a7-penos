@@ -780,11 +780,20 @@ static bool is_local_lan_url(const char *url) {
     if (!url || url[0] == '\0') {
         return false;
     }
-    return strncmp(url, "http://127.", 11u) == 0 ||
-           strncmp(url, "http://localhost", 16u) == 0 ||
-           strncmp(url, "http://192.168.", 15u) == 0 ||
-           strncmp(url, "http://10.", 10u) == 0 ||
-           strncmp(url, "http://172.", 11u) == 0;
+    if (strncmp(url, "http://127.", 11u) == 0 ||
+        strncmp(url, "http://localhost", 16u) == 0 ||
+        strncmp(url, "http://192.168.", 15u) == 0 ||
+        strncmp(url, "http://10.", 10u) == 0) {
+        return true;
+    }
+    if (strncmp(url, "http://172.", 11u) == 0) {
+        const char *q = url + 11;
+        if (q[0] >= '1' && q[0] <= '3' && q[1] >= '0' && q[1] <= '9' && q[2] == '.') {
+            int oct = (q[0] - '0') * 10 + (q[1] - '0');
+            return oct >= 16 && oct <= 31;
+        }
+    }
+    return false;
 }
 
 static void check_config_ai(doctor_report_t *rep) {

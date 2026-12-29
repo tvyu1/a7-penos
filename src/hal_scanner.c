@@ -255,9 +255,23 @@ bool a7_scanner_set_led(int brightness) {
     }
     char buf[16];
     int n = snprintf(buf, sizeof(buf), "%d\n", brightness);
-    ssize_t w = (n > 0) ? write(fd, buf, (size_t)n) : -1;
+    size_t sent = 0;
+    bool ok = (n > 0);
+    while (ok && sent < (size_t)n) {
+        ssize_t w = write(fd, buf + sent, (size_t)n - sent);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            ok = false;
+            break;
+        }
+        if (w == 0) {
+            ok = false;
+            break;
+        }
+        sent += (size_t)w;
+    }
     close(fd);
-    return w == (ssize_t)n;
+    return ok;
 }
 
 static int xioctl(int fd, unsigned long req, void *arg) {

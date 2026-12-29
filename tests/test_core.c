@@ -1956,6 +1956,66 @@ static void test_v9_edge_cases_and_roundtrips(void) {
     (void)remove(tsv);
 }
 
+static void test_v10_rfc1918_srs_clamp_and_prefs_edges(void) {
+    /* 1. Strict RFC 1918 172.16.0.0/12 check in a7_ai_config_is_ready() */
+    a7_ai_config_t cfg;
+    a7_ai_config_defaults(&cfg);
+    cfg.api_key[0] = '\0';
+    snprintf(cfg.base_url, sizeof(cfg.base_url), "http://172.16.0.1:11434/v1");
+    assert(a7_ai_config_is_ready(&cfg));
+    snprintf(cfg.base_url, sizeof(cfg.base_url), "http://172.31.255.10:11434/v1");
+    assert(a7_ai_config_is_ready(&cfg));
+    snprintf(cfg.base_url, sizeof(cfg.base_url), "http://172.15.1.1:11434/v1");
+    assert(!a7_ai_config_is_ready(&cfg));
+    snprintf(cfg.base_url, sizeof(cfg.base_url), "http://172.32.1.1:11434/v1");
+    assert(!a7_ai_config_is_ready(&cfg));
+    snprintf(cfg.base_url, sizeof(cfg.base_url), "http://172.100.2.3/v1");
+    assert(!a7_ai_config_is_ready(&cfg));
+
+    /* 2. AI JSON parser surrogate pair vs lone surrogate handling */
+    a7_ai_result_t ar;
+    memset(&ar, 0, sizeof(ar));
+    assert(a7_ai_parse_chat_json("{\"choices\":[{\"message\":{\"content\":\"A\\uD800B\\uD83D\\uDE00C\"}}]}", &ar));
+    assert(ar.content && strcmp(ar.content, "AB\xF0\x9F\x98\x80" "C") == 0);
+    a7_ai_result_free(&ar);
+
+    /* 3. SRS JSON loader clamps corrupted interval_days and uint32 counters */
+    const char *srs_bad = "/tmp/a7_ut_srs_v10.json";
+    FILE *fp = fopen(srs_bad, "wb");
+    assert(fp != NULL);
+    fprintf(fp,
+            "{\"total_reviews\":999999999999,\"today_reviews\":999999999999,\"streak_days\":999999999999,"
+            "\"cards\":[{\"word\":\"clamp\",\"ease\":2.5,\"interval_days\":999999999,\"reps\":5,\"due_day\":10}]}\n");
+    fclose(fp);
+    a7_srs_deck_t *deck = (a7_srs_deck_t *)calloc(1, sizeof(*deck));
+    assert(deck != NULL);
+    assert(a7_srs_load(srs_bad, deck));
+    assert(deck->total_reviews == UINT32_MAX && deck->today_reviews == UINT32_MAX && deck->streak_days == UINT32_MAX);
+    assert(deck->count == 1 && deck->cards[0].interval_days == 3650);
+    a7_srs_review(deck, &deck->cards[0], A7_SRS_EASY, 20);
+    assert(deck->cards[0].interval_days == 3650);
+    free(deck);
+    (void)remove(srs_bad);
+
+    /* 4. SRS rejects lone UTF-16 surrogate in JSON word */
+    fp = fopen(srs_bad, "wb");
+    assert(fp != NULL);
+    fprintf(fp, "{\"cards\":[{\"word\":\"bad\\uD800\"}]}\n");
+    fclose(fp);
+    deck = (a7_srs_deck_t *)calloc(1, sizeof(*deck));
+    assert(deck != NULL);
+    assert(!a7_srs_load(srs_bad, deck));
+    free(deck);
+    (void)remove(srs_bad);
+
+    /* 5. Prefs NULL guard & clamping */
+    assert(!a7_prefs_load(false, NULL));
+    a7_prefs_t pf;
+    assert(a7_prefs_parse("scan_led_default=999\nlast_brightness=1\npower_profile=9\nperf_overlay_x=-5\nperf_overlay_y=999\n", &pf));
+    assert(pf.scan_led_default == 255 && pf.last_brightness == 10 && pf.power_profile == 2);
+    assert(pf.perf_overlay_x == 0 && pf.perf_overlay_y == 171);
+}
+
 int main(void) {
     test_hal_rotate_corners_and_pitch();
     test_proc_stat_and_cpu_percent();
@@ -1979,6 +2039,7 @@ int main(void) {
     test_v7_ipc_storage_and_parsers();
     test_v8_hardening_and_lifecycle();
     test_v9_edge_cases_and_roundtrips();
+    test_v10_rfc1918_srs_clamp_and_prefs_edges();
     printf("ALL CORE UNIT TESTS PASSED\n");
     return 0;
 }

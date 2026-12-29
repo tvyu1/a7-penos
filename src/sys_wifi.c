@@ -441,6 +441,13 @@ static void handle_scan(a7_wifi_t *w) {
     a7_logf("WIFI", "scan done ok=%d ap_count=%zu", got_results ? 1 : 0, ap_cnt);
 }
 
+static void wifi_wipe_secret(char *buf, size_t sz) {
+    volatile unsigned char *vp = (volatile unsigned char *)buf;
+    for (size_t i = 0; i < sz; i++) {
+        vp[i] = 0u;
+    }
+}
+
 static void handle_connect(a7_wifi_t *w, const char *ssid, const char *psk) {
     bool has_psk = (psk != NULL && psk[0] != '\0');
     a7_logf("WIFI", "connect start ssid=%s secured=%d",
@@ -458,6 +465,7 @@ static void handle_connect(a7_wifi_t *w, const char *ssid, const char *psk) {
     if (!ssid || ssid[0] == '\0' ||
         !format_wpa_quoted(ssid, quoted_ssid, sizeof(quoted_ssid)) ||
         (has_psk && !format_wpa_quoted(psk, quoted_psk, sizeof(quoted_psk)))) {
+        wifi_wipe_secret(quoted_psk, sizeof(quoted_psk));
         a7_logf("WIFI", "connect failed: invalid args");
         pthread_mutex_lock(&w->lock);
         w->snap.connecting = false;
@@ -471,6 +479,7 @@ static void handle_connect(a7_wifi_t *w, const char *ssid, const char *psk) {
     int net_id = -1;
     if (!run_wpa_cli(add_args, 1, out, sizeof(out), 3000) ||
         !parse_network_id(out, &net_id)) {
+        wifi_wipe_secret(quoted_psk, sizeof(quoted_psk));
         a7_logf("WIFI", "connect failed: add_network");
         pthread_mutex_lock(&w->lock);
         w->snap.connecting = false;
@@ -494,6 +503,7 @@ static void handle_connect(a7_wifi_t *w, const char *ssid, const char *psk) {
             cfg_ok = run_wpa_cli(set_open_args, 4, out, sizeof(out), 3000) && wpa_reply_ok(out);
         }
     }
+    wifi_wipe_secret(quoted_psk, sizeof(quoted_psk));
 
     if (!cfg_ok) {
         a7_logf("WIFI", "connect failed: set_network id=%d", net_id);
@@ -643,6 +653,7 @@ static void *wifi_worker_main(void *arg) {
             do_connect = true;
             snprintf(ssid, sizeof(ssid), "%s", w->req_ssid);
             snprintf(psk, sizeof(psk), "%s", w->req_psk);
+            wifi_wipe_secret(w->req_psk, sizeof(w->req_psk));
             w->req_connect = false;
         } else if (w->req_scan) {
             do_scan = true;
@@ -656,6 +667,7 @@ static void *wifi_worker_main(void *arg) {
             handle_disconnect(w);
         } else if (do_connect) {
             handle_connect(w, ssid, psk);
+            wifi_wipe_secret(psk, sizeof(psk));
         } else if (do_scan) {
             handle_scan(w);
         } else {

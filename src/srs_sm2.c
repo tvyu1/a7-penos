@@ -212,6 +212,23 @@ static const char *json_parse_string(const char *p, char *out, size_t out_sz) {
                     cp = (cp << 4) | (uint32_t)hv;
                 }
                 p += 4;
+                if (cp >= 0xD800u && cp <= 0xDBFFu && p[0] == '\\' && p[1] == 'u') {
+                    uint32_t lo = 0;
+                    bool lo_ok = true;
+                    for (int k = 0; k < 4; k++) {
+                        int hv = srs_hex_val(p[2 + k]);
+                        if (hv < 0) { lo_ok = false; break; }
+                        lo = (lo << 4) | (uint32_t)hv;
+                    }
+                    if (lo_ok && lo >= 0xDC00u && lo <= 0xDFFFu) {
+                        cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
+                        p += 6;
+                    } else {
+                        return NULL;
+                    }
+                } else if (cp >= 0xD800u && cp <= 0xDFFFu) {
+                    return NULL;
+                }
                 append_utf8_cp(cp, out, out_sz, &pos);
                 break;
             }
@@ -450,6 +467,7 @@ static const char *json_parse_card(const char *p, a7_srs_card_t *card, bool *out
             if (!(card->ease >= SRS_MIN_EASE)) card->ease = (card->ease < SRS_MIN_EASE) ? SRS_MIN_EASE : SRS_DEFAULT_EASE;
             if (card->ease > SRS_MAX_EASE) card->ease = SRS_MAX_EASE;
             if (card->interval_days < 0) card->interval_days = 0;
+            if (card->interval_days > 3650) card->interval_days = 3650;
             if (card->reps < 0) card->reps = 0;
             if (card->lapses < 0) card->lapses = 0;
             if (card->due_day == 0u) card->due_day = 1u;
@@ -533,12 +551,12 @@ bool a7_srs_load(const char *path, a7_srs_deck_t *deck) {
                 uint64_t v = 0;
                 p = json_parse_u64(p, &v);
                 if (!p) break;
-                deck->total_reviews = (uint32_t)v;
+                deck->total_reviews = (v > UINT32_MAX) ? UINT32_MAX : (uint32_t)v;
             } else if (strcmp(key, "today_reviews") == 0) {
                 uint64_t v = 0;
                 p = json_parse_u64(p, &v);
                 if (!p) break;
-                deck->today_reviews = (uint32_t)v;
+                deck->today_reviews = (v > UINT32_MAX) ? UINT32_MAX : (uint32_t)v;
             } else if (strcmp(key, "last_study_day") == 0) {
                 p = json_parse_u64(p, &deck->last_study_day);
                 if (!p) break;
@@ -546,7 +564,7 @@ bool a7_srs_load(const char *path, a7_srs_deck_t *deck) {
                 uint64_t v = 0;
                 p = json_parse_u64(p, &v);
                 if (!p) break;
-                deck->streak_days = (uint32_t)v;
+                deck->streak_days = (v > UINT32_MAX) ? UINT32_MAX : (uint32_t)v;
             } else if (strcmp(key, "cards") == 0) {
                 p = json_skip_ws(p);
                 if (*p != '[') break;
