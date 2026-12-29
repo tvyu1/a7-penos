@@ -50,9 +50,13 @@ cmd_install() {
         echo "a7-pkg: package not found: $pkg" >&2
         exit 1
     fi
-    # Guard against path traversal in archive
+    # Guard against path traversal and symlinks/hardlinks/devices in archive
     if tar -tzf "$pkg" 2>/dev/null | grep -Eq '(^/|^\.\./|/\.\./|/\.\.$)'; then
         echo "a7-pkg: unsafe archive path detected" >&2
+        exit 1
+    fi
+    if tar -tvzf "$pkg" 2>/dev/null | grep -Eq '^[lhbcp]'; then
+        echo "a7-pkg: symlinks/special files not permitted in .a7pkg" >&2
         exit 1
     fi
     tmp="/tmp/.a7pkg_stage_$$"
@@ -68,23 +72,25 @@ cmd_install() {
     fi
     app_root="$(dirname "$manifest")"
     app_id="$(extract_json_field "$manifest" id)"
-    case "$app_id" in
-        ""|*/*|*..*|*" "*)
-            echo "a7-pkg: invalid app id in app.json: '$app_id'" >&2
-            exit 1
-            ;;
-    esac
+    if ! printf '%s' "$app_id" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]*$'; then
+        echo "a7-pkg: invalid app id in app.json: '$app_id'" >&2
+        exit 1
+    fi
 
     mkdir -p "$USR_DIR"
     dst="$USR_DIR/$app_id"
     rm -rf "$dst"
     mkdir -p "$dst"
-    cp -a "$app_root"/. "$dst"/
+    cp -r "$app_root"/. "$dst"/
 
     exec_path="$(extract_json_field "$dst/app.json" exec)"
-    if [ -n "$exec_path" ] && [ -f "$exec_path" ]; then
-        chmod 0755 "$exec_path"
-    fi
+    case "$exec_path" in
+        "$dst"/*)
+            if [ -f "$exec_path" ] && [ ! -L "$exec_path" ]; then
+                chmod 0755 "$exec_path"
+            fi
+            ;;
+    esac
     # Ensure any binary inside $dst is executable
     for f in "$dst"/*; do
         [ -f "$f" ] || continue
@@ -102,12 +108,10 @@ cmd_install() {
 
 cmd_remove() {
     app_id="$1"
-    case "$app_id" in
-        ""|*/*|*..*|*" "*)
-            echo "a7-pkg: invalid app id: '$app_id'" >&2
-            exit 1
-            ;;
-    esac
+    if ! printf '%s' "$app_id" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]*$'; then
+        echo "a7-pkg: invalid app id: '$app_id'" >&2
+        exit 1
+    fi
     if [ -d "$SYS_DIR/$app_id" ] && [ ! -d "$USR_DIR/$app_id" ]; then
         echo "a7-pkg: '$app_id' is a protected system app and cannot be removed" >&2
         exit 1

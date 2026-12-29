@@ -50,3 +50,39 @@
 - [x] 更新 `scripts/stage2/build_rootfs_b.sh` 纳入 `a7-ai`、`a7-pkg`、`a7-timesync.sh`、`a7-doctor`、`S25timesync` 与全部 6 款第一方 App，离线生成 `build/stage2/rootfs_b.ext4`（34 MiB staging）并通过 65 ELF / 200 `DT_NEEDED` 0 缺失 + `e2fsck -fn` 校验
 - [x] 编写 `scripts/deploy_os_v2.ps1`（实机连上后一键增量热更新全系统，自动 B 槽安全校验与 `/tmp/a7os.pause` 守护暂停）
 - [x] 编写 `docs/OS_ARCHITECTURE_V2.md` 并更新 `README.md`
+
+---
+
+## v2.1 深度演进与全系统加固（Phase 8–12）
+
+### Phase 8：SM-2 间隔重复记忆算法 + 「单词记忆」原生 App（`a7-vocab`）
+- [x] `include/a7os/srs.h` + `src/srs_sm2.c`：纯 C11 SuperMemo SM-2 记忆调度引擎（熟练度/间隔天数/到期队列/连续打卡天数，原子 JSON 持久化至 `/userdisk/a7os/vocab_srs.json`）
+- [x] `apps/a7_vocab/`（**单词记忆**）：今日待复习卡片（点按翻面 + 4 档熟练度评分）+ 离线词典前缀搜索（接入 `a7_ime_open()`）+ 学习统计面板
+
+### Phase 9：课堂录音与一键转写笔记 App（`a7-recorder`）
+- [x] `apps/a7_recorder/`（**录音笔记**）：16kHz ALSA 录音 + 实时 RMS 电平条 + 物理语音键快录 + 录音文件列表回放 + 一键有道 WS ASR 转文字直存错题/笔记
+
+### Phase 10：HyperOS 唤醒锁屏、电源模式与桌面视觉打磨
+- [x] `src/ui/ui_lockscreen.h` + `src/ui/ui_lockscreen.c`：可选唤醒锁屏覆盖层（大字时钟、日期星期、电量、Wi-Fi 徽章、一键解锁，已无头 `640×172` 目检清零重叠）
+- [x] `src/ui/ui_settings.c` & `src/ui/ui_home.c`：新增锁屏开关、一键省电模式、笔端软键盘直改 `ai.conf`（0600 落盘）及完整 8 应用图标映射
+
+### Phase 11：ASan/UBSan 内存安全验证与全仓深度审计加固
+- [x] `Makefile` 新增 `asan-test` 目标（`-fsanitize=address,undefined`），全套核心单测 0 内存泄漏 / 0 越界 / 0 未定义行为
+- [x] 全仓 22 项深度安全与内存审计完成，**第一批 Critical/High 已修复**：
+  - [x] `ui_anim.c` Toast 隐藏双释放（`lv_anim_set_user_data(a, NULL)`）
+  - [x] `sys_files.c` PNG 解码 IHDR 尺寸熔断（防 90 MiB OOM）
+  - [x] `hal_ai.c` 32 位整数溢出 & TTS JSON 缓冲边界
+  - [x] `font_ft_fallback.c` FreeType 像素格式与 pitch 边界校验
+  - [x] `a7_study` 语音追问采帧（`a7_audio_rec_step`）、LED 亮度 255、线程退出 `_exit` 防护
+  - [x] `a7-pkg` 严格 `app_id` 正则、拒绝 tar 符号链接/设备文件、限制 `chmod` 仅在 `$dst/*`
+  - [x] `main.c` & `ui_settings.c` 双 fork 防僵尸进程 & `kv_set_val` CR/LF 清洗 + `0600` 创建
+- [ ] **Window 2（17:52 重置后）待续修复的剩余审计加固项**：
+  - [ ] 消除大栈帧（`scan_session.c` `doc_lines[64]`/`esc_*[8192]`、`a7_recorder` `all[256]`、`app_runner.c` `apps[24]`、`sys_files.c` `buf[16384]` 全部改为堆分配）
+  - [ ] 补齐 `apps/a7_notes/main.c` PNG 解码前 IHDR 尺寸熔断、`tools/a7_ocr_cli.c` + `demo_scan_voice` / `a7_notes` / `a7_reader` / `a7_calc` / `a7_clock` / `a7_recorder` 退出安全 `_exit` 与跨线程 busy 标志加锁
+  - [ ] `asr_youdao_ws.c` TLS 主机名校验 (`SSL_set1_host`) + 禁静默降级 `SSL_VERIFY_NONE`；`hal_audio.c` / `asr_youdao_ws.c` WAV chunk 32 位 `fseek` 溢出防护
+  - [ ] `hal_ocr.c` & `hal_asr.c` 云端 `curl` API Key 改为 `0600` 临时 `-K` 文件（同 `hal_ai.c`）；`scan_math.c` 递归深度上限；`hal_ai.c` `mkstemp` + `strdup` 判空；`sys_wifi.c` SSID/PSK 引号转义；`pthread_once` 保护 `libz` 懒加载；`a7-timesync.sh` 优先 HTTPS 校时
+
+### Phase 12：Window 2 终极抛光、字体全字库重生成、`rootfs_b.ext4` 终版构建与交付
+- [ ] 更新 `scripts/gen_fonts.py` 补充 v2.1 新增 UI 汉字与 IPA 音标并重生成 `font_cn_14.c`/`font_cn_18.c`，消除所有静态字库缺字与大小混排
+- [ ] 重跑全量 8 款第一方 App + 锁屏无头 `640×172` PNG 目检（含 `a7-recorder` 修复后的按钮图标）
+- [ ] 全量通过 `make test && make asan-test && make -j$(nproc) strip && bash scripts/stage2/build_rootfs_b.sh` 产出最终 8 应用 `rootfs_b.ext4`（约 39 MiB staging）并更新全部文档

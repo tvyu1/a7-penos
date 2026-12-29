@@ -1,0 +1,12 @@
+{
+  "api_version": 1,
+  "id": "a7-recorder",
+  "name": "录音笔记",
+  "version": "2.1.0",
+  "author": "A7-PenOS",
+  "description": "课堂录音 · 波形电平 · 一键转文字存笔记",
+  "exec": "/usr/share/a7os/apps/a7-recorder/a7-recorder",
+  "icon": "mic",
+  "color": "#FF453A",
+  "permissions": ["audio", "asr", "storage"]
+}

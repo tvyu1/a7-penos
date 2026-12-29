@@ -12,6 +12,7 @@
 #include "ui/ui_anim.h"
 #include "ui/ui_back_ind.h"
 #include "ui/ui_manager.h"
+#include "ui/ui_lockscreen.h"
 #include "ui/ui_music_float.h"
 #include "ui/ui_perf_overlay.h"
 #include "ui/ui_control_center.h"
@@ -26,6 +27,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/statvfs.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -510,13 +512,19 @@ static void on_ipc_request(const a7_ipc_req_t *req,
         if (access("/usr/bin/a7-timesync.sh", X_OK) == 0) {
             pid_t pid = fork();
             if (pid == 0) {
-                int dn = open("/dev/null", O_RDWR);
-                if (dn >= 0) { (void)dup2(dn, 0); (void)dup2(dn, 1); (void)dup2(dn, 2); if (dn > 2) close(dn); }
-                char *argv[] = { (char *)"/usr/bin/a7-timesync.sh", (char *)"--once", NULL };
-                execv(argv[0], argv);
-                _exit(127);
+                pid_t pid2 = fork();
+                if (pid2 == 0) {
+                    int dn = open("/dev/null", O_RDWR);
+                    if (dn >= 0) { (void)dup2(dn, 0); (void)dup2(dn, 1); (void)dup2(dn, 2); if (dn > 2) close(dn); }
+                    char *argv[] = { (char *)"/usr/bin/a7-timesync.sh", (char *)"--once", NULL };
+                    execv(argv[0], argv);
+                    _exit(127);
+                }
+                _exit(0);
+            } else if (pid > 0) {
+                while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+                launched = true;
             }
-            launched = (pid > 0);
         }
         snprintf(resp, resp_sz, "{\"ok\":%s,\"triggered\":%s}",
                  launched ? "true" : "false", launched ? "true" : "false");
@@ -602,6 +610,8 @@ int main(int argc, char **argv) {
     memset(&ui_ctx, 0, sizeof(ui_ctx));
     ui_ctx.idle_timeout_sec = prefs.idle_timeout_sec;
     ui_ctx.scan_led_default = prefs.scan_led_default;
+    ui_ctx.lockscreen_enabled = prefs.lockscreen_enabled;
+    ui_ctx.power_profile = prefs.power_profile;
     ui_manager_init(&ui_ctx, disp, input, wifi, on_request_launch_app,
                     &pending_app);
 
@@ -724,6 +734,9 @@ int main(int argc, char **argv) {
             } else {
                 a7_logf("MAIN", "power key short -> wake");
                 wake_screen(disp, saved_brightness);
+                if (ui_ctx.lockscreen_enabled) {
+                    ui_lockscreen_show(&hw, &wifi_snap);
+                }
                 screen_on = true;
                 last_activity_ms = now;
             }
@@ -744,7 +757,12 @@ int main(int argc, char **argv) {
             if (!screen_on) {
                 a7_logf("MAIN", "home key -> wake");
                 wake_screen(disp, saved_brightness);
+                if (ui_ctx.lockscreen_enabled) {
+                    ui_lockscreen_show(&hw, &wifi_snap);
+                }
                 screen_on = true;
+            } else if (ui_lockscreen_is_visible()) {
+                ui_lockscreen_hide();
             } else if (ui_manager_has_modal()) {
                 ui_manager_close_modal();
             } else if (ui_shade_is_open()) {

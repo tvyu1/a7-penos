@@ -11,6 +11,7 @@
 #include "lvgl/lvgl.h"
 #include "lvgl/src/libs/lodepng/lodepng.h"
 #include "ui/ui_anim.h"
+#include "ui/ui_lockscreen.h"
 #include "ui/ui_manager.h"
 #include "ui/ui_perf_overlay.h"
 #include "ui/ui_theme.h"
@@ -212,6 +213,13 @@ int main(int argc, char **argv) {
     pump(4);
     save_png(out_dir, "preview_shell_ime.png");
     a7_ime_close(ime);
+
+    /* 4. Render HyperOS-Style Wake Lock Screen */
+    ui_lockscreen_init(lv_layer_top());
+    ui_lockscreen_show(&g_ctx.hw, &g_ctx.wifi_snap);
+    pump(4);
+    save_png(out_dir, "preview_shell_lockscreen.png");
+    ui_lockscreen_hide();
 
     return 0;
 }

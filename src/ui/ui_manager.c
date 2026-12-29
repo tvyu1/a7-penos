@@ -1,6 +1,7 @@
 #include "ui/ui_manager.h"
 #include "ui/ui_anim.h"
 #include "ui/ui_back_ind.h"
+#include "ui/ui_lockscreen.h"
 #include "ui/ui_music_float.h"
 #include "ui/ui_perf_overlay.h"
 #include "ui/ui_shade.h"
@@ -69,6 +70,9 @@ static void update_page_active(const a7_hw_state_t *hw,
     }
     if (ui_shade_is_open()) {
         ui_shade_update(hw, wifi);
+    }
+    if (ui_lockscreen_is_visible()) {
+        ui_lockscreen_update(hw, wifi);
     }
 }
 
@@ -374,6 +378,8 @@ void ui_manager_init(a7_ui_ctx_t *ctx,
     int prev_led = (ctx->scan_led_default >= 0 && ctx->scan_led_default <= 255)
                        ? ctx->scan_led_default
                        : 40;
+    bool prev_lock = ctx->lockscreen_enabled;
+    int prev_prof = ctx->power_profile;
 
     memset(ctx, 0, sizeof(*ctx));
     ctx->disp = disp;
@@ -381,6 +387,8 @@ void ui_manager_init(a7_ui_ctx_t *ctx,
     ctx->wifi = wifi;
     ctx->idle_timeout_sec = prev_idle;
     ctx->scan_led_default = prev_led;
+    ctx->lockscreen_enabled = prev_lock;
+    ctx->power_profile = prev_prof;
     ctx->request_exit = false;
     ctx->on_launch_app = on_launch_app;
     ctx->on_launch_app_ud = ud;
@@ -430,6 +438,7 @@ void ui_manager_init(a7_ui_ctx_t *ctx,
     ui_shade_init(scr, ctx);
     ui_perf_overlay_init(lv_layer_top(), ctx ? ctx->input : NULL, sys_hw_is_stage2());
     ui_back_ind_init(lv_layer_top());
+    ui_lockscreen_init(lv_layer_top());
     ui_toast_init(lv_layer_top());
     if (ctx && ctx->input) {
         hal_input_set_back_enabled(ctx->input, false); /* Home: allow free horizontal scroll */

@@ -20,6 +20,7 @@ static const char *resolve_app_icon(const char *icon) {
     if (!icon || icon[0] == '\0') return LV_SYMBOL_PLAY;
     if (strcmp(icon, "scan") == 0) return LV_SYMBOL_IMAGE;
     if (strcmp(icon, "ai") == 0 || strcmp(icon, "study") == 0) return LV_SYMBOL_CHARGE;
+    if (strcmp(icon, "vocab") == 0) return LV_SYMBOL_OK;
     if (strcmp(icon, "note") == 0 || strcmp(icon, "book") == 0) return LV_SYMBOL_EDIT;
     if (strcmp(icon, "calc") == 0) return LV_SYMBOL_LIST;
     if (strcmp(icon, "clock") == 0) return LV_SYMBOL_BELL;

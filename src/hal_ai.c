@@ -186,7 +186,7 @@ static bool decode_gray_png(const uint8_t *png, size_t len,
         uint32_t clen = read_be32(png + off);
         const uint8_t *ctype_p = png + off + 4u;
         const uint8_t *cdata = png + off + 8u;
-        if (off + 12u + clen > len) break;
+        if (clen > len - off - 12u) break;
 
         if (memcmp(ctype_p, "IHDR", 4) == 0 && clen >= 13u) {
             w = read_be32(cdata);
@@ -468,7 +468,8 @@ static char *prepare_image_data_uri(const char *path, uint32_t max_dim, char *er
         }
         if (pos < raw_len) pos++; /* single whitespace byte */
         uint32_t pw = (uint32_t)vals[0], ph = (uint32_t)vals[1];
-        if (pw > 0 && ph > 0 && pos + (size_t)pw * ph <= raw_len) {
+        if (pw > 0 && ph > 0 && pw <= 6000u && ph <= 6000u &&
+            pos < raw_len && (uint64_t)pw * (uint64_t)ph <= (uint64_t)(raw_len - pos)) {
             uint32_t dw = pw, dh = ph;
             uint8_t *scaled = downscale_gray_box(raw + pos, pw, ph,
                                                  max_dim ? max_dim : A7_AI_DEFAULT_MAX_IMG,
@@ -1108,20 +1109,29 @@ bool a7_ai_tts_to_file(const a7_ai_config_t *cfg,
                         : (local_cfg.tts_voice[0] ? local_cfg.tts_voice : "alloy");
     const char *fmt = (response_format && response_format[0]) ? response_format : "wav";
 
-    /* Build JSON body safely */
+    /* Build JSON body safely with strict bounds clamping */
     size_t tlen = strlen(text);
-    size_t bcap = tlen * 6u + 256u;
+    size_t bcap = tlen * 6u + strlen(model) * 2u + strlen(voice) * 2u + strlen(fmt) * 2u + 256u;
     char *body = (char *)malloc(bcap);
     if (!body) return false;
-    int pos = snprintf(body, bcap, "{\"model\":\"%s\",\"voice\":\"%s\",\"response_format\":\"%s\",\"input\":\"",
-                       model, voice, fmt);
-    for (const unsigned char *p = (const unsigned char *)text; *p && (size_t)pos + 8u < bcap; p++) {
+    int hdr_n = snprintf(body, bcap, "{\"model\":\"%s\",\"voice\":\"%s\",\"response_format\":\"%s\",\"input\":\"",
+                         model, voice, fmt);
+    if (hdr_n < 0 || (size_t)hdr_n + 8u >= bcap) {
+        free(body);
+        return false;
+    }
+    size_t pos = (size_t)hdr_n;
+    for (const unsigned char *p = (const unsigned char *)text; *p && pos + 8u < bcap; p++) {
         if (*p == '"' || *p == '\\') { body[pos++] = '\\'; body[pos++] = (char)*p; }
         else if (*p == '\n') { body[pos++] = '\\'; body[pos++] = 'n'; }
         else if (*p == '\r') { body[pos++] = '\\'; body[pos++] = 'r'; }
         else if (*p >= 0x20u) { body[pos++] = (char)*p; }
     }
-    pos += snprintf(body + pos, bcap - (size_t)pos, "\"}");
+    if (pos + 3u <= bcap) {
+        body[pos++] = '"';
+        body[pos++] = '}';
+        body[pos] = '\0';
+    }
 
     char req_path[96] = {0}, cfg_path[96] = {0};
     if (!write_temp_body(req_path, sizeof(req_path), body, (size_t)pos)) {

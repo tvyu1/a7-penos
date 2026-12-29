@@ -171,6 +171,12 @@ static ft_glyph_t *lookup_or_render_locked(uint32_t cp, int px, int *out_slot)
     FT_GlyphSlot gs = face->glyph;
     int gw = (int)gs->bitmap.width;
     int gh = (int)gs->bitmap.rows;
+    if (gw > 0 && gh > 0) {
+        if (gs->bitmap.pixel_mode != FT_PIXEL_MODE_GRAY ||
+            !gs->bitmap.buffer || gs->bitmap.pitch < gw) {
+            return NULL;
+        }
+    }
     int bytes = gw * gh;
 
     while (s_bytes + bytes > FT_FB_BUDGET && s_bytes > 0) {

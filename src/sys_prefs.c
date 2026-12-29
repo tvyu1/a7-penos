@@ -65,6 +65,8 @@ void a7_prefs_defaults(a7_prefs_t *out) {
     out->perf_overlay_enabled = false;
     out->perf_overlay_x = 227;
     out->perf_overlay_y = 126;
+    out->lockscreen_enabled = false;
+    out->power_profile = 0;
 }
 
 static int clamp_i(int v, int lo, int hi) {
@@ -127,6 +129,12 @@ bool a7_prefs_parse(const char *text, a7_prefs_t *out) {
                     } else if (klen == 14 && memcmp(p, "perf_overlay_y", 14) == 0) {
                         out->perf_overlay_y = clamp_i((int)val, 0, 171);
                         parsed_any = true;
+                    } else if (klen == 18 && memcmp(p, "lockscreen_enabled", 18) == 0) {
+                        out->lockscreen_enabled = (val != 0);
+                        parsed_any = true;
+                    } else if (klen == 13 && memcmp(p, "power_profile", 13) == 0) {
+                        out->power_profile = clamp_i((int)val, 0, 2);
+                        parsed_any = true;
                     }
                 }
             }
@@ -149,14 +157,18 @@ int a7_prefs_format(const a7_prefs_t *prefs, char *buf, size_t buf_sz) {
                      "last_brightness=%d\n"
                      "perf_overlay_enabled=%d\n"
                      "perf_overlay_x=%d\n"
-                     "perf_overlay_y=%d\n",
+                     "perf_overlay_y=%d\n"
+                     "lockscreen_enabled=%d\n"
+                     "power_profile=%d\n",
                      prefs->idle_timeout_sec,
                      prefs->anim_enabled ? 1 : 0,
                      clamp_i(prefs->scan_led_default, 0, 255),
                      clamp_i(prefs->last_brightness, 10, 255),
                      prefs->perf_overlay_enabled ? 1 : 0,
                      clamp_i(prefs->perf_overlay_x, 0, 639),
-                     clamp_i(prefs->perf_overlay_y, 0, 171));
+                     clamp_i(prefs->perf_overlay_y, 0, 171),
+                     prefs->lockscreen_enabled ? 1 : 0,
+                     clamp_i(prefs->power_profile, 0, 2));
     if (n < 0 || (size_t)n >= buf_sz) {
         return -1;
     }

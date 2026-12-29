@@ -34,6 +34,8 @@ typedef struct {
 
     int idle_timeout_sec; /* 30 / 60 / 180 / 0 (never) */
     int scan_led_default; /* 0..255 */
+    bool lockscreen_enabled;
+    int power_profile;    /* 0=balanced, 1=powersave, 2=performance */
     bool request_exit;
 
     ui_launch_app_cb_t on_launch_app;

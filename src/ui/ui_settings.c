@@ -44,6 +44,8 @@ static lv_obj_t *s_anim_btn = NULL;
 static lv_obj_t *s_anim_lbl = NULL;
 static lv_obj_t *s_ov_btn = NULL;
 static lv_obj_t *s_ov_lbl = NULL;
+static lv_obj_t *s_lock_btn = NULL;
+static lv_obj_t *s_lock_lbl = NULL;
 
 /* Tab 1: Scan & AI */
 static bool s_ocr_multi = true;
@@ -121,6 +123,14 @@ static bool kv_set_val(const char *path, const char *key, const char *val) {
     char *buf = (char *)calloc(1, 8192u);
     if (!buf) { if (fp) fclose(fp); return false; }
 
+    /* Strip CR/LF from value to prevent KV config injection */
+    char clean_val[512];
+    size_t cv = 0;
+    for (const char *p = val; p && *p && cv + 1 < sizeof(clean_val); p++) {
+        if (*p != '\r' && *p != '\n') clean_val[cv++] = *p;
+    }
+    clean_val[cv] = '\0';
+
     bool replaced = false;
     size_t pos = 0;
     if (fp) {
@@ -134,7 +144,12 @@ static bool kv_set_val(const char *path, const char *key, const char *val) {
                 *eq = '\0';
                 trim_line(copy);
                 if (strcmp(copy, key) == 0) {
-                    pos += (size_t)snprintf(buf + pos, 8192u - pos, "%s=%s\n", key, val);
+                    if (pos + 2u < 8192u) {
+                        int wn = snprintf(buf + pos, 8192u - pos, "%s=%s\n", key, clean_val);
+                        if (wn > 0) {
+                            pos += ((size_t)wn < 8192u - pos) ? (size_t)wn : (8192u - pos - 1u);
+                        }
+                    }
                     replaced = true;
                     continue;
                 }
@@ -149,15 +164,19 @@ static bool kv_set_val(const char *path, const char *key, const char *val) {
         }
         fclose(fp);
     }
-    if (!replaced && pos + strlen(key) + strlen(val) + 4u < 8192u) {
-        pos += (size_t)snprintf(buf + pos, 8192u - pos, "%s=%s\n", key, val);
+    if (!replaced && pos + 2u < 8192u) {
+        int wn = snprintf(buf + pos, 8192u - pos, "%s=%s\n", key, clean_val);
+        if (wn > 0) {
+            pos += ((size_t)wn < 8192u - pos) ? (size_t)wn : (8192u - pos - 1u);
+        }
     }
 
     (void)mkdir("/userdata/a7os", 0755);
-    FILE *wfp = fopen(path, "wb");
-    if (!wfp) { free(buf); return false; }
-    bool ok = (fwrite(buf, 1, pos, wfp) == pos);
-    if (fclose(wfp) != 0) ok = false;
+    mode_t mode = (strstr(path, "ai.conf") != NULL) ? 0600 : 0644;
+    int wfd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode);
+    if (wfd < 0) { free(buf); return false; }
+    bool ok = (write(wfd, buf, pos) == (ssize_t)pos);
+    if (close(wfd) != 0) ok = false;
     free(buf);
     return ok;
 }
@@ -178,6 +197,8 @@ static void save_shell_prefs(void) {
     p.anim_enabled = ui_anim_is_enabled();
     p.perf_overlay_enabled = ui_perf_overlay_is_enabled();
     p.last_brightness = sys_hw_get_brightness();
+    p.lockscreen_enabled = s_ctx->lockscreen_enabled;
+    p.power_profile = s_ctx->power_profile;
     (void)a7_prefs_save(s_ctx->hw.is_stage2, &p);
 }
 
@@ -186,12 +207,17 @@ static bool run_bg_cmd(const char *exe, const char *arg1, const char *arg2) {
     pid_t pid = fork();
     if (pid < 0) return false;
     if (pid == 0) {
-        int dn = open("/dev/null", O_RDWR);
-        if (dn >= 0) { (void)dup2(dn, 0); (void)dup2(dn, 1); (void)dup2(dn, 2); if (dn > 2) close(dn); }
-        char *argv[4] = { (char *)exe, (char *)arg1, (char *)arg2, NULL };
-        execv(exe, argv);
-        _exit(127);
+        pid_t pid2 = fork();
+        if (pid2 == 0) {
+            int dn = open("/dev/null", O_RDWR);
+            if (dn >= 0) { (void)dup2(dn, 0); (void)dup2(dn, 1); (void)dup2(dn, 2); if (dn > 2) close(dn); }
+            char *argv[4] = { (char *)exe, (char *)arg1, (char *)arg2, NULL };
+            execv(exe, argv);
+            _exit(127);
+        }
+        _exit(0);
     }
+    while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
     return true;
 }
 
@@ -230,6 +256,11 @@ static void refresh_tab_display(void) {
     if (s_ov_btn && s_ov_lbl) {
         lv_obj_set_style_bg_color(s_ov_btn, UI_COLOR(ov ? UI_COL_INDIGO : UI_COL_SURFACE_HI), 0);
         lv_label_set_text(s_ov_lbl, ov ? "悬浮监控: 开" : "悬浮监控: 关");
+    }
+    bool lk = s_ctx && s_ctx->lockscreen_enabled;
+    if (s_lock_btn && s_lock_lbl) {
+        lv_obj_set_style_bg_color(s_lock_btn, UI_COLOR(lk ? UI_COL_BLUE : UI_COL_SURFACE_HI), 0);
+        lv_label_set_text(s_lock_lbl, lk ? "锁屏: 开" : "锁屏: 关");
     }
 }
 
@@ -540,6 +571,28 @@ static void on_br_preset_clicked(lv_event_t *e) {
     ui_manager_toast("已调整屏幕亮度", 1000);
 }
 
+static void on_lock_clicked(lv_event_t *e) {
+    (void)e;
+    if (!s_ctx) return;
+    s_ctx->lockscreen_enabled = !s_ctx->lockscreen_enabled;
+    save_shell_prefs();
+    refresh_tab_display();
+    ui_manager_toast(s_ctx->lockscreen_enabled ? "唤醒锁屏已开启" : "唤醒锁屏已关闭", 1300);
+}
+
+static void on_powersave_clicked(lv_event_t *e) {
+    (void)e;
+    if (!s_ctx) return;
+    s_ctx->idle_timeout_sec = 30;
+    s_ctx->power_profile = 1;
+    ui_anim_set_enabled(false);
+    (void)sys_hw_set_brightness(64);
+    save_shell_prefs();
+    refresh_tab_display();
+    ui_manager_refresh_now();
+    ui_manager_toast("已启用省电模式 (30秒息屏 · 25%亮度 · 关动效)", 1800);
+}
+
 static void on_ocr_multi_clicked(lv_event_t *e) {
     (void)e;
     s_ocr_multi = !s_ocr_multi;
@@ -743,6 +796,7 @@ lv_obj_t *ui_settings_create(lv_obj_t *parent, a7_ui_ctx_t *ctx) {
     lv_obj_set_style_pad_column(r0b, 8, 0);
     s_anim_btn = make_pill_btn(r0b, "动效: 开", UI_COL_GREEN, 32, on_anim_clicked, NULL, &s_anim_lbl);
     s_ov_btn = make_pill_btn(r0b, "悬浮监控: 关", UI_COL_SURFACE_HI, 32, on_overlay_clicked, NULL, &s_ov_lbl);
+    s_lock_btn = make_pill_btn(r0b, "锁屏: 关", UI_COL_SURFACE_HI, 32, on_lock_clicked, NULL, &s_lock_lbl);
 
     lv_obj_t *r0c = lv_obj_create(v0);
     ui_style_clear_container(r0c);
@@ -757,6 +811,7 @@ lv_obj_t *ui_settings_create(lv_obj_t *parent, a7_ui_ctx_t *ctx) {
     (void)make_pill_btn(r0c, "夜间 25%", UI_COL_SURFACE_HI, 28, on_br_preset_clicked, (void *)(intptr_t)64, NULL);
     (void)make_pill_btn(r0c, "舒适 55%", UI_COL_SURFACE_HI, 28, on_br_preset_clicked, (void *)(intptr_t)140, NULL);
     (void)make_pill_btn(r0c, "明亮 90%", UI_COL_SURFACE_HI, 28, on_br_preset_clicked, (void *)(intptr_t)230, NULL);
+    (void)make_pill_btn(r0c, "一键省电", UI_COL_ORANGE,     28, on_powersave_clicked, NULL, NULL);
 
     /* ===== Tab 1: Scan & AI ===== */
     lv_obj_t *v1 = lv_obj_create(panel);

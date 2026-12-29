@@ -814,7 +814,23 @@ static bool load_png_thumb(const char *path,
     }
     size_t got = fread(fbuf, 1, sz, fp);
     fclose(fp);
-    if (got != sz) {
+    if (got != sz || sz < 24u) {
+        free(fbuf);
+        return false;
+    }
+
+    /* Guard 90 MiB RAM: validate PNG signature + IHDR dimensions before full RGBA decode */
+    static const uint8_t k_png_sig[8] = {137, 80, 78, 71, 13, 10, 26, 10};
+    if (memcmp(fbuf, k_png_sig, 8) != 0 || memcmp(fbuf + 12, "IHDR", 4) != 0) {
+        free(fbuf);
+        return false;
+    }
+    uint32_t ihdr_w = ((uint32_t)fbuf[16] << 24) | ((uint32_t)fbuf[17] << 16) |
+                      ((uint32_t)fbuf[18] << 8)  | (uint32_t)fbuf[19];
+    uint32_t ihdr_h = ((uint32_t)fbuf[20] << 24) | ((uint32_t)fbuf[21] << 16) |
+                      ((uint32_t)fbuf[22] << 8)  | (uint32_t)fbuf[23];
+    if (ihdr_w == 0 || ihdr_h == 0 || ihdr_w > 2400u || ihdr_h > 2400u ||
+        (uint64_t)ihdr_w * (uint64_t)ihdr_h > 2000000ULL) {
         free(fbuf);
         return false;
     }

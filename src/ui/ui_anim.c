@@ -42,6 +42,7 @@ static void on_anim_completed(lv_anim_t *a) {
     if (w) {
         ui_anim_done_cb_t cb = w->cb;
         void *ud = w->ud;
+        lv_anim_set_user_data(a, NULL);
         free(w);
         if (cb) {
             cb(obj, ud);

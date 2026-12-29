@@ -568,7 +568,7 @@ static void start_pen_scan(study_ctx_t *s) {
     }
 
     /* Turn LED ON immediately with 0ms delay so continuous sweeps never miss lighting */
-    a7_scanner_set_led(1);
+    a7_scanner_set_led(255);
     sync_scan_controls(s);
 
     pthread_mutex_lock(&s->mu);
@@ -1282,7 +1282,7 @@ static void on_toggle_led(lv_event_t *e) {
     (void)e;
     bool on = a7_scanner_get_led() > 0;
     g_st.scan_led_manual = !on;
-    a7_scanner_set_led(on ? 0 : 1);
+    a7_scanner_set_led(on ? 0 : 255);
     sync_scan_controls(&g_st);
 }
 
@@ -1454,8 +1454,11 @@ static void on_app_tick(a7_app_t *app, uint64_t now_ms, void *ud) {
         s->voice_key_ptt_started = true;
         start_voice_followup(s);
     }
-    if (s->voice_recording && now_ms >= s->rec_start_ms + STUDY_MAX_REC_MS) {
-        stop_voice_followup(s);
+    if (s->voice_recording && s->rec) {
+        (void)a7_audio_rec_step(s->rec, 0, NULL);
+        if (now_ms >= s->rec_start_ms + STUDY_MAX_REC_MS) {
+            stop_voice_followup(s);
+        }
     }
 
     /* 2. Update live scanner thumbnail */
@@ -1929,7 +1932,10 @@ int main(void) {
     cfg.user_data = &g_st;
 
     g_st.app = a7_app_init(&cfg);
-    if (!g_st.app) return 1;
+    if (!g_st.app) {
+        if (g_st.ocr) { fflush(NULL); _exit(1); }
+        return 1;
+    }
 
     build_ui(&g_st);
     ensure_scanner_started(&g_st);
@@ -1945,6 +1951,16 @@ int main(void) {
         (void)a7_audio_rec_stop(g_st.rec, NULL);
         g_st.rec = NULL;
     }
+    pthread_mutex_lock(&g_st.mu);
+    bool workers_busy = g_st.ocr_busy || g_st.ai_busy || g_st.asr_busy || g_st.ping_busy;
+    pthread_mutex_unlock(&g_st.mu);
+    a7_app_deinit(g_st.app);
+
+    /* Avoid uClibc dlclose hang or UAF if background workers are still winding down */
+    if (g_st.ocr || workers_busy) {
+        fflush(NULL);
+        _exit(rc);
+    }
     a7_study_payload_free(&g_st.last_payload);
     a7_study_payload_free(&g_st.pending_payload);
     if (g_st.scan_sess) a7_scan_session_destroy(g_st.scan_sess);
@@ -1954,12 +1970,5 @@ int main(void) {
     free(g_st.modal_buf);
     free(g_st.ai_stream_buf);
     free(g_st.ai_reason_buf);
-    a7_app_deinit(g_st.app);
-
-    /* Avoid uClibc dlclose C++ destructor hang when NPU libYoudaoStitch was loaded */
-    if (g_st.ocr) {
-        fflush(NULL);
-        _exit(rc);
-    }
     return rc;
 }

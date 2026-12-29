@@ -1,0 +1,12 @@
+{
+  "api_version": 1,
+  "id": "a7-vocab",
+  "name": "单词记忆",
+  "version": "2.1.0",
+  "author": "A7-PenOS",
+  "description": "SM-2艾宾浩斯背词 · 离线查词 · 生词同步",
+  "exec": "/usr/share/a7os/apps/a7-vocab/a7-vocab",
+  "icon": "vocab",
+  "color": "#BF5AF2",
+  "permissions": ["storage"]
+}

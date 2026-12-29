@@ -17,6 +17,7 @@
 #include "a7os/calc_eval.h"
 #include "a7os/notes.h"
 #include "a7os/dict.h"
+#include "a7os/srs.h"
 #include "a7os/system.h"
 #include "ocr_parse.h"
 #include "asr_parse.h"
@@ -1393,6 +1394,53 @@ static void test_v4_os_v2_calc_notes_dict_and_png(void) {
     free(strip);
 }
 
+static void test_v5_srs_sm2_and_v21_prefs(void) {
+    /* 1. SM-2 spaced repetition engine */
+    a7_srs_deck_t *deck = (a7_srs_deck_t *)calloc(1, sizeof(*deck));
+    assert(deck != NULL);
+    a7_srs_deck_init(deck);
+
+    uint64_t day0 = 20450;
+    size_t seeded = a7_srs_seed_from_dict(deck, 15, day0);
+    assert(seeded == 15 && deck->count == 15);
+
+    a7_srs_card_t *c = a7_srs_find_or_add(deck, "Algorithm", day0);
+    assert(c != NULL && strcmp(c->word, "algorithm") == 0);
+    a7_srs_review(deck, c, A7_SRS_GOOD, day0);
+    assert(c->reps == 1 && c->interval_days == 1 && c->due_day == day0 + 1);
+    a7_srs_review(deck, c, A7_SRS_GOOD, day0 + 1);
+    assert(c->reps == 2 && c->interval_days == 6 && c->due_day == day0 + 7);
+    a7_srs_review(deck, c, A7_SRS_EASY, day0 + 7);
+    assert(c->reps == 3 && c->interval_days >= 14);
+    assert(deck->streak_days >= 1 && deck->total_reviews == 3);
+
+    size_t tot = 0, due = 0, mast = 0;
+    a7_srs_stats(deck, day0 + 7, &tot, &due, &mast);
+    assert(tot == deck->count && mast >= 1);
+
+    const char *srs_path = "/tmp/a7_ut_srs.json";
+    assert(a7_srs_save(srs_path, deck));
+    a7_srs_deck_t *deck2 = (a7_srs_deck_t *)calloc(1, sizeof(*deck2));
+    assert(deck2 != NULL);
+    assert(a7_srs_load(srs_path, deck2));
+    assert(deck2->count == deck->count && deck2->total_reviews == 3);
+    (void)remove(srs_path);
+    free(deck2);
+    free(deck);
+
+    /* 2. v2.1 prefs lockscreen & power_profile round-trip */
+    a7_prefs_t p;
+    a7_prefs_defaults(&p);
+    assert(!p.lockscreen_enabled && p.power_profile == 0);
+    p.lockscreen_enabled = true;
+    p.power_profile = 1;
+    char pbuf[512] = {0};
+    assert(a7_prefs_format(&p, pbuf, sizeof(pbuf)) > 0);
+    a7_prefs_t p2;
+    assert(a7_prefs_parse(pbuf, &p2));
+    assert(p2.lockscreen_enabled && p2.power_profile == 1);
+}
+
 int main(void) {
     test_hal_rotate_corners_and_pitch();
     test_proc_stat_and_cpu_percent();
@@ -1411,6 +1459,7 @@ int main(void) {
     test_v2_multiline_math_stitch_and_youdao_asr();
     test_v3_openai_api_sdk();
     test_v4_os_v2_calc_notes_dict_and_png();
+    test_v5_srs_sm2_and_v21_prefs();
     printf("ALL CORE UNIT TESTS PASSED\n");
     return 0;
 }

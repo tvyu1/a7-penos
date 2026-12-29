@@ -77,10 +77,12 @@ try {
     # First-party apps
     $apps = @(
         @{ Id = "a7-study";        Dir = "a7_study" },
+        @{ Id = "a7-vocab";        Dir = "a7_vocab" },
         @{ Id = "a7-notes";        Dir = "a7_notes" },
         @{ Id = "a7-calc";         Dir = "a7_calc" },
         @{ Id = "a7-clock";        Dir = "a7_clock" },
         @{ Id = "a7-reader";       Dir = "a7_reader" },
+        @{ Id = "a7-recorder";     Dir = "a7_recorder" },
         @{ Id = "demo-scan-voice"; Dir = "demo_scan_voice" }
     )
     foreach ($a in $apps) {
