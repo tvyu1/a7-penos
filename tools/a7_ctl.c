@@ -109,9 +109,11 @@ static void print_usage(void) {
         "  screenshot [path]             Save screen PPM (default /tmp/a7_capture.ppm)\n"
         "  scan-status                   Query scanner calibration & active state\n"
         "  scan-capture [path] [led]     Grab one PGM frame (default /tmp/a7_scan.pgm)\n"
-        "  page <home|sysmon|wifi|files|lab|system>\n"
+        "  page <home|settings|sysmon|wifi|files|lab|system>\n"
         "  shade <open|close>            Open or close pull-down control shade\n"
         "  overlay [on|off|toggle]       Toggle global performance overlay\n"
+        "  storage                       Query /userdata and /userdisk free space\n"
+        "  time-sync                     Trigger immediate NTP/HTTP clock sync\n"
         "  app list                      List installed external/system apps\n"
         "  app launch <id>               Launch an app by manifest id\n"
         "  app kill                      Force-terminate current foreground app\n"
@@ -213,6 +215,10 @@ int main(int argc, char **argv) {
             print_usage();
             return 2;
         }
+    } else if (strcmp(cmd, "storage") == 0) {
+        snprintf(req, sizeof(req), "{\"cmd\":\"sys.storage\"}");
+    } else if (strcmp(cmd, "time-sync") == 0) {
+        snprintf(req, sizeof(req), "{\"cmd\":\"sys.timesync\"}");
     } else if (strcmp(cmd, "watch-events") == 0) {
         snprintf(req, sizeof(req), "{\"cmd\":\"events.subscribe\"}");
         watch = true;

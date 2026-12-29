@@ -25,6 +25,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/statvfs.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -474,6 +475,43 @@ static void on_ipc_request(const a7_ipc_req_t *req,
         char eid[96];
         a7_json_escape(m.id, eid, sizeof(eid));
         snprintf(resp, resp_sz, "{\"ok\":true,\"id\":\"%s\"}", eid);
+        return;
+    }
+
+    if (strcmp(req->cmd, "sys.storage") == 0) {
+        struct statvfs st_ud, st_disk;
+        unsigned long ud_tot = 0, ud_free = 0, dk_tot = 0, dk_free = 0;
+        if (statvfs("/userdata", &st_ud) == 0) {
+            ud_tot  = (unsigned long)(((uint64_t)st_ud.f_blocks * st_ud.f_frsize) / (1024ULL * 1024ULL));
+            ud_free = (unsigned long)(((uint64_t)st_ud.f_bavail * st_ud.f_frsize) / (1024ULL * 1024ULL));
+        }
+        if (statvfs("/userdisk", &st_disk) == 0) {
+            dk_tot  = (unsigned long)(((uint64_t)st_disk.f_blocks * st_disk.f_frsize) / (1024ULL * 1024ULL));
+            dk_free = (unsigned long)(((uint64_t)st_disk.f_bavail * st_disk.f_frsize) / (1024ULL * 1024ULL));
+        }
+        snprintf(resp, resp_sz,
+                 "{\"ok\":true,\"version\":\"A7-PenOS v2.0.0\","
+                 "\"userdata_total_mb\":%lu,\"userdata_free_mb\":%lu,"
+                 "\"userdisk_total_mb\":%lu,\"userdisk_free_mb\":%lu}",
+                 ud_tot, ud_free, dk_tot, dk_free);
+        return;
+    }
+
+    if (strcmp(req->cmd, "sys.timesync") == 0) {
+        bool launched = false;
+        if (access("/usr/bin/a7-timesync.sh", X_OK) == 0) {
+            pid_t pid = fork();
+            if (pid == 0) {
+                int dn = open("/dev/null", O_RDWR);
+                if (dn >= 0) { (void)dup2(dn, 0); (void)dup2(dn, 1); (void)dup2(dn, 2); if (dn > 2) close(dn); }
+                char *argv[] = { (char *)"/usr/bin/a7-timesync.sh", (char *)"--once", NULL };
+                execv(argv[0], argv);
+                _exit(127);
+            }
+            launched = (pid > 0);
+        }
+        snprintf(resp, resp_sz, "{\"ok\":%s,\"triggered\":%s}",
+                 launched ? "true" : "false", launched ? "true" : "false");
         return;
     }
 

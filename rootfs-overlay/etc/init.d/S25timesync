@@ -1,0 +1,23 @@
+#!/bin/sh
+# S25timesync: background wall-clock synchronization once Wi-Fi acquires an IP.
+
+DAEMON="/usr/bin/a7-timesync.sh"
+
+case "$1" in
+    start)
+        if [ -x "$DAEMON" ]; then
+            "$DAEMON" --daemon </dev/null >/dev/null 2>&1 &
+        fi
+        ;;
+    stop)
+        ;;
+    restart)
+        "$0" start
+        ;;
+    *)
+        echo "Usage: $0 {start|stop|restart}"
+        exit 1
+        ;;
+esac
+
+exit 0

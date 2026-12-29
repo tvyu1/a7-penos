@@ -22,6 +22,7 @@
  */
 #include "a7os/scan_session.h"
 
+#include <dlfcn.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1302,22 +1303,67 @@ static bool png_write_chunk(FILE *fp, const char type[4], const uint8_t *data, u
     return fwrite(crc_be, 1, 4, fp) == 4;
 }
 
+typedef int (*scan_zlib_compress2_fn)(unsigned char *dest, unsigned long *destLen,
+                                      const unsigned char *source, unsigned long sourceLen, int level);
+
+static scan_zlib_compress2_fn load_scan_zlib_compress2(void) {
+    static bool tried = false;
+    static scan_zlib_compress2_fn fn = NULL;
+    if (!tried) {
+        tried = true;
+        void *h = dlopen("libz.so.1", RTLD_LAZY);
+        if (!h) h = dlopen("/usr/lib/libz.so.1", RTLD_LAZY);
+        if (h) fn = (scan_zlib_compress2_fn)dlsym(h, "compress2");
+    }
+    return fn;
+}
+
 bool a7_scan_save_png_y8(const char *path, const uint8_t *y8, uint32_t w, uint32_t h) {
     if (!path || !y8 || w == 0 || h == 0) return false;
 
     size_t row_bytes = (size_t)w + 1u;
     size_t raw_size = row_bytes * (size_t)h;
-    if (raw_size > 16u * 1024u * 1024u) return false;
+    if (raw_size > 24u * 1024u * 1024u) return false;
 
+    /* Prefer runtime libz.so.1 Sub-filter + Deflate (cuts 8.9MB scans to ~1.5MB);
+     * gracefully fall back to zero-dep RFC1950 store blocks if libz is unavailable. */
+    scan_zlib_compress2_fn zcomp = load_scan_zlib_compress2();
+    uint8_t *zbuf = NULL;
+    size_t zp = 0;
+
+    if (zcomp) {
+        uint8_t *raw = (uint8_t *)malloc(raw_size);
+        if (raw) {
+            for (uint32_t y = 0; y < h; y++) {
+                uint8_t *dr = raw + (size_t)y * row_bytes;
+                const uint8_t *sr = y8 + (size_t)y * w;
+                dr[0] = 1u; /* PNG Sub filter */
+                dr[1] = sr[0];
+                for (uint32_t x = 1u; x < w; x++) {
+                    dr[x + 1u] = (uint8_t)(sr[x] - sr[x - 1u]);
+                }
+            }
+            unsigned long zcap = (unsigned long)(raw_size + (raw_size >> 9) + 64u);
+            uint8_t *cbuf = (uint8_t *)malloc((size_t)zcap);
+            if (cbuf && zcomp(cbuf, &zcap, raw, (unsigned long)raw_size, 5) == 0) {
+                zbuf = cbuf;
+                zp = (size_t)zcap;
+            } else {
+                free(cbuf);
+            }
+            free(raw);
+        }
+    }
+
+    if (!zbuf) {
     const size_t max_blk = 65535u;
     size_t num_blks = (raw_size + max_blk - 1u) / max_blk;
     if (num_blks == 0) num_blks = 1;
     size_t zlib_size = 2u + raw_size + num_blks * 5u + 4u;
 
-    uint8_t *zbuf = (uint8_t *)malloc(zlib_size);
+    zbuf = (uint8_t *)malloc(zlib_size);
     if (!zbuf) return false;
 
-    size_t zp = 0;
     zbuf[zp++] = 0x78u;
     zbuf[zp++] = 0x01u;
 
@@ -1373,6 +1419,7 @@ bool a7_scan_save_png_y8(const char *path, const uint8_t *y8, uint32_t w, uint32
     uint32_t adler = (s2 << 16) | s1;
     put_be32(zbuf + zp, adler);
     zp += 4;
+    }
 
     FILE *fp = fopen(path, "wb");
     if (!fp) {

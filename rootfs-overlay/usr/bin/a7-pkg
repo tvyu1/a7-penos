@@ -1,0 +1,141 @@
+#!/bin/sh
+# a7-pkg: Lightweight app package manager for A7-PenOS (.a7pkg = tar.gz with app.json)
+# System built-in apps live in /usr/share/a7os/apps (read-only / protected).
+# Third-party / user-installed apps live in /userdisk/a7os/apps/<id>.
+
+set -e
+
+SYS_DIR="/usr/share/a7os/apps"
+USR_DIR="/userdisk/a7os/apps"
+
+usage() {
+    echo "Usage:"
+    echo "  a7-pkg list                    List installed system & user apps"
+    echo "  a7-pkg install <file.a7pkg>    Install a .a7pkg bundle to $USR_DIR"
+    echo "  a7-pkg remove <app_id>         Uninstall a user app from $USR_DIR"
+    echo "  a7-pkg pack <dir> <out.a7pkg>  Pack an app directory containing app.json"
+}
+
+extract_json_field() {
+    file="$1"
+    key="$2"
+    sed -n "s/.*\"${key}\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$file" | head -n 1
+}
+
+notify_reload() {
+    if [ -x /usr/bin/a7-ctl ]; then
+        /usr/bin/a7-ctl app reload >/dev/null 2>&1 || true
+    fi
+}
+
+cmd_list() {
+    for scope in "system:$SYS_DIR" "user:$USR_DIR"; do
+        tag="${scope%%:*}"
+        dir="${scope#*:}"
+        [ -d "$dir" ] || continue
+        for d in "$dir"/*; do
+            [ -f "$d/app.json" ] || continue
+            id="$(extract_json_field "$d/app.json" id)"
+            name="$(extract_json_field "$d/app.json" name)"
+            ver="$(extract_json_field "$d/app.json" version)"
+            sz="$(du -sh "$d" 2>/dev/null | awk '{print $1}')"
+            printf '%-7s %-20s %-10s %-6s %s\n' "$tag" "${id:-$(basename "$d")}" "${ver:-1.0}" "${sz:-?}" "${name:-$id}"
+        done
+    done
+}
+
+cmd_install() {
+    pkg="$1"
+    if [ -z "$pkg" ] || [ ! -f "$pkg" ]; then
+        echo "a7-pkg: package not found: $pkg" >&2
+        exit 1
+    fi
+    # Guard against path traversal in archive
+    if tar -tzf "$pkg" 2>/dev/null | grep -Eq '(^/|^\.\./|/\.\./|/\.\.$)'; then
+        echo "a7-pkg: unsafe archive path detected" >&2
+        exit 1
+    fi
+    tmp="/tmp/.a7pkg_stage_$$"
+    rm -rf "$tmp"
+    mkdir -p "$tmp"
+    trap 'rm -rf "$tmp"' EXIT
+
+    tar -xzf "$pkg" -C "$tmp"
+    manifest="$(find "$tmp" -maxdepth 2 -name app.json | head -n 1)"
+    if [ -z "$manifest" ]; then
+        echo "a7-pkg: archive missing app.json" >&2
+        exit 1
+    fi
+    app_root="$(dirname "$manifest")"
+    app_id="$(extract_json_field "$manifest" id)"
+    case "$app_id" in
+        ""|*/*|*..*|*" "*)
+            echo "a7-pkg: invalid app id in app.json: '$app_id'" >&2
+            exit 1
+            ;;
+    esac
+
+    mkdir -p "$USR_DIR"
+    dst="$USR_DIR/$app_id"
+    rm -rf "$dst"
+    mkdir -p "$dst"
+    cp -a "$app_root"/. "$dst"/
+
+    exec_path="$(extract_json_field "$dst/app.json" exec)"
+    if [ -n "$exec_path" ] && [ -f "$exec_path" ]; then
+        chmod 0755 "$exec_path"
+    fi
+    # Ensure any binary inside $dst is executable
+    for f in "$dst"/*; do
+        [ -f "$f" ] || continue
+        case "$f" in
+            *.json|*.txt|*.md|*.png|*.jpg|*.conf) ;;
+            *) chmod 0755 "$f" 2>/dev/null || true ;;
+        esac
+    done
+
+    rm -rf "$tmp"
+    trap - EXIT
+    notify_reload
+    echo "Installed $app_id -> $dst"
+}
+
+cmd_remove() {
+    app_id="$1"
+    case "$app_id" in
+        ""|*/*|*..*|*" "*)
+            echo "a7-pkg: invalid app id: '$app_id'" >&2
+            exit 1
+            ;;
+    esac
+    if [ -d "$SYS_DIR/$app_id" ] && [ ! -d "$USR_DIR/$app_id" ]; then
+        echo "a7-pkg: '$app_id' is a protected system app and cannot be removed" >&2
+        exit 1
+    fi
+    if [ ! -d "$USR_DIR/$app_id" ]; then
+        echo "a7-pkg: user app not found: $app_id" >&2
+        exit 1
+    fi
+    rm -rf "$USR_DIR/$app_id"
+    notify_reload
+    echo "Removed $app_id"
+}
+
+cmd_pack() {
+    src_dir="$1"
+    out_pkg="$2"
+    if [ -z "$src_dir" ] || [ -z "$out_pkg" ] || [ ! -f "$src_dir/app.json" ]; then
+        echo "a7-pkg: pack requires <dir-with-app.json> <out.a7pkg>" >&2
+        exit 1
+    fi
+    tar -czf "$out_pkg" -C "$src_dir" .
+    echo "Packed $out_pkg ($(du -sh "$out_pkg" | awk '{print $1}'))"
+}
+
+case "${1:-}" in
+    list)    cmd_list ;;
+    install) cmd_install "${2:-}" ;;
+    remove)  cmd_remove "${2:-}" ;;
+    pack)    cmd_pack "${2:-}" "${3:-}" ;;
+    *)       usage; exit 1 ;;
+esac

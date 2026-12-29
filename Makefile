@@ -136,7 +136,7 @@ strip: all
 
 test:
 	@mkdir -p $(HOST_DIR)
-	$(HOST_CC) $(CFLAGS_COMMON) -g -O1 -D_GNU_SOURCE $(TEST_SRCS) -o $(HOST_DIR)/test_core -lm
+	$(HOST_CC) $(CFLAGS_COMMON) -g -O1 -D_GNU_SOURCE $(TEST_SRCS) -o $(HOST_DIR)/test_core -lm -ldl
 	$(HOST_DIR)/test_core
 
 clean:
