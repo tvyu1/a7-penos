@@ -28,6 +28,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
 #include <arm_neon.h>
 #define A7_USE_NEON 1
@@ -1323,10 +1324,12 @@ static scan_zlib_compress2_fn load_scan_zlib_compress2(void) {
 
 bool a7_scan_save_png_y8(const char *path, const uint8_t *y8, uint32_t w, uint32_t h) {
     if (!path || !y8 || w == 0 || h == 0) return false;
+    if (w > 8192u || h > 8192u) return false;
 
+    uint64_t raw_size_u64 = ((uint64_t)w + 1ULL) * (uint64_t)h;
+    if (raw_size_u64 > 24ULL * 1024ULL * 1024ULL) return false;
     size_t row_bytes = (size_t)w + 1u;
-    size_t raw_size = row_bytes * (size_t)h;
-    if (raw_size > 24u * 1024u * 1024u) return false;
+    size_t raw_size = (size_t)raw_size_u64;
 
     /* Prefer runtime libz.so.1 Sub-filter + Deflate (cuts 8.9MB scans to ~1.5MB);
      * gracefully fall back to zero-dep RFC1950 store blocks if libz is unavailable. */
@@ -1424,7 +1427,14 @@ bool a7_scan_save_png_y8(const char *path, const uint8_t *y8, uint32_t w, uint32
     zp += 4;
     }
 
-    FILE *fp = fopen(path, "wb");
+    char tmp_path[512];
+    int tn = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path);
+    if (tn <= 0 || (size_t)tn >= sizeof(tmp_path)) {
+        free(zbuf);
+        return false;
+    }
+
+    FILE *fp = fopen(tmp_path, "wb");
     if (!fp) {
         free(zbuf);
         return false;
@@ -1444,19 +1454,47 @@ bool a7_scan_save_png_y8(const char *path, const uint8_t *y8, uint32_t w, uint32
               png_write_chunk(fp, "IHDR", ihdr, 13u) &&
               png_write_chunk(fp, "IDAT", zbuf, (uint32_t)zp) &&
               png_write_chunk(fp, "IEND", NULL, 0u);
+    if (ok && fflush(fp) != 0) ok = false;
+    if (ok) (void)fsync(fileno(fp));
     if (fclose(fp) != 0) ok = false;
     free(zbuf);
-    return ok;
+    if (!ok) {
+        (void)unlink(tmp_path);
+        return false;
+    }
+    if (rename(tmp_path, path) != 0) {
+        (void)unlink(tmp_path);
+        return false;
+    }
+    return true;
 }
 
 bool a7_scan_save_pgm_y8(const char *path, const uint8_t *y8, uint32_t w, uint32_t h) {
     if (!path || !y8 || w == 0 || h == 0) return false;
-    FILE *fp = fopen(path, "wb");
+    if (w > 8192u || h > 8192u) return false;
+    uint64_t sz_u64 = (uint64_t)w * (uint64_t)h;
+    if (sz_u64 > 24ULL * 1024ULL * 1024ULL) return false;
+
+    char tmp_path[512];
+    int tn = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path);
+    if (tn <= 0 || (size_t)tn >= sizeof(tmp_path)) return false;
+
+    FILE *fp = fopen(tmp_path, "wb");
     if (!fp) return false;
     bool ok = (fprintf(fp, "P5\n%u %u\n255\n", w, h) > 0) &&
-              (fwrite(y8, 1, (size_t)w * (size_t)h, fp) == (size_t)w * (size_t)h);
+              (fwrite(y8, 1, (size_t)sz_u64, fp) == (size_t)sz_u64);
+    if (ok && fflush(fp) != 0) ok = false;
+    if (ok) (void)fsync(fileno(fp));
     if (fclose(fp) != 0) ok = false;
-    return ok;
+    if (!ok) {
+        (void)unlink(tmp_path);
+        return false;
+    }
+    if (rename(tmp_path, path) != 0) {
+        (void)unlink(tmp_path);
+        return false;
+    }
+    return true;
 }
 
 void a7_scan_gray_to_rgb565_fit(const uint8_t *y8,

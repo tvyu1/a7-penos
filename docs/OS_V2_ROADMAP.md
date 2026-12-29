@@ -99,3 +99,8 @@
 - [x] `src/sys_wifi.c`：`handle_scan()` 栈数组 `aps[A7_WIFI_MAX_APS]` 堆化（消除 3.7 KiB 栈帧）；`handle_connect()` 仅在连接成功后调用 `save_config`（失败时自动 `remove_network`），避免错误密码污染配置与多余 Flash 擦写
 - [x] `src/hal_display.c`：收紧 `drmModePageFlip` `EBUSY` 重试条件为 `rc == -EBUSY || (rc == -1 && errno == EBUSY)`，避免受陈旧 `errno` 干扰
 - [x] `src/ui/ui_settings.c` 与 `a7-watchdog.sh` 补齐 v2.1 全部语音/OCR 临时文件清理列表；`apps/a7_study/app.json` 补齐 `api_version` 与 `author` 字段对齐其余 7 款应用
+
+### Phase 15：扫描数学递归栈消减、PNG/PGM 原子落盘与 32 位溢出防护
+- [x] `src/scan_math.c`：`convert_math_span_to_latex`、`a7_scan_math_to_latex` 与 `a7_scan_format_line` 改为堆分配临时缓冲，消除 16 层递归下最高 ~18 KiB 栈放大
+- [x] `src/scan_stitch.c`：`a7_scan_save_png_y8()` 与 `a7_scan_save_pgm_y8()` 补齐 `uint64_t` 乘法防 32 位溢出校验、维度上限（`<=8192`）与 `.tmp` + `fsync` + `rename` 原子落盘
+- [x] `tests/test_core.c`：补充 PNG/PGM 溢出拦截、PNG 签名/IHDR 校验与十行重叠行合并去重用例

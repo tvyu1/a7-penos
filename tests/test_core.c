@@ -1701,6 +1701,36 @@ static void test_v7_ipc_storage_and_parsers(void) {
     assert(a7_srs_load(srs_tmp, d) && d->count == 1 && strcmp(d->cards[0].word, "beta") == 0);
     (void)remove(srs_tmp);
     free(d);
+
+    /* 7. PNG/PGM 32-bit overflow guard & atomic PNG signature/IHDR verification */
+    uint8_t tiny_px[4] = { 10, 80, 160, 240 };
+    assert(!a7_scan_save_png_y8("/tmp/a7_ut_ovf.png", tiny_px, 65535u, 65537u));
+    assert(!a7_scan_save_pgm_y8("/tmp/a7_ut_ovf.pgm", tiny_px, 65535u, 65537u));
+    const char *ok_png = "/tmp/a7_ut_ok_v7.png";
+    assert(a7_scan_save_png_y8(ok_png, tiny_px, 2u, 2u));
+    FILE *pf = fopen(ok_png, "rb");
+    assert(pf != NULL);
+    uint8_t phdr[24] = {0};
+    assert(fread(phdr, 1, sizeof(phdr), pf) == sizeof(phdr));
+    fclose(pf);
+    const uint8_t sig[8] = { 137, 80, 78, 71, 13, 10, 26, 10 };
+    assert(memcmp(phdr, sig, 8) == 0 && memcmp(phdr + 12, "IHDR", 4) == 0);
+    assert(phdr[19] == 2u && phdr[23] == 2u);
+    (void)remove(ok_png);
+
+    /* 8. Ten-line overlap deduplication keeps fuller overlapping line */
+    a7_doc_line_t doc_lines[8];
+    a7_doc_line_t inc_lines[4];
+    memset(doc_lines, 0, sizeof(doc_lines));
+    memset(inc_lines, 0, sizeof(inc_lines));
+    snprintf(doc_lines[0].text, sizeof(doc_lines[0].text), "First line of text");
+    snprintf(doc_lines[1].text, sizeof(doc_lines[1].text), "Second line ok");
+    snprintf(inc_lines[0].text, sizeof(inc_lines[0].text), "Second line okay!");
+    snprintf(inc_lines[1].text, sizeof(inc_lines[1].text), "Third line appended");
+    size_t merged = a7_scan_tenline_merge_lines(doc_lines, 2, 8, inc_lines, 2);
+    assert(merged == 3);
+    assert(strcmp(doc_lines[1].text, "Second line okay!") == 0);
+    assert(strcmp(doc_lines[2].text, "Third line appended") == 0);
 }
 
 int main(void) {

@@ -409,9 +409,13 @@ static void convert_math_span_to_latex(const char *span, size_t span_len, strbuf
         sb_putn(out, span, span_len);
         return;
     }
-    /* First copy span into a small local buffer for easy lookahead */
-    char tmp[1024];
-    if (span_len >= sizeof(tmp)) span_len = sizeof(tmp) - 1;
+    /* Heap-allocate copy so 16-level recursion consumes ~1 KiB instead of ~18 KiB stack */
+    if (span_len > 4095u) span_len = 4095u;
+    char *tmp = (char *)malloc(span_len + 1u);
+    if (!tmp) {
+        sb_putn(out, span, span_len);
+        return;
+    }
     memcpy(tmp, span, span_len);
     tmp[span_len] = '\0';
 
@@ -606,6 +610,7 @@ static void convert_math_span_to_latex(const char *span, size_t span_len, strbuf
     while (out->len > 0 && out->buf[out->len - 1] == ' ') {
         out->buf[--out->len] = '\0';
     }
+    free(tmp);
 }
 
 bool a7_scan_math_to_latex(const char *src, char *dst, size_t dst_sz, bool wrap_delimiters) {
@@ -613,8 +618,10 @@ bool a7_scan_math_to_latex(const char *src, char *dst, size_t dst_sz, bool wrap_
     dst[0] = '\0';
     if (!src || src[0] == '\0') return false;
 
-    char norm[2048];
-    a7_scan_math_normalize(src, norm, sizeof(norm));
+    size_t norm_sz = 2048u;
+    char *norm = (char *)malloc(norm_sz);
+    if (!norm) return false;
+    a7_scan_math_normalize(src, norm, norm_sz);
 
     /* Check if string contains CJK characters (mixed Chinese question + math formula) */
     bool has_cjk = false;
@@ -635,11 +642,13 @@ bool a7_scan_math_to_latex(const char *src, char *dst, size_t dst_sz, bool wrap_
     if (!has_cjk) {
         if (!a7_scan_text_has_math(norm)) {
             sb_puts(&sb, norm);
+            free(norm);
             return true;
         }
         if (wrap_delimiters) sb_putc(&sb, '$');
         convert_math_span_to_latex(norm, strlen(norm), &sb, 0);
         if (wrap_delimiters) sb_putc(&sb, '$');
+        free(norm);
         return true;
     }
 
@@ -697,6 +706,7 @@ bool a7_scan_math_to_latex(const char *src, char *dst, size_t dst_sz, bool wrap_
         sb_putn(&sb, t1, (size_t)(seg_end - t1));
     }
 
+    free(norm);
     return true;
 }
 
@@ -724,8 +734,10 @@ bool a7_scan_format_line(const char *raw_text,
     }
 
     /* LATEX or MARKDOWN */
-    char latex[2048];
-    if (!a7_scan_math_to_latex(raw_text, latex, sizeof(latex), true)) {
+    size_t latex_sz = 2048u;
+    char *latex = (char *)malloc(latex_sz);
+    if (!latex || !a7_scan_math_to_latex(raw_text, latex, latex_sz, true)) {
+        free(latex);
         snprintf(out_text, out_sz, "%s", raw_text);
         return true;
     }
@@ -740,6 +752,7 @@ bool a7_scan_format_line(const char *raw_text,
     } else {
         snprintf(out_text, out_sz, "%s", latex);
     }
+    free(latex);
     return true;
 }
 
