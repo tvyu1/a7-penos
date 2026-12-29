@@ -86,3 +86,10 @@
 - [x] 更新 `scripts/gen_fonts.py` 引入 `DejaVuSans.ttf` fallback 补充 v2.1 新增 UI 汉字、27 个 IPA 音标与数学符号，排除 `dict_local.c` 大词表以控 `a7-shell` 体积（`font_cn_14/18`: 1933 字 / 449.1 KiB <= 500 KB；`font_cn_full_18`: 6978 字含全量词典生僻字与完整 IPA）并重生成全部字库
 - [x] 重跑全量 8 款第一方 App + 锁屏 + IME 无头 `640×172` PNG 目检（28 张截图），修复 `a7-recorder` 实心圆点录音图标与空态 14px 提示、`a7-notes` / `a7-study` 空态提示排版、`a7-vocab` 列表滚动条遮挡 `已收`、`ui_settings.c` 行右边距与 `v2.1.0` 版本号并复检全绿
 - [x] 全量通过 `make test && make asan-test && bash scripts/stage2/build_rootfs_b.sh` 产出最终 8 应用 `rootfs_b.ext4`（39 MiB staging / 527 条目，65 ELF / 200 `DT_NEEDED` 0 缺失，`e2fsck -fn` 0 错误）并更新全部文档
+
+### Phase 13：全仓零警告、大栈帧消减、解析器与守护脚本深度加固
+- [x] 堆化 `asr_youdao_ws.c`、`hal_ai.c`、`hal_ocr.c`、`hal_asr.c`、`notes_store.c`、`tools/a7_doctor.c`、`apps/a7_study`、`apps/a7_recorder`、`apps/demo_scan_voice` 大栈帧，并复用 `sys_hw_snapshot` 4 KiB 缓冲；清零全仓最后一个 `-Wcomment` 编译警告（`src/sys_hw.c:619`）与所有 `-Wformat-truncation` 警告
+- [x] `scripts/stage2/build_rootfs_b.sh` 排除 `*-gdb.py` 冗余调试脚本（526 条目）并将构建日志与 `main.c` / `a7_doctor.c` 版本号统一对齐至 `v2.1.0`
+- [x] 加固 `sys_ipc_parse.c`（`\uXXXX`/代理对、`ERANGE` 截断、尾部垃圾拒绝、布尔/null 分隔符、嵌套跳过限深）、`notes_store.c`（`fsync`、`UINT64_MAX` 饱和、原子序号、UTF-8 截断保护）、`srs_sm2.c`（`fread` 完整性与 `NaN` 钳制）、`ai_parse.c`（`temperature`/`max_tokens` 校验）、`ocr_parse.c`/`asr_parse.c`（防转义键误匹配）
+- [x] 加固 `S90a7-shell` / `a7-watchdog.sh`（PID 数值校验防误杀、`a7-shell`/`dropbear` 精确进程匹配）与 `a7-pkg`（`^\.\.$`、`-type f`、禁止 `..` 与自包含打包、单行 JSON 提取）
+- [x] 新增 `test_v6_security_and_edge_cases()` 与 `test_v7_ipc_storage_and_parsers()` 覆盖全部边界用例与 ASan/UBSan 泄漏校验

@@ -70,6 +70,10 @@ static bool extract_json_string_by_key(const char *json, const char *key,
 
     const char *p = json;
     while ((p = strstr(p, pat)) != NULL) {
+        if (p > json && *(p - 1) == '\\') {
+            p += (size_t)pn;
+            continue;
+        }
         p += (size_t)pn;
         while (*p && is_ws(*p)) p++;
         if (*p != ':') {

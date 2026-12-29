@@ -487,7 +487,7 @@ static void on_ipc_request(const a7_ipc_req_t *req,
 
     if (strcmp(req->cmd, "sys.version") == 0) {
         snprintf(resp, resp_sz,
-                 "{\"ok\":true,\"name\":\"A7-PenOS\",\"version\":\"2.0.0\","
+                 "{\"ok\":true,\"name\":\"A7-PenOS\",\"version\":\"2.1.0\","
                  "\"build_date\":\"%s\",\"arch\":\"armv7-a-neon\"}",
                  __DATE__);
         return;
@@ -505,7 +505,7 @@ static void on_ipc_request(const a7_ipc_req_t *req,
             dk_free = (unsigned long)(((uint64_t)st_disk.f_bavail * st_disk.f_frsize) / (1024ULL * 1024ULL));
         }
         snprintf(resp, resp_sz,
-                 "{\"ok\":true,\"version\":\"A7-PenOS v2.0.0\","
+                 "{\"ok\":true,\"version\":\"A7-PenOS v2.1.0\","
                  "\"userdata_total_mb\":%lu,\"userdata_free_mb\":%lu,"
                  "\"userdisk_total_mb\":%lu,\"userdisk_free_mb\":%lu}",
                  ud_tot, ud_free, dk_tot, dk_free);

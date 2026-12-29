@@ -597,11 +597,13 @@ void sys_hw_snapshot(a7_hw_state_t *out) {
 
     memset(out, 0, sizeof(*out));
 
+    /* Reuse a single 4 KiB scratch buffer sequentially to halve stack usage */
+    char scratch[4096];
+
     /* CPU usage percentage */
-    char stat_buf[2048];
-    if (read_file_text("/proc/stat", stat_buf, sizeof(stat_buf)) > 0) {
+    if (read_file_text("/proc/stat", scratch, sizeof(scratch)) > 0) {
         a7_cpu_sample_t cur;
-        if (a7_parse_proc_stat(stat_buf, &cur)) {
+        if (a7_parse_proc_stat(scratch, &cur)) {
             if (g_has_prev_cpu) {
                 out->cpu_pct = a7_calc_cpu_percent(g_prev_cpu, cur);
             }
@@ -616,7 +618,7 @@ void sys_hw_snapshot(a7_hw_state_t *out) {
         out->cpu_freq_mhz = freq_khz / 1000;
     }
 
-    /* RKNPU utilization, frequency & power state (/proc/rknpu/*) */
+    /* RKNPU utilization, frequency & power state (/proc/rknpu/load,freq,power) */
     out->npu_pct = -1;
     out->npu_freq_mhz = 0;
     out->npu_on = false;
@@ -642,15 +644,13 @@ void sys_hw_snapshot(a7_hw_state_t *out) {
     }
 
     /* Memory */
-    char mem_buf[4096];
-    if (read_file_text("/proc/meminfo", mem_buf, sizeof(mem_buf)) > 0) {
-        (void)a7_parse_meminfo(mem_buf, &out->mem);
+    if (read_file_text("/proc/meminfo", scratch, sizeof(scratch)) > 0) {
+        (void)a7_parse_meminfo(scratch, &out->mem);
     }
 
     /* Battery & USB online */
-    char bat_buf[2048];
-    if (read_file_text(A7_BAT_UEVENT_PATH, bat_buf, sizeof(bat_buf)) > 0) {
-        (void)a7_parse_battery_uevent(bat_buf, &out->bat);
+    if (read_file_text(A7_BAT_UEVENT_PATH, scratch, sizeof(scratch)) > 0) {
+        (void)a7_parse_battery_uevent(scratch, &out->bat);
     }
     int usb_on = 0;
     if (read_file_int(A7_USB_ONLINE_PATH, &usb_on)) {

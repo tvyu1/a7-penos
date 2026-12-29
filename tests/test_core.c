@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include "hal_rotate.h"
 #include "hal_gesture.h"
@@ -1563,6 +1564,145 @@ static void test_v6_security_and_edge_cases(void) {
     (void)a7_files_delete(src_tmp);
 }
 
+static void test_v7_ipc_storage_and_parsers(void) {
+    /* 1. IPC JSON parser hardening: \uXXXX, surrogates, trailing garbage, nested skip, ERANGE */
+    a7_ipc_req_t req;
+    assert(a7_ipc_parse_request("{\"cmd\":\"ui.toast\",\"text\":\"\\u4e2d\\u6587\\uD83D\\uDE00\"}", &req));
+    assert(strcmp(req.cmd, "ui.toast") == 0);
+    assert(strcmp(req.text, "\xE4\xB8\xAD\xE6\x96\x87\xF0\x9F\x98\x80") == 0);
+
+    assert(!a7_ipc_parse_request("{\"cmd\":\"ping\"}junk", &req));
+    assert(!a7_ipc_parse_request("{\"cmd\":\"ui.shade\",\"open\":trueish}", &req));
+    assert(!a7_ipc_parse_request("{\"cmd\":\"ping\",\"x\":nullify}", &req));
+    assert(a7_ipc_parse_request("{\"cmd\":\"ping\",\"meta\":{\"a\":[1,true,false,null],\"b\":\"ok\"}} \n", &req));
+    assert(strcmp(req.cmd, "ping") == 0);
+
+    assert(a7_ipc_parse_request("{\"cmd\":\"led.set\",\"val\":999999999999999999999}", &req));
+    assert(req.has_val && req.val == 2147483647);
+    assert(a7_ipc_parse_request("{\"cmd\":\"led.set\",\"val\":-999999999999999999999}", &req));
+    assert(req.has_val && req.val == (-2147483647 - 1));
+
+    assert(!a7_ipc_parse_request(
+        "{\"cmd\":\"ping\",\"x\":[[[[[[[[[[[[[[1]]]]]]]]]]]]]]}", &req));
+
+    /* 2. AI config validation rejects NaN/out-of-range temperature & max_tokens */
+    a7_ai_config_t acfg;
+    assert(a7_ai_config_parse(
+        "temperature = nan\nmax_tokens = 0\n", &acfg));
+    assert(acfg.temperature > 0.29f && acfg.temperature < 0.31f);
+    assert(acfg.max_tokens == 1024);
+    assert(a7_ai_config_parse(
+        "temperature = 99\nmax_tokens = 999999\n", &acfg));
+    assert(acfg.temperature > 0.29f && acfg.temperature < 0.31f);
+    assert(acfg.max_tokens == 1024);
+    assert(a7_ai_config_parse(
+        "temperature = 0.7\nmax_tokens = 2048\n", &acfg));
+    assert(acfg.temperature > 0.69f && acfg.temperature < 0.71f);
+    assert(acfg.max_tokens == 2048);
+
+    /* 3. SSE parser fed byte-by-byte with CRLF, comments, reasoning, UTF-8 & usage */
+    const char *sse_stream =
+        ": keepalive\r\n"
+        "data: {\"model\":\"qwen-test\",\"choices\":[{\"delta\":{\"reasoning_content\":\"\xE6\x80\x9D\xE8\x80\x83\"}}]}\r\n"
+        "\r\n"
+        "data: {\"choices\":[{\"delta\":{\"content\":\"\xE4\xBD\xA0\xE5\xA5\xBD\"}}]}\r\n"
+        "data: {\"choices\":[{\"delta\":{\"content\":\"!\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2,\"total_tokens\":5}}\r\n"
+        "data: [DONE]\r\n";
+    a7_ai_sse_t *sse = a7_ai_sse_create(NULL, NULL);
+    assert(sse != NULL);
+    size_t slen = strlen(sse_stream);
+    for (size_t i = 0; i < slen; i++) {
+        assert(a7_ai_sse_feed(sse, sse_stream + i, 1));
+    }
+    a7_ai_result_t ares;
+    memset(&ares, 0, sizeof(ares));
+    assert(a7_ai_sse_finish(sse, &ares));
+    assert(ares.content && strcmp(ares.content, "\xE4\xBD\xA0\xE5\xA5\xBD!") == 0);
+    assert(ares.reasoning_content && strcmp(ares.reasoning_content, "\xE6\x80\x9D\xE8\x80\x83") == 0);
+    assert(strcmp(ares.model_used, "qwen-test") == 0);
+    assert(ares.total_tokens == 5);
+    a7_ai_result_free(&ares);
+    a7_ai_sse_destroy(sse);
+
+    /* Non-SSE JSON error fallback */
+    const char *err_body = "{\"error\":{\"code\":\"rate_limit\",\"message\":\"slow down\"}}";
+    sse = a7_ai_sse_create(NULL, NULL);
+    assert(sse != NULL);
+    assert(a7_ai_sse_feed(sse, err_body, strlen(err_body)));
+    memset(&ares, 0, sizeof(ares));
+    assert(!a7_ai_sse_finish(sse, &ares));
+    assert(strstr(ares.error, "rate_limit") != NULL);
+    a7_ai_result_free(&ares);
+    a7_ai_sse_destroy(sse);
+
+    /* 4. OCR/ASR escaped key inside string literal must not spoof extracted fields */
+    char parsed_txt[128] = {0}, parsed_err[128] = {0};
+    assert(a7_ocr_parse_json_response(
+        "{\"debug\":\"see \\\"text\\\": \\\"WRONG\\\"\",\"text\":\"RIGHT\"}",
+        parsed_txt, sizeof(parsed_txt), parsed_err, sizeof(parsed_err)));
+    assert(strcmp(parsed_txt, "RIGHT") == 0);
+
+    bool is_final = false, is_end = false;
+    int end_code = -1;
+    assert(a7_asr_parse_youdao_ws_msg(
+        "{\"action\":\"end\",\"msg\":\"bad \\\"code\\\": 999\",\"code\":0}",
+        parsed_txt, sizeof(parsed_txt), &is_final, &is_end, &end_code,
+        parsed_err, sizeof(parsed_err)));
+    assert(is_end && end_code == 0);
+
+    /* 5. Notes JSON hardening: saturation, bool delimiter, invalid IDs, round-trip */
+    const char *ndir = "/tmp/a7_ut_notes_v7";
+    a7_note_t *n = (a7_note_t *)calloc(1, sizeof(*n));
+    assert(n != NULL);
+    snprintf(n->id, sizeof(n->id), "../evil");
+    assert(!a7_notes_save(ndir, n));
+    snprintf(n->id, sizeof(n->id), "a/b");
+    assert(!a7_notes_save(ndir, n));
+    snprintf(n->id, sizeof(n->id), ".hidden");
+    assert(!a7_notes_save(ndir, n));
+    snprintf(n->id, sizeof(n->id), "bad..id");
+    assert(!a7_notes_save(ndir, n));
+
+    const char *edge_note_path = "/tmp/a7_ut_notes_v7/edge_v7.json";
+    memset(n, 0, sizeof(*n));
+    snprintf(n->id, sizeof(n->id), "edge_v7");
+    snprintf(n->front, sizeof(n->front), "Q: \"hello\\nworld\"");
+    assert(a7_notes_save(ndir, n));
+
+    FILE *nf = fopen(edge_note_path, "wb");
+    assert(nf != NULL);
+    fputs("{\"id\":\"edge_v7\",\"tag\":\"\xE9\x94\x99\xE9\xA2\x98\",\"front\":\"ok\","
+          "\"created_ms\":99999999999999999999999999,\"mastered\":trueish}", nf);
+    fclose(nf);
+    assert(a7_notes_load(ndir, "edge_v7", n));
+    assert(n->created_ms == UINT64_MAX);
+    assert(!n->mastered); /* "trueish" must not parse as true */
+    assert(a7_notes_set_mastered(ndir, "edge_v7", true));
+    assert(a7_notes_load(ndir, "edge_v7", n) && n->mastered);
+    assert(a7_notes_list(ndir, "\xE9\x94\x99\xE9\xA2\x98", n, 1) == 1);
+    assert(a7_notes_delete(ndir, "edge_v7"));
+    (void)rmdir(ndir);
+    free(n);
+
+    /* 6. SRS delimiter rejection & clean round-trip */
+    const char *srs_tmp = "/tmp/a7_ut_srs_v7.json";
+    FILE *sf = fopen(srs_tmp, "wb");
+    assert(sf != NULL);
+    fputs("{\"cards\":[{\"word\":\"alpha\",\"ease\":2.5,\"extra\":trueish}]}", sf);
+    fclose(sf);
+    a7_srs_deck_t *d = (a7_srs_deck_t *)calloc(1, sizeof(*d));
+    assert(d != NULL);
+    assert(!a7_srs_load(srs_tmp, d));
+    (void)remove(srs_tmp);
+    a7_srs_card_t *c = a7_srs_find_or_add(d, "beta", 50);
+    assert(c != NULL);
+    a7_srs_review(d, c, A7_SRS_EASY, 50);
+    assert(a7_srs_save(srs_tmp, d));
+    assert(a7_srs_load(srs_tmp, d) && d->count == 1 && strcmp(d->cards[0].word, "beta") == 0);
+    (void)remove(srs_tmp);
+    free(d);
+}
+
 int main(void) {
     test_hal_rotate_corners_and_pitch();
     test_proc_stat_and_cpu_percent();
@@ -1583,6 +1723,7 @@ int main(void) {
     test_v4_os_v2_calc_notes_dict_and_png();
     test_v5_srs_sm2_and_v21_prefs();
     test_v6_security_and_edge_cases();
+    test_v7_ipc_storage_and_parsers();
     printf("ALL CORE UNIT TESTS PASSED\n");
     return 0;
 }

@@ -180,9 +180,17 @@ bool a7_ai_config_parse(const char *text, a7_ai_config_t *out) {
                 } else if (strcmp(k, "extra_header") == 0) {
                     snprintf(out->extra_header, sizeof(out->extra_header), "%s", v);
                 } else if (strcmp(k, "temperature") == 0) {
-                    out->temperature = strtof(v, NULL);
+                    char *endp = NULL;
+                    float t = strtof(v, &endp);
+                    if (endp && endp != v && isfinite(t) && t >= 0.0f && t <= 2.0f) {
+                        out->temperature = t;
+                    }
                 } else if (strcmp(k, "max_tokens") == 0) {
-                    out->max_tokens = (int)strtol(v, NULL, 10);
+                    char *endp = NULL;
+                    long mt = strtol(v, &endp, 10);
+                    if (endp && endp != v && mt >= 1L && mt <= 65536L) {
+                        out->max_tokens = (int)mt;
+                    }
                 } else if (strcmp(k, "timeout_sec") == 0) {
                     int t = (int)strtol(v, NULL, 10);
                     if (t >= 5 && t <= 300) out->timeout_sec = t;

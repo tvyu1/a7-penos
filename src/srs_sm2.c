@@ -334,6 +334,10 @@ static const char *json_parse_float(const char *p, float *out_val) {
     return p;
 }
 
+static inline bool srs_is_delim(char c) {
+    return c == '\0' || srs_is_ws(c) || c == ',' || c == '}' || c == ']';
+}
+
 static const char *json_skip_value(const char *p, int depth) {
     if (!p || depth > SRS_JSON_MAX_DEPTH) return NULL;
     p = json_skip_ws(p);
@@ -378,9 +382,9 @@ static const char *json_skip_value(const char *p, int depth) {
             return NULL;
         }
     }
-    if (strncmp(p, "true", 4u) == 0)  return p + 4;
-    if (strncmp(p, "false", 5u) == 0) return p + 5;
-    if (strncmp(p, "null", 4u) == 0)  return p + 4;
+    if (strncmp(p, "true", 4u) == 0 && srs_is_delim(p[4]))   return p + 4;
+    if (strncmp(p, "false", 5u) == 0 && srs_is_delim(p[5]))  return p + 5;
+    if (strncmp(p, "null", 4u) == 0 && srs_is_delim(p[4]))   return p + 4;
     if (*p == '-' || srs_is_digit(*p)) {
         return json_parse_float(p, NULL);
     }
@@ -443,7 +447,7 @@ static const char *json_parse_card(const char *p, a7_srs_card_t *card, bool *out
             continue;
         }
         if (*p == '}') {
-            if (card->ease < SRS_MIN_EASE) card->ease = SRS_MIN_EASE;
+            if (!(card->ease >= SRS_MIN_EASE)) card->ease = (card->ease < SRS_MIN_EASE) ? SRS_MIN_EASE : SRS_DEFAULT_EASE;
             if (card->ease > SRS_MAX_EASE) card->ease = SRS_MAX_EASE;
             if (card->interval_days < 0) card->interval_days = 0;
             if (card->reps < 0) card->reps = 0;
@@ -499,6 +503,10 @@ bool a7_srs_load(const char *path, a7_srs_deck_t *deck) {
     }
     size_t nread = fread(buf, 1u, (size_t)fsz, fp);
     fclose(fp);
+    if (nread != (size_t)fsz) {
+        free(buf);
+        return false;
+    }
     buf[nread] = '\0';
 
     const char *p = json_skip_ws(buf);

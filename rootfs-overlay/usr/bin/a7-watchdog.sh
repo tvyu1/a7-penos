@@ -47,7 +47,7 @@ while [ -f "$PID_FILE" ]; do
 
     # 2. Lifeline #2: keep dropbear SSH alive unless explicitly stopped
     if [ ! -f /tmp/dropbear.stop ]; then
-        if ! ps | grep -q "[ /]dropbear"; then
+        if ! ps | grep -Eq '[ /]dropbear([[:space:]]|$)'; then
             glog "dropbear missing -> restarting S30dropbear"
             /etc/init.d/S30dropbear start >/dev/null 2>&1 || true
         fi
@@ -58,6 +58,9 @@ while [ -f "$PID_FILE" ]; do
         # Reap any stray/orphan duplicate a7-shell instances not matching active PID
         if [ -f /var/run/a7-shell.pid ]; then
             active_sh=$(cat /var/run/a7-shell.pid 2>/dev/null || true)
+            case "$active_sh" in
+                ''|*[!0-9]*|0|1) active_sh="" ;;
+            esac
             if [ -n "$active_sh" ] && kill -0 "$active_sh" 2>/dev/null; then
                 for p in $(ps | awk '/[ \/]a7-shell($| )/ {print $1}'); do
                     if [ "$p" != "$active_sh" ]; then
@@ -71,13 +74,16 @@ while [ -f "$PID_FILE" ]; do
         app_alive=0
         if [ -f "$APP_PID_FILE" ]; then
             apid=$(cat "$APP_PID_FILE" 2>/dev/null || true)
+            case "$apid" in
+                ''|*[!0-9]*|0|1) apid="" ;;
+            esac
             if [ -n "$apid" ] && kill -0 "$apid" 2>/dev/null; then
                 app_alive=1
             fi
         fi
 
         if [ "$app_alive" -eq 0 ]; then
-            if ! ps | grep -q "[ /]a7-shell"; then
+            if ! ps | grep -Eq '[ /]a7-shell([[:space:]]|$)'; then
                 glog "a7-shell not running -> starting S90a7-shell"
                 /etc/init.d/S90a7-shell start >/dev/null 2>&1 || true
                 shell_hang_cnt=0

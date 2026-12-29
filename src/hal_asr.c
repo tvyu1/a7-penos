@@ -236,7 +236,13 @@ bool a7_asr_recognize_wav(const a7_asr_config_t *cfg,
     }
 
     uint64_t t0 = asr_now_ms();
-    char resp[4096];
+    size_t resp_sz = 4096u;
+    char *resp = (char *)malloc(resp_sz);
+    if (!resp) {
+        snprintf(out->error, sizeof(out->error), "内存不足");
+        return false;
+    }
+    resp[0] = '\0';
     int exit_code = -1;
 
     if (local.provider == A7_ASR_PROVIDER_HOOK) {
@@ -244,17 +250,20 @@ bool a7_asr_recognize_wav(const a7_asr_config_t *cfg,
             out->unconfigured = true;
             snprintf(out->error, sizeof(out->error),
                      "Hook 脚本不存在或不可执行: %.96s", local.hook_cmd);
+            free(resp);
             return false;
         }
         char *argv[] = { local.hook_cmd, (char *)wav_path, NULL };
-        bool ok = run_cmd_capture(argv, resp, sizeof(resp), &exit_code);
+        bool ok = run_cmd_capture(argv, resp, resp_sz, &exit_code);
         out->elapsed_ms = (uint32_t)(asr_now_ms() - t0);
         if (!ok) {
             snprintf(out->error, sizeof(out->error), "Hook 执行失败 (rc=%d)", exit_code);
+            free(resp);
             return false;
         }
         a7_asr_clean_text(resp);
         snprintf(out->text, sizeof(out->text), "%.*s", (int)(sizeof(out->text) - 1u), resp);
+        free(resp);
         out->ok = out->text[0] != '\0';
         if (!out->ok) {
             snprintf(out->error, sizeof(out->error), "Hook 未返回识别文字");
@@ -267,31 +276,37 @@ bool a7_asr_recognize_wav(const a7_asr_config_t *cfg,
         out->unconfigured = true;
         snprintf(out->error, sizeof(out->error),
                  "未配置 API Key，已保存录音；可回放或配置 /userdata/a7os/asr.conf");
+        free(resp);
         return false;
     }
 
     if (access("/usr/bin/curl", X_OK) != 0) {
         snprintf(out->error, sizeof(out->error), "缺少 /usr/bin/curl");
+        free(resp);
         return false;
     }
 
     char cfg_path[64] = {0};
     if (!write_asr_curl_cfg(cfg_path, sizeof(cfg_path), &local, wav_path)) {
         snprintf(out->error, sizeof(out->error), "写入 curl 配置文件失败");
+        free(resp);
         return false;
     }
 
     char *argv[] = { (char *)"/usr/bin/curl", (char *)"-K", cfg_path, NULL };
-    bool ran = run_cmd_capture(argv, resp, sizeof(resp), &exit_code);
+    bool ran = run_cmd_capture(argv, resp, resp_sz, &exit_code);
     (void)unlink(cfg_path);
     out->elapsed_ms = (uint32_t)(asr_now_ms() - t0);
     if (!ran) {
         snprintf(out->error, sizeof(out->error), "网络请求失败 (curl=%d)", exit_code);
+        free(resp);
         return false;
     }
 
-    if (!a7_asr_parse_json_response(resp, out->text, sizeof(out->text),
-                                    out->error, sizeof(out->error))) {
+    bool ok = a7_asr_parse_json_response(resp, out->text, sizeof(out->text),
+                                         out->error, sizeof(out->error));
+    free(resp);
+    if (!ok) {
         return false;
     }
     out->ok = out->text[0] != '\0';

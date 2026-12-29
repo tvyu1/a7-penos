@@ -76,6 +76,10 @@ static bool extract_json_str(const char *json, const char *key,
 
     const char *p = json;
     while ((p = strstr(p, pat)) != NULL) {
+        if (p > json && *(p - 1) == '\\') {
+            p += (size_t)pn;
+            continue;
+        }
         p += (size_t)pn;
         while (*p && is_ws(*p)) p++;
         if (*p != ':') continue;
@@ -333,11 +337,24 @@ bool a7_asr_parse_youdao_ws_msg(const char *json,
 
     if (strcmp(action, "end") == 0) {
         if (out_is_end) *out_is_end = true;
-        const char *cp = strstr(json, "\"code\"");
+        const char *cp = json;
+        while ((cp = strstr(cp, "\"code\"")) != NULL) {
+            if (cp > json && *(cp - 1) == '\\') {
+                cp += 6;
+                continue;
+            }
+            const char *vp = cp + 6;
+            while (*vp && is_ws(*vp)) vp++;
+            if (*vp != ':') {
+                cp += 6;
+                continue;
+            }
+            cp = vp + 1;
+            while (*cp && is_ws(*cp)) cp++;
+            break;
+        }
         int code = 0;
         if (cp) {
-            cp += 6;
-            while (*cp && (is_ws(*cp) || *cp == ':')) cp++;
             code = (int)strtol(cp, NULL, 10);
         }
         if (out_end_code) *out_end_code = code;

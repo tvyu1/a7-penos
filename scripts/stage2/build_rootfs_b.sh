@@ -152,7 +152,7 @@ fi
 # ---------------------------------------------------------------------------
 # Step 2: Ensure freshly stripped build/arm/a7-shell exists
 # ---------------------------------------------------------------------------
-echo "[2/7] Building freshly stripped ARMv7 A7-PenOS v2.0 binaries..."
+echo "[2/7] Building freshly stripped ARMv7 A7-PenOS v2.1 binaries..."
 make -C "$REPO_ROOT" -j"$(nproc)" strip
 A7_SHELL_BIN="$REPO_ROOT/build/arm/a7-shell"
 if [ ! -f "$A7_SHELL_BIN" ]; then

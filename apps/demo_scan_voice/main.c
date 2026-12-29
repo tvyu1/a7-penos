@@ -1030,10 +1030,13 @@ static void on_app_tick(a7_app_t *app, uint64_t now_ms, void *ud) {
     /* Poll intermediate multi-line stroke completion */
     bool got_stroke = false;
     bool stroke_ok = false;
-    a7_scan_stroke_t ssum;
+    a7_scan_stroke_t *ssum = NULL;
     pthread_mutex_lock(&d->mu);
     if (d->stroke_done) {
-        ssum = d->last_stroke_sum;
+        ssum = (a7_scan_stroke_t *)calloc(1, sizeof(*ssum));
+        if (ssum) {
+            *ssum = d->last_stroke_sum;
+        }
         stroke_ok = d->stroke_ok;
         d->stroke_done = false;
         got_stroke = true;
@@ -1043,28 +1046,29 @@ static void on_app_tick(a7_app_t *app, uint64_t now_ms, void *ud) {
     if (got_stroke) {
         sync_scan_controls(d);
         uint32_t cnt = a7_scan_session_stroke_count(d->scan_sess);
-        if (stroke_ok && ssum.dup_skipped) {
+        if (stroke_ok && ssum && ssum->dup_skipped) {
             a7_app_toast(d->app, "已过滤重复扫描，可继续扫下一行", 1400);
             if (d->scan_meta_lbl) {
                 lv_label_set_text_fmt(d->scan_meta_lbl,
                                       "多行续扫中 · 已扫%u条(刚过滤重复) · 10s内继续或点完成",
                                       cnt);
             }
-        } else if (stroke_ok) {
+        } else if (stroke_ok && ssum) {
             if (d->scan_meta_lbl) {
                 lv_label_set_text_fmt(d->scan_meta_lbl,
                                       "多行续扫中 · 已扫%u条(%s %ux%u) · 10s内继续或点完成",
-                                      cnt, a7_strip_kind_name(ssum.kind), ssum.img.w, ssum.img.h);
+                                      cnt, a7_strip_kind_name(ssum->kind), ssum->img.w, ssum->img.h);
             }
             if (d->scan_res_lbl) {
-                const char *txt = ssum.fmt_text[0] ? ssum.fmt_text :
-                                  (ssum.raw_text[0] ? ssum.raw_text : "[已捕获配图，将右对齐至下部]");
+                const char *txt = ssum->fmt_text[0] ? ssum->fmt_text :
+                                  (ssum->raw_text[0] ? ssum->raw_text : "[已捕获配图，将右对齐至下部]");
                 lv_label_set_text(d->scan_res_lbl, txt);
                 lv_obj_set_style_text_color(d->scan_res_lbl, UI_COLOR(UI_COL_TEXT), 0);
             }
         } else {
             a7_app_toast(d->app, "本次扫描为空，已忽略", 1200);
         }
+        free(ssum);
         update_status_badge(d);
     }
 

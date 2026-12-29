@@ -841,17 +841,25 @@ static void start_ai_request(study_ctx_t *s, ai_task_kind_t kind, const char *cu
 
 static void *ai_ping_worker(void *arg) {
     study_ctx_t *s = (study_ctx_t *)arg;
-    a7_ai_config_t cfg;
-    a7_ai_config_load(A7OS_AI_CONF_PATH, &cfg);
-    a7_ai_model_list_t list;
-    memset(&list, 0, sizeof(list));
-    (void)a7_ai_list_models(&cfg, &list);
+    a7_ai_config_t *cfg = (a7_ai_config_t *)calloc(1, sizeof(*cfg));
+    a7_ai_model_list_t *list = (a7_ai_model_list_t *)calloc(1, sizeof(*list));
+    if (cfg && list) {
+        a7_ai_config_load(A7OS_AI_CONF_PATH, cfg);
+        (void)a7_ai_list_models(cfg, list);
+    }
 
     pthread_mutex_lock(&s->mu);
-    s->ping_res = list;
+    if (list) {
+        s->ping_res = *list;
+    } else {
+        memset(&s->ping_res, 0, sizeof(s->ping_res));
+        snprintf(s->ping_res.error, sizeof(s->ping_res.error), "oom");
+    }
     s->ping_done = true;
     s->ping_busy = false;
     pthread_mutex_unlock(&s->mu);
+    free(list);
+    free(cfg);
     return NULL;
 }
 
@@ -1508,12 +1516,18 @@ static void on_app_tick(a7_app_t *app, uint64_t now_ms, void *ud) {
         }
     }
 
-    /* 3. Handle completed stroke / finalize / single OCR */
+    /* 3. Handle completed stroke / finalize / single OCR (heap-copy large structs on demand) */
     pthread_mutex_lock(&s->mu);
     bool stroke_done = s->stroke_done;
     bool stroke_ok = s->stroke_ok;
-    a7_scan_stroke_t stroke_sum = s->last_stroke_sum;
-    s->stroke_done = false;
+    a7_scan_stroke_t *stroke_sum = NULL;
+    if (stroke_done) {
+        stroke_sum = (a7_scan_stroke_t *)calloc(1, sizeof(*stroke_sum));
+        if (stroke_sum) {
+            *stroke_sum = s->last_stroke_sum;
+        }
+        s->stroke_done = false;
+    }
 
     bool final_done = s->final_done;
     a7_study_payload_t *fin_pl = NULL;
@@ -1529,8 +1543,14 @@ static void on_app_tick(a7_app_t *app, uint64_t now_ms, void *ud) {
     }
 
     bool single_done = s->single_done;
-    a7_ocr_result_t single_res = s->single_res;
-    s->single_done = false;
+    a7_ocr_result_t *single_res = NULL;
+    if (single_done) {
+        single_res = (a7_ocr_result_t *)calloc(1, sizeof(*single_res));
+        if (single_res) {
+            *single_res = s->single_res;
+        }
+        s->single_done = false;
+    }
 
     bool ai_dirty = s->ai_dirty;
     bool ai_done = s->ai_done;
@@ -1547,26 +1567,40 @@ static void on_app_tick(a7_app_t *app, uint64_t now_ms, void *ud) {
     if (ai_done) s->ai_done = false;
 
     bool ping_done = s->ping_done;
-    a7_ai_model_list_t ping_res = s->ping_res;
-    s->ping_done = false;
+    a7_ai_model_list_t *ping_res = NULL;
+    if (ping_done) {
+        ping_res = (a7_ai_model_list_t *)calloc(1, sizeof(*ping_res));
+        if (ping_res) {
+            *ping_res = s->ping_res;
+        }
+        s->ping_done = false;
+    }
 
     bool asr_done = s->asr_done;
-    a7_asr_result_t asr_res = s->asr_res;
-    s->asr_done = false;
+    a7_asr_result_t *asr_res = NULL;
+    if (asr_done) {
+        asr_res = (a7_asr_result_t *)calloc(1, sizeof(*asr_res));
+        if (asr_res) {
+            *asr_res = s->asr_res;
+        }
+        s->asr_done = false;
+    }
     pthread_mutex_unlock(&s->mu);
 
     if (stroke_done) {
-        if (stroke_ok) {
+        if (stroke_ok && stroke_sum) {
             if (!s->scan_opt.multi_line) {
                 launch_finalize(s);
             } else {
-                const char *txt = stroke_sum.fmt_text[0] ? stroke_sum.fmt_text : stroke_sum.raw_text;
+                const char *txt = stroke_sum->fmt_text[0] ? stroke_sum->fmt_text : stroke_sum->raw_text;
                 if (txt[0]) apply_scanned_text(s, txt);
                 sync_scan_controls(s);
             }
         } else {
             set_scan_pill(s, "未识别出字", UI_COL_ORANGE);
         }
+        free(stroke_sum);
+        stroke_sum = NULL;
         update_status_badge(s);
         pthread_mutex_lock(&s->mu);
         bool ocr_b = s->ocr_busy;
@@ -1611,14 +1645,16 @@ static void on_app_tick(a7_app_t *app, uint64_t now_ms, void *ud) {
     }
 
     if (single_done) {
-        if (single_res.ok && single_res.text[0]) {
+        if (single_res && single_res->ok && single_res->text[0]) {
             s->current_bundle_path[0] = '\0';
             s->current_png_path[0] = '\0';
-            apply_scanned_text(s, single_res.text);
+            apply_scanned_text(s, single_res->text);
             set_scan_pill(s, s->has_dict_hit ? "离线已查词" : "单帧完成", UI_COL_GREEN);
         } else {
             set_scan_pill(s, "未识别", UI_COL_ORANGE);
         }
+        free(single_res);
+        single_res = NULL;
         update_status_badge(s);
     }
 
@@ -1673,31 +1709,37 @@ static void on_app_tick(a7_app_t *app, uint64_t now_ms, void *ud) {
     /* 5. AI connectivity ping result */
     if (ping_done) {
         lv_label_set_text(s->diag_btn_ping_lbl, "测试AI连通");
-        if (ping_res.ok) {
+        if (ping_res && ping_res->ok) {
             char msg[96];
             snprintf(msg, sizeof(msg), "连通 OK (%ums, %u模型)",
-                     (unsigned)ping_res.elapsed_ms, (unsigned)ping_res.count);
+                     (unsigned)ping_res->elapsed_ms, (unsigned)ping_res->count);
             update_diag_label(s, msg);
             a7_app_toast(s->app, msg, 1800);
-        } else {
+        } else if (ping_res) {
             char msg[128];
             snprintf(msg, sizeof(msg), "失败(HTTP %d): %.48s",
-                     ping_res.http_status, ping_res.error);
+                     ping_res->http_status, ping_res->error);
             update_diag_label(s, msg);
             a7_app_toast(s->app, "AI 连通测试失败", 1800);
+        } else {
+            update_diag_label(s, "失败: 内存不足");
         }
+        free(ping_res);
+        ping_res = NULL;
     }
 
     /* 6. Voice follow-up ASR completion -> auto-send to multi-turn AI chat */
     if (asr_done) {
         sync_ai_buttons(s);
         update_status_badge(s);
-        if (asr_res.ok && asr_res.text[0]) {
-            a7_app_toast(s->app, asr_res.text, 1600);
-            start_ai_request(s, AI_TASK_FOLLOWUP, asr_res.text);
+        if (asr_res && asr_res->ok && asr_res->text[0]) {
+            a7_app_toast(s->app, asr_res->text, 1600);
+            start_ai_request(s, AI_TASK_FOLLOWUP, asr_res->text);
         } else {
-            a7_app_toast(s->app, asr_res.error[0] ? asr_res.error : "语音识别失败", 1800);
+            a7_app_toast(s->app, (asr_res && asr_res->error[0]) ? asr_res->error : "语音识别失败", 1800);
         }
+        free(asr_res);
+        asr_res = NULL;
     }
 }
 

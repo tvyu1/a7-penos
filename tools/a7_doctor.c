@@ -26,7 +26,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define A7_DOCTOR_VERSION        "2.0.0"
+#define A7_DOCTOR_VERSION        "2.1.0"
 #define A7_MAX_CHECKS            24
 #define A7_DETAIL_MAX            320
 #define A7_MANIFEST_MAX_BYTES    8192u
@@ -1099,7 +1099,11 @@ static void scan_apps_dir(const char *dir_path, size_t *valid_out, size_t *inval
     if (!d) {
         return;
     }
-    char json_buf[A7_MANIFEST_MAX_BYTES + 1u];
+    char *json_buf = (char *)malloc(A7_MANIFEST_MAX_BYTES + 1u);
+    if (!json_buf) {
+        closedir(d);
+        return;
+    }
     struct dirent *ent = NULL;
     while ((ent = readdir(d)) != NULL) {
         if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) {
@@ -1122,13 +1126,14 @@ static void scan_apps_dir(const char *dir_path, size_t *valid_out, size_t *inval
         if (access(manifest_path, F_OK) != 0) {
             continue;
         }
-        if (read_text_file(manifest_path, json_buf, sizeof(json_buf)) > 0 &&
+        if (read_text_file(manifest_path, json_buf, A7_MANIFEST_MAX_BYTES + 1u) > 0 &&
             validate_app_manifest(json_buf)) {
             (*valid_out)++;
         } else {
             (*invalid_out)++;
         }
     }
+    free(json_buf);
     closedir(d);
 }
 
@@ -1346,7 +1351,7 @@ int main(int argc, char **argv) {
         }
     }
 
-    doctor_report_t rep;
+    static doctor_report_t rep;
     memset(&rep, 0, sizeof(rep));
 
     check_os_version(&rep);

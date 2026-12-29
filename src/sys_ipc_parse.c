@@ -1,7 +1,66 @@
 #include "sys_ipc_parse.h"
 
+#include <errno.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
+
+static bool is_ipc_ws(unsigned char c) {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+static bool is_ipc_delim(unsigned char c) {
+    return c == '\0' || is_ipc_ws(c) || c == ',' || c == '}' || c == ']';
+}
+
+static int ipc_hex_val(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+}
+
+static bool ipc_parse_hex4(const char *p, unsigned int *out) {
+    unsigned int v = 0;
+    for (int i = 0; i < 4; i++) {
+        int h = ipc_hex_val(p[i]);
+        if (h < 0) return false;
+        v = (v << 4) | (unsigned int)h;
+    }
+    *out = v;
+    return true;
+}
+
+static void ipc_append_utf8(unsigned int cp, char *out, size_t out_sz, size_t *pos) {
+    if (!out || out_sz == 0) return;
+    char u[4];
+    size_t n = 0;
+    if (cp <= 0x7Fu) {
+        u[0] = (char)cp;
+        n = 1;
+    } else if (cp <= 0x7FFu) {
+        u[0] = (char)(0xC0u | (cp >> 6));
+        u[1] = (char)(0x80u | (cp & 0x3Fu));
+        n = 2;
+    } else if (cp <= 0xFFFFu) {
+        u[0] = (char)(0xE0u | (cp >> 12));
+        u[1] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+        u[2] = (char)(0x80u | (cp & 0x3Fu));
+        n = 3;
+    } else if (cp <= 0x10FFFFu) {
+        u[0] = (char)(0xF0u | (cp >> 18));
+        u[1] = (char)(0x80u | ((cp >> 12) & 0x3Fu));
+        u[2] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+        u[3] = (char)(0x80u | (cp & 0x3Fu));
+        n = 4;
+    } else {
+        return;
+    }
+    if (*pos + n < out_sz) {
+        memcpy(out + *pos, u, n);
+        *pos += n;
+    }
+}
 
 static bool ascii_isdigit(unsigned char c) {
     return c >= '0' && c <= '9';
@@ -40,6 +99,24 @@ static bool parse_jstr(const char **pp, char *out, size_t out_sz) {
             case 'n':  ch = '\n'; break;
             case 'r':  ch = '\r'; break;
             case 't':  ch = '\t'; break;
+            case 'b':  ch = '\b'; break;
+            case 'f':  ch = '\f'; break;
+            case 'u': {
+                unsigned int cp = 0;
+                if (!ipc_parse_hex4(p, &cp)) {
+                    return false;
+                }
+                p += 4;
+                if (cp >= 0xD800u && cp <= 0xDBFFu && p[0] == '\\' && p[1] == 'u') {
+                    unsigned int lo = 0;
+                    if (ipc_parse_hex4(p + 2, &lo) && lo >= 0xDC00u && lo <= 0xDFFFu) {
+                        cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
+                        p += 6;
+                    }
+                }
+                ipc_append_utf8(cp, out, out_sz, &pos);
+                continue;
+            }
             default:   ch = esc;  break;
             }
         }
@@ -59,12 +136,12 @@ static bool parse_jstr(const char **pp, char *out, size_t out_sz) {
 
 static bool parse_jint(const char **pp, int *out_val) {
     const char *p = *pp;
-    if (strncmp(p, "true", 4) == 0) {
+    if (strncmp(p, "true", 4) == 0 && is_ipc_delim((unsigned char)p[4])) {
         *out_val = 1;
         *pp = p + 4;
         return true;
     }
-    if (strncmp(p, "false", 5) == 0) {
+    if (strncmp(p, "false", 5) == 0 && is_ipc_delim((unsigned char)p[5])) {
         *out_val = 0;
         *pp = p + 5;
         return true;
@@ -72,30 +149,74 @@ static bool parse_jint(const char **pp, int *out_val) {
     if (*p != '-' && !ascii_isdigit((unsigned char)*p)) {
         return false;
     }
+    errno = 0;
     char *endp = NULL;
     long v = strtol(p, &endp, 10);
     if (!endp || endp == p) {
         return false;
+    }
+    if (errno == ERANGE || v > INT_MAX) {
+        v = (p[0] == '-') ? INT_MIN : INT_MAX;
+    } else if (v < INT_MIN) {
+        v = INT_MIN;
     }
     *out_val = (int)v;
     *pp = endp;
     return true;
 }
 
-static bool skip_jval(const char **pp) {
+static bool skip_jval_depth(const char **pp, int depth) {
+    if (depth > 12) {
+        return false;
+    }
     skip_ws(pp);
     const char *p = *pp;
     if (*p == '"') {
         return parse_jstr(pp, NULL, 0);
     }
+    if (*p == '{') {
+        p++;
+        *pp = p;
+        skip_ws(pp);
+        if (**pp == '}') { (*pp)++; return true; }
+        for (;;) {
+            skip_ws(pp);
+            if (!parse_jstr(pp, NULL, 0)) return false;
+            skip_ws(pp);
+            if (**pp != ':') return false;
+            (*pp)++;
+            if (!skip_jval_depth(pp, depth + 1)) return false;
+            skip_ws(pp);
+            if (**pp == ',') { (*pp)++; continue; }
+            if (**pp == '}') { (*pp)++; return true; }
+            return false;
+        }
+    }
+    if (*p == '[') {
+        p++;
+        *pp = p;
+        skip_ws(pp);
+        if (**pp == ']') { (*pp)++; return true; }
+        for (;;) {
+            if (!skip_jval_depth(pp, depth + 1)) return false;
+            skip_ws(pp);
+            if (**pp == ',') { (*pp)++; continue; }
+            if (**pp == ']') { (*pp)++; return true; }
+            return false;
+        }
+    }
     if (*p == '-' || ascii_isdigit((unsigned char)*p)) {
         int dummy = 0;
         return parse_jint(pp, &dummy);
     }
-    if (strncmp(p, "true", 4) == 0) { *pp = p + 4; return true; }
-    if (strncmp(p, "false", 5) == 0) { *pp = p + 5; return true; }
-    if (strncmp(p, "null", 4) == 0) { *pp = p + 4; return true; }
+    if (strncmp(p, "true", 4) == 0 && is_ipc_delim((unsigned char)p[4])) { *pp = p + 4; return true; }
+    if (strncmp(p, "false", 5) == 0 && is_ipc_delim((unsigned char)p[5])) { *pp = p + 5; return true; }
+    if (strncmp(p, "null", 4) == 0 && is_ipc_delim((unsigned char)p[4])) { *pp = p + 4; return true; }
     return false;
+}
+
+static bool skip_jval(const char **pp) {
+    return skip_jval_depth(pp, 0);
 }
 
 bool a7_ipc_parse_request(const char *line, a7_ipc_req_t *out) {
@@ -170,6 +291,10 @@ bool a7_ipc_parse_request(const char *line, a7_ipc_req_t *out) {
         return false;
     }
 
+    skip_ws(&p);
+    if (*p != '\0') {
+        return false;
+    }
     return out->cmd[0] != '\0';
 }
 

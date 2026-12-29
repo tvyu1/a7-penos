@@ -271,7 +271,8 @@ static bool json_parse_string(const char *p, char *out, size_t out_sz, const cha
             else if ((b0 & 0xF0u) == 0xE0u) clen = 3u;
             else if ((b0 & 0xF8u) == 0xF0u) clen = 4u;
             for (size_t k = 1u; k < clen; k++) {
-                if (p[k] == '\0' || p[k] == '"') {
+                unsigned char ck = (unsigned char)p[k];
+                if (ck == 0u || ck == '"' || ck == '\\' || (ck & 0xC0u) != 0x80u) {
                     clen = k;
                     break;
                 }
@@ -289,6 +290,10 @@ static bool json_parse_string(const char *p, char *out, size_t out_sz, const cha
     if (out && out_sz > 0) out[pos] = '\0';
     if (next) *next = p;
     return true;
+}
+
+static bool is_json_delim(char c) {
+    return c == '\0' || is_ws_char(c) || c == ',' || c == '}' || c == ']';
 }
 
 static const char *json_skip_value(const char *p, int depth) {
@@ -336,9 +341,9 @@ static const char *json_skip_value(const char *p, int depth) {
         }
         return NULL;
     }
-    if (strncmp(p, "true", 4) == 0)  return p + 4;
-    if (strncmp(p, "false", 5) == 0) return p + 5;
-    if (strncmp(p, "null", 4) == 0)  return p + 4;
+    if (strncmp(p, "true", 4) == 0 && is_json_delim(p[4]))   return p + 4;
+    if (strncmp(p, "false", 5) == 0 && is_json_delim(p[5]))  return p + 5;
+    if (strncmp(p, "null", 4) == 0 && is_json_delim(p[4]))   return p + 4;
 
     /* Number */
     if (*p == '-' || is_digit_char(*p)) {
@@ -399,9 +404,15 @@ static bool json_get_u64(const char *obj, const char *key, uint64_t *out) {
     if (!val || !is_digit_char(*val)) return false;
     uint64_t acc = 0;
     while (is_digit_char(*val)) {
-        acc = acc * 10ULL + (uint64_t)(*val - '0');
+        uint64_t d = (uint64_t)(*val - '0');
+        if (acc > (UINT64_MAX - d) / 10ULL) {
+            acc = UINT64_MAX;
+        } else {
+            acc = acc * 10ULL + d;
+        }
         val++;
     }
+    if (!is_json_delim(*val)) return false;
     *out = acc;
     return true;
 }
@@ -409,11 +420,11 @@ static bool json_get_u64(const char *obj, const char *key, uint64_t *out) {
 static bool json_get_bool(const char *obj, const char *key, bool *out) {
     const char *val = json_find_field(obj, key);
     if (!val) return false;
-    if (strncmp(val, "true", 4) == 0) {
+    if (strncmp(val, "true", 4) == 0 && is_json_delim(val[4])) {
         *out = true;
         return true;
     }
-    if (strncmp(val, "false", 5) == 0) {
+    if (strncmp(val, "false", 5) == 0 && is_json_delim(val[5])) {
         *out = false;
         return true;
     }
@@ -456,13 +467,13 @@ static bool generate_unique_note_id(const char *dir, char *out_id, size_t out_sz
     bool has_tm = (localtime_r(&now_sec, &tmv) != NULL);
 
     for (uint32_t attempt = 0; attempt < 1000u; attempt++) {
-        s_seq = (s_seq + 1u) % 1000u;
+        uint32_t seq = __atomic_add_fetch(&s_seq, 1u, __ATOMIC_RELAXED) % 1000u;
         if (has_tm) {
             snprintf(out_id, out_sz, "note_%04d%02d%02d_%02d%02d%02d_%03u",
                      tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday,
-                     tmv.tm_hour, tmv.tm_min, tmv.tm_sec, s_seq);
+                     tmv.tm_hour, tmv.tm_min, tmv.tm_sec, seq);
         } else {
-            snprintf(out_id, out_sz, "note_00000000_000000_%03u", s_seq);
+            snprintf(out_id, out_sz, "note_00000000_000000_%03u", seq);
         }
         char probe[384];
         snprintf(probe, sizeof(probe), "%s/%s.json", dir, out_id);
@@ -521,6 +532,8 @@ bool a7_notes_save(const char *dir, a7_note_t *note) {
                         (unsigned long long)note->created_ms,
                         note->mastered ? "true" : "false") > 0);
 
+    if (ok && fflush(fp) != 0) ok = false;
+    if (ok) (void)fsync(fileno(fp));
     if (fclose(fp) != 0) ok = false;
     if (!ok) {
         (void)unlink(tmp_path);
@@ -603,6 +616,12 @@ size_t a7_notes_list(const char *dir,
     size_t count = 0;
     size_t cap = 0;
 
+    a7_note_t *item = (a7_note_t *)calloc(1, sizeof(*item));
+    if (!item) {
+        closedir(dp);
+        return 0;
+    }
+
     struct dirent *ent;
     while ((ent = readdir(dp)) != NULL) {
         const char *name = ent->d_name;
@@ -616,9 +635,8 @@ size_t a7_notes_list(const char *dir,
         memcpy(id, name, id_len);
         id[id_len] = '\0';
 
-        a7_note_t item;
-        if (!a7_notes_load(base, id, &item)) continue;
-        if (!note_matches_filter(&item, tag_filter)) continue;
+        if (!a7_notes_load(base, id, item)) continue;
+        if (!note_matches_filter(item, tag_filter)) continue;
 
         if (out && max_notes > 0) {
             if (count == cap) {
@@ -630,11 +648,12 @@ size_t a7_notes_list(const char *dir,
                 all = nb;
                 cap = ncap;
             }
-            all[count++] = item;
+            all[count++] = *item;
         } else {
             count++;
         }
     }
+    free(item);
     closedir(dp);
 
     if (!out || max_notes == 0) {
@@ -664,10 +683,15 @@ bool a7_notes_delete(const char *dir, const char *id) {
 }
 
 bool a7_notes_set_mastered(const char *dir, const char *id, bool mastered) {
-    a7_note_t note;
-    if (!a7_notes_load(dir, id, &note)) return false;
-    note.mastered = mastered;
-    return a7_notes_save(dir, &note);
+    a7_note_t *note = (a7_note_t *)calloc(1, sizeof(*note));
+    if (!note) return false;
+    bool ok = a7_notes_load(dir, id, note);
+    if (ok) {
+        note->mastered = mastered;
+        ok = a7_notes_save(dir, note);
+    }
+    free(note);
+    return ok;
 }
 
 bool a7_notes_import_study_bundle(const char *dir,
@@ -686,28 +710,31 @@ bool a7_notes_import_study_bundle(const char *dir,
         return false;
     }
 
-    a7_note_t note;
-    memset(&note, 0, sizeof(note));
+    a7_note_t *note = (a7_note_t *)calloc(1, sizeof(*note));
+    if (!note) {
+        free(buf);
+        return false;
+    }
 
     /* Prefer formatted_text, fallback to plain_text, then latex_text */
-    if (!json_get_string(root, "formatted_text", note.front, sizeof(note.front)) ||
-        note.front[0] == '\0') {
-        if (!json_get_string(root, "plain_text", note.front, sizeof(note.front)) ||
-            note.front[0] == '\0') {
-            (void)json_get_string(root, "latex_text", note.front, sizeof(note.front));
+    if (!json_get_string(root, "formatted_text", note->front, sizeof(note->front)) ||
+        note->front[0] == '\0') {
+        if (!json_get_string(root, "plain_text", note->front, sizeof(note->front)) ||
+            note->front[0] == '\0') {
+            (void)json_get_string(root, "latex_text", note->front, sizeof(note->front));
         }
     }
 
     /* Extract image.png_path (schema v1) or top-level image_png_path / png_path fallback */
     const char *img_obj = json_find_field(root, "image");
     if (img_obj && *img_obj == '{') {
-        (void)json_get_string(img_obj, "png_path", note.image_path, sizeof(note.image_path));
+        (void)json_get_string(img_obj, "png_path", note->image_path, sizeof(note->image_path));
     }
-    if (note.image_path[0] == '\0') {
-        (void)json_get_string(root, "image_png_path", note.image_path, sizeof(note.image_path));
+    if (note->image_path[0] == '\0') {
+        (void)json_get_string(root, "image_png_path", note->image_path, sizeof(note->image_path));
     }
-    if (note.image_path[0] == '\0') {
-        (void)json_get_string(root, "png_path", note.image_path, sizeof(note.image_path));
+    if (note->image_path[0] == '\0') {
+        (void)json_get_string(root, "png_path", note->image_path, sizeof(note->image_path));
     }
 
     char session_id[48] = {0};
@@ -715,28 +742,30 @@ bool a7_notes_import_study_bundle(const char *dir,
 
     uint64_t created = 0;
     if (json_get_u64(root, "created_ms", &created) && created > 0) {
-        note.created_ms = created;
+        note->created_ms = created;
     }
 
     free(buf);
 
-    if (note.front[0] == '\0' && note.image_path[0] == '\0') {
+    if (note->front[0] == '\0' && note->image_path[0] == '\0') {
+        free(note);
         return false;
     }
 
-    snprintf(note.tag, sizeof(note.tag), "%s", (tag && tag[0]) ? tag : "错题");
+    snprintf(note->tag, sizeof(note->tag), "%s", (tag && tag[0]) ? tag : "错题");
     if (ai_answer && ai_answer[0] != '\0') {
-        snprintf(note.back, sizeof(note.back), "%s", ai_answer);
+        snprintf(note->back, sizeof(note->back), "%s", ai_answer);
     }
-    if (note.front[0] == '\0') {
-        snprintf(note.front, sizeof(note.front), "%s", "[扫描题目配图]");
+    if (note->front[0] == '\0') {
+        snprintf(note->front, sizeof(note->front), "%s", "[扫描题目配图]");
     }
-    derive_title_from_front(note.front,
+    derive_title_from_front(note->front,
                             session_id[0] ? session_id : "扫题错题",
-                            note.title, sizeof(note.title));
-    note.mastered = false;
+                            note->title, sizeof(note->title));
+    note->mastered = false;
 
-    if (!a7_notes_save(dir, &note)) return false;
-    if (out) *out = note;
-    return true;
+    bool saved = a7_notes_save(dir, note);
+    if (saved && out) *out = *note;
+    free(note);
+    return saved;
 }

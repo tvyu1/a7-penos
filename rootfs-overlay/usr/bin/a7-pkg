@@ -19,7 +19,7 @@ usage() {
 extract_json_field() {
     file="$1"
     key="$2"
-    sed -n "s/.*\"${key}\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$file" | head -n 1
+    tr ',' '\n' < "$file" | sed -n "s/.*\"${key}\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" | head -n 1
 }
 
 notify_reload() {
@@ -51,7 +51,7 @@ cmd_install() {
         exit 1
     fi
     # Guard against path traversal and symlinks/hardlinks/devices in archive
-    if tar -tzf "$pkg" 2>/dev/null | grep -Eq '(^/|^\.\./|/\.\./|/\.\.$)'; then
+    if tar -tzf "$pkg" 2>/dev/null | grep -Eq '(^/|^\.\.$|^\.\./|/\.\./|/\.\.$)'; then
         echo "a7-pkg: unsafe archive path detected" >&2
         exit 1
     fi
@@ -65,7 +65,7 @@ cmd_install() {
     trap 'rm -rf "$tmp"' EXIT
 
     tar -xzf "$pkg" -C "$tmp"
-    manifest="$(find "$tmp" -maxdepth 2 -name app.json | head -n 1)"
+    manifest="$(find "$tmp" -maxdepth 2 -type f -name app.json | head -n 1)"
     if [ -z "$manifest" ]; then
         echo "a7-pkg: archive missing app.json" >&2
         exit 1
@@ -76,6 +76,12 @@ cmd_install() {
         echo "a7-pkg: invalid app id in app.json: '$app_id'" >&2
         exit 1
     fi
+    case "$app_id" in
+        *..*)
+            echo "a7-pkg: invalid app id in app.json: '$app_id'" >&2
+            exit 1
+            ;;
+    esac
 
     mkdir -p "$USR_DIR"
     dst="$USR_DIR/$app_id"
@@ -85,6 +91,7 @@ cmd_install() {
 
     exec_path="$(extract_json_field "$dst/app.json" exec)"
     case "$exec_path" in
+        *..*) ;;
         "$dst"/*)
             if [ -f "$exec_path" ] && [ ! -L "$exec_path" ]; then
                 chmod 0755 "$exec_path"
@@ -112,6 +119,12 @@ cmd_remove() {
         echo "a7-pkg: invalid app id: '$app_id'" >&2
         exit 1
     fi
+    case "$app_id" in
+        *..*)
+            echo "a7-pkg: invalid app id: '$app_id'" >&2
+            exit 1
+            ;;
+    esac
     if [ -d "$SYS_DIR/$app_id" ] && [ ! -d "$USR_DIR/$app_id" ]; then
         echo "a7-pkg: '$app_id' is a protected system app and cannot be removed" >&2
         exit 1
@@ -132,6 +145,12 @@ cmd_pack() {
         echo "a7-pkg: pack requires <dir-with-app.json> <out.a7pkg>" >&2
         exit 1
     fi
+    case "$out_pkg" in
+        "$src_dir"/*)
+            echo "a7-pkg: output package must not reside inside source directory" >&2
+            exit 1
+            ;;
+    esac
     tar -czf "$out_pkg" -C "$src_dir" .
     echo "Packed $out_pkg ($(du -sh "$out_pkg" | awk '{print $1}'))"
 }

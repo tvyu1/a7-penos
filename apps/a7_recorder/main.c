@@ -1319,8 +1319,7 @@ static void on_app_tick(a7_app_t *app, uint64_t now_ms, void *ud) {
     bool from_tab0 = false;
     char wav_path[256];
     char wav_name[96];
-    a7_asr_result_t ares;
-    memset(&ares, 0, sizeof(ares));
+    a7_asr_result_t *ares = NULL;
 
     pthread_mutex_lock(&r->mu);
     if (r->asr_done) {
@@ -1328,20 +1327,23 @@ static void on_app_tick(a7_app_t *app, uint64_t now_ms, void *ud) {
         from_tab0 = r->asr_from_tab0;
         snprintf(wav_path, sizeof(wav_path), "%s", r->asr_wav_path);
         snprintf(wav_name, sizeof(wav_name), "%s", r->asr_wav_name);
-        ares = r->asr_res;
+        ares = (a7_asr_result_t *)calloc(1, sizeof(*ares));
+        if (ares) {
+            *ares = r->asr_res;
+        }
         r->asr_done = false;
     }
     pthread_mutex_unlock(&r->mu);
 
     if (got_asr) {
-        if (ares.ok && ares.text[0] != '\0') {
-            (void)save_sidecar_txt(wav_path, ares.text);
+        if (ares && ares->ok && ares->text[0] != '\0') {
+            (void)save_sidecar_txt(wav_path, ares->text);
             bool note_ok = false;
-            save_transcript_to_notes(r, wav_name, ares.text, &note_ok);
+            save_transcript_to_notes(r, wav_name, ares->text, &note_ok);
 
             if (from_tab0 || strcmp(r->latest_wav_path, wav_path) == 0) {
                 snprintf(r->latest_transcript, sizeof(r->latest_transcript),
-                         "%s", ares.text);
+                         "%s", ares->text);
             }
 
             scan_recordings(r, wav_name);
@@ -1355,9 +1357,10 @@ static void on_app_tick(a7_app_t *app, uint64_t now_ms, void *ud) {
         } else {
             sync_all_ui(r);
             a7_app_toast(r->app,
-                         ares.error[0] ? ares.error : "语音转文字失败",
+                         (ares && ares->error[0]) ? ares->error : "语音转文字失败",
                          1800);
         }
+        free(ares);
     }
 }
 
