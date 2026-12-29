@@ -31,6 +31,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -280,7 +281,9 @@ static bool r_parse_u64(const char *s, size_t *out) {
     if (!s || !r_is_ascii_digit(*s)) return false;
     size_t v = 0;
     while (r_is_ascii_digit(*s)) {
-        v = v * 10u + (size_t)(*s - '0');
+        size_t d = (size_t)(*s - '0');
+        if (v > (SIZE_MAX - d) / 10u) return false;
+        v = v * 10u + d;
         s++;
     }
     *out = v;
@@ -458,6 +461,7 @@ static size_t source_read_at(const book_item_t *book, size_t offset,
         return n;
     }
 
+    if (offset > (size_t)LONG_MAX) return 0u;
     FILE *fp = fopen(book->path, "rb");
     if (!fp) return 0u;
     if (fseek(fp, (long)offset, SEEK_SET) != 0) {
@@ -562,7 +566,12 @@ static void build_page_index(reader_ctx_t *r, const book_item_t *book, size_t ta
         return;
     }
 
-    char chunk[4096];
+    const size_t chunk_sz = 4096u;
+    char *chunk = (char *)malloc(chunk_sz);
+    if (!chunk) {
+        (void)push_page_offset(r, 0u);
+        return;
+    }
     size_t file_off = 0u;
 
     /* Skip UTF-8 BOM if present at byte 0 */
@@ -580,7 +589,7 @@ static void build_page_index(reader_ctx_t *r, const book_item_t *book, size_t ta
         while (file_off < total && r->page_count < READER_MAX_PAGES) {
             if (!push_page_offset(r, file_off)) break;
             size_t avail = total - file_off;
-            if (avail > sizeof(chunk)) avail = sizeof(chunk);
+            if (avail > chunk_sz) avail = chunk_sz;
             size_t span = measure_page_span(base + file_off, avail, r->font_size);
             if (span == 0u) break;
             file_off += span;
@@ -588,6 +597,7 @@ static void build_page_index(reader_ctx_t *r, const book_item_t *book, size_t ta
     } else {
         FILE *fp = fopen(book->path, "rb");
         if (!fp) {
+            free(chunk);
             (void)push_page_offset(r, 0u);
             return;
         }
@@ -599,7 +609,7 @@ static void build_page_index(reader_ctx_t *r, const book_item_t *book, size_t ta
         bool eof = false;
         while (r->page_count < READER_MAX_PAGES) {
             if (!eof && buf_len < 1536u) {
-                size_t want = sizeof(chunk) - buf_len;
+                size_t want = chunk_sz - buf_len;
                 size_t got = fread(chunk + buf_len, 1u, want, fp);
                 buf_len += got;
                 if (got < want) eof = true;
@@ -618,6 +628,7 @@ static void build_page_index(reader_ctx_t *r, const book_item_t *book, size_t ta
         }
         fclose(fp);
     }
+    free(chunk);
 
     if (r->page_count == 0u) {
         (void)push_page_offset(r, 0u);

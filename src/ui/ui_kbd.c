@@ -383,6 +383,16 @@ static void on_ime_modal_delete(lv_event_t *e) {
     a7_ime_ctx_t *ctx = (a7_ime_ctx_t *)lv_event_get_user_data(e);
     if (!ctx) return;
     ctx->magic = 0u;
+    if (ctx->password_mode) {
+        if (ctx->buf) {
+            volatile unsigned char *p = (volatile unsigned char *)ctx->buf;
+            for (size_t i = 0; i <= ctx->max_len; i++) p[i] = 0;
+        }
+        if (ctx->disp_buf) {
+            volatile unsigned char *p = (volatile unsigned char *)ctx->disp_buf;
+            for (size_t i = 0; i < ctx->disp_cap; i++) p[i] = 0;
+        }
+    }
     free(ctx->buf);
     free(ctx->disp_buf);
     free(ctx);

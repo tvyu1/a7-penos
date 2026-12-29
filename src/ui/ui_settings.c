@@ -173,10 +173,32 @@ static bool kv_set_val(const char *path, const char *key, const char *val) {
 
     (void)mkdir("/userdata/a7os", 0755);
     mode_t mode = (strstr(path, "ai.conf") != NULL) ? 0600 : 0644;
-    int wfd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode);
+    char tmp_path[192];
+    int tpn = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path);
+    if (tpn <= 0 || (size_t)tpn >= sizeof(tmp_path)) { free(buf); return false; }
+    int wfd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode);
     if (wfd < 0) { free(buf); return false; }
-    bool ok = (write(wfd, buf, pos) == (ssize_t)pos);
+    bool ok = true;
+    size_t sent = 0;
+    while (sent < pos) {
+        ssize_t w = write(wfd, buf + sent, pos - sent);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            ok = false;
+            break;
+        }
+        if (w == 0) {
+            ok = false;
+            break;
+        }
+        sent += (size_t)w;
+    }
+    if (ok) (void)fsync(wfd);
     if (close(wfd) != 0) ok = false;
+    if (!ok || rename(tmp_path, path) != 0) {
+        (void)unlink(tmp_path);
+        ok = false;
+    }
     free(buf);
     return ok;
 }

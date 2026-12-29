@@ -254,7 +254,9 @@ static bool decode_pgm_to_gray(const uint8_t *buf, size_t len,
         if (pos >= len || buf[pos] < '0' || buf[pos] > '9') return false;
         uint32_t v = 0;
         while (pos < len && buf[pos] >= '0' && buf[pos] <= '9') {
-            v = v * 10u + (uint32_t)(buf[pos] - '0');
+            uint32_t d = (uint32_t)(buf[pos] - '0');
+            if (v > (65535u - d) / 10u) return false;
+            v = v * 10u + d;
             pos++;
         }
         vals[k] = v;
@@ -778,15 +780,23 @@ static void *asr_worker(void *arg) {
     notes_ctx_t *c = (notes_ctx_t *)arg;
     a7_asr_config_t cfg;
     (void)a7_asr_config_load(A7OS_ASR_CONF_PATH, &cfg);
-    a7_asr_result_t res;
-    (void)a7_asr_recognize_wav(&cfg, NOTES_WAV_PATH, &res);
+    a7_asr_result_t *res = (a7_asr_result_t *)calloc(1, sizeof(*res));
+    if (res) {
+        (void)a7_asr_recognize_wav(&cfg, NOTES_WAV_PATH, res);
+    }
 
     pthread_mutex_lock(&c->mu);
     c->asr_cfg = cfg;
-    c->asr_res = res;
+    if (res) {
+        c->asr_res = *res;
+    } else {
+        memset(&c->asr_res, 0, sizeof(c->asr_res));
+        snprintf(c->asr_res.error, sizeof(c->asr_res.error), "out of memory");
+    }
     c->asr_busy = false;
     c->asr_done = true;
     pthread_mutex_unlock(&c->mu);
+    free(res);
     return NULL;
 }
 
@@ -912,7 +922,7 @@ static void on_del_btn_clicked(lv_event_t *e) {
     notes_ctx_t *c = &g_notes;
     const a7_note_t *n = selected_note(c);
     if (!n || !c->del_modal) return;
-    lv_label_set_text_fmt(c->del_modal_title, "确定删除「%.28s」？",
+    lv_label_set_text_fmt(c->del_modal_title, "确定删除「%s」？",
                           n->title[0] ? n->title : n->id);
     lv_obj_remove_flag(c->del_modal, LV_OBJ_FLAG_HIDDEN);
     lv_obj_move_foreground(c->del_modal);

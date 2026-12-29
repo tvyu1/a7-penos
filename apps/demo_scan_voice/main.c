@@ -468,16 +468,24 @@ static void *ocr_single_worker(void *arg) {
     single_ocr_job_t *job = (single_ocr_job_t *)arg;
     demo_ctx_t *d = job->d;
     a7_ocr_set_options(d->ocr, d->scan_opt.multi_line, d->scan_opt.math_mode, d->scan_opt.format);
-    a7_ocr_result_t res;
-    (void)a7_ocr_recognize_y8(d->ocr, job->buf, job->w, job->h, job->w, &res);
+    a7_ocr_result_t *res = (a7_ocr_result_t *)calloc(1, sizeof(*res));
+    if (res) {
+        (void)a7_ocr_recognize_y8(d->ocr, job->buf, job->w, job->h, job->w, res);
+    }
     free(job->buf);
     free(job);
 
     pthread_mutex_lock(&d->mu);
-    d->single_res = res;
+    if (res) {
+        d->single_res = *res;
+    } else {
+        memset(&d->single_res, 0, sizeof(d->single_res));
+        snprintf(d->single_res.error, sizeof(d->single_res.error), "out of memory");
+    }
     d->ocr_busy = false;
     d->single_done = true;
     pthread_mutex_unlock(&d->mu);
+    free(res);
     return NULL;
 }
 
@@ -485,15 +493,23 @@ static void *asr_worker(void *arg) {
     demo_ctx_t *d = (demo_ctx_t *)arg;
     a7_asr_config_t cfg;
     (void)a7_asr_config_load(A7OS_ASR_CONF_PATH, &cfg);
-    a7_asr_result_t res;
-    (void)a7_asr_recognize_wav(&cfg, DEMO_WAV_PATH, &res);
+    a7_asr_result_t *res = (a7_asr_result_t *)calloc(1, sizeof(*res));
+    if (res) {
+        (void)a7_asr_recognize_wav(&cfg, DEMO_WAV_PATH, res);
+    }
 
     pthread_mutex_lock(&d->mu);
     d->asr_cfg = cfg;
-    d->asr_res = res;
+    if (res) {
+        d->asr_res = *res;
+    } else {
+        memset(&d->asr_res, 0, sizeof(d->asr_res));
+        snprintf(d->asr_res.error, sizeof(d->asr_res.error), "out of memory");
+    }
     d->asr_busy = false;
     d->asr_done = true;
     pthread_mutex_unlock(&d->mu);
+    free(res);
     return NULL;
 }
 
@@ -1129,31 +1145,35 @@ static void on_app_tick(a7_app_t *app, uint64_t now_ms, void *ud) {
 
     /* Poll single-frame OCR completion */
     bool got_single = false;
-    a7_ocr_result_t sres;
+    a7_ocr_result_t *sres = NULL;
     pthread_mutex_lock(&d->mu);
     if (d->single_done) {
-        sres = d->single_res;
-        d->single_done = false;
-        got_single = true;
+        sres = (a7_ocr_result_t *)malloc(sizeof(*sres));
+        if (sres) {
+            *sres = d->single_res;
+            d->single_done = false;
+            got_single = true;
+        }
     }
     pthread_mutex_unlock(&d->mu);
 
-    if (got_single) {
+    if (got_single && sres) {
         set_scan_pill(d, "等待压笔", UI_COL_SURFACE_HI);
         if (d->scan_meta_lbl) {
             lv_label_set_text_fmt(d->scan_meta_lbl, "%s(%s) · 单帧 · %ums",
-                                  sres.provider_name[0] ? sres.provider_name : "OCR",
-                                  a7_ocr_format_name(sres.format), sres.elapsed_ms);
+                                  sres->provider_name[0] ? sres->provider_name : "OCR",
+                                  a7_ocr_format_name(sres->format), sres->elapsed_ms);
         }
         if (d->scan_res_lbl) {
-            if (sres.ok && sres.text[0] != '\0') {
-                lv_label_set_text(d->scan_res_lbl, sres.text);
+            if (sres->ok && sres->text[0] != '\0') {
+                lv_label_set_text(d->scan_res_lbl, sres->text);
                 lv_obj_set_style_text_color(d->scan_res_lbl, UI_COLOR(UI_COL_TEXT), 0);
             } else {
-                lv_label_set_text(d->scan_res_lbl, sres.error[0] ? sres.error : "未识别到文字");
+                lv_label_set_text(d->scan_res_lbl, sres->error[0] ? sres->error : "未识别到文字");
                 lv_obj_set_style_text_color(d->scan_res_lbl, UI_COLOR(UI_COL_ORANGE), 0);
             }
         }
+        free(sres);
         update_status_badge(d);
     }
 
@@ -1165,31 +1185,35 @@ static void on_app_tick(a7_app_t *app, uint64_t now_ms, void *ud) {
 
     /* Poll ASR worker completion */
     bool got_asr = false;
-    a7_asr_result_t ares;
+    a7_asr_result_t *ares = NULL;
     pthread_mutex_lock(&d->mu);
     if (d->asr_done) {
-        ares = d->asr_res;
-        d->asr_done = false;
-        got_asr = true;
+        ares = (a7_asr_result_t *)malloc(sizeof(*ares));
+        if (ares) {
+            *ares = d->asr_res;
+            d->asr_done = false;
+            got_asr = true;
+        }
     }
     pthread_mutex_unlock(&d->mu);
 
-    if (got_asr) {
+    if (got_asr && ares) {
         sync_voice_btn(d);
         if (d->voice_meta_lbl) {
             lv_label_set_text_fmt(d->voice_meta_lbl, "%s · %.1fs · %ums",
-                                  ares.provider_name[0] ? ares.provider_name : "ASR",
-                                  (double)d->last_rec_dur_ms / 1000.0, ares.elapsed_ms);
+                                  ares->provider_name[0] ? ares->provider_name : "ASR",
+                                  (double)d->last_rec_dur_ms / 1000.0, ares->elapsed_ms);
         }
         if (d->voice_res_lbl) {
-            if (ares.ok && ares.text[0] != '\0') {
-                lv_label_set_text(d->voice_res_lbl, ares.text);
+            if (ares->ok && ares->text[0] != '\0') {
+                lv_label_set_text(d->voice_res_lbl, ares->text);
                 lv_obj_set_style_text_color(d->voice_res_lbl, UI_COLOR(UI_COL_TEXT), 0);
             } else {
-                lv_label_set_text(d->voice_res_lbl, ares.error[0] ? ares.error : "识别失败");
+                lv_label_set_text(d->voice_res_lbl, ares->error[0] ? ares->error : "识别失败");
                 lv_obj_set_style_text_color(d->voice_res_lbl, UI_COLOR(UI_COL_ORANGE), 0);
             }
         }
+        free(ares);
         update_status_badge(d);
     }
 }

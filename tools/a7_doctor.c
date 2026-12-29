@@ -1,5 +1,5 @@
 /*
- * a7-doctor: Standalone System Health Doctor CLI for A7-PenOS v2.0 (/usr/bin/a7-doctor)
+ * a7-doctor: Standalone System Health Doctor CLI for A7-PenOS v2.1 (/usr/bin/a7-doctor)
  *
  * Pure C11, zero external library dependencies beyond libc, zero <ctype.h> usage
  * (uses inline ASCII range checks to remain uClibc-ng ABI-safe without __ctype_b_loc).

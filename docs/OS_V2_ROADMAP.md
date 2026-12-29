@@ -124,3 +124,11 @@
 - [x] `tools/a7_ai_cli.c` / `a7_asr_cli.c` / `a7_ocr_cli.c`：全面补齐 JSON 字符串转义、堆化 `a7_asr_cli` 4 KiB 缓冲与 `a7_ai_cli` 模型列表、`--record` 时长钳制、`--capture` 临时 PGM 自动清理
 - [x] `rootfs-overlay/etc/init.d/S15usb-adb` & `S95watchdog`：补齐 `kill` 前纯数字且 `>1` 的 PID 校验
 - [x] `tests/test_core.c`：新增 `test_v8_hardening_and_lifecycle()` 覆盖路径段校验、恶意 BMP、`app.json` 边界、自定义 TSV 词典、`scan_session` 生命周期与原子导出、算式清洗及截断 `\x` 转义
+
+### Phase 19：全系统热路径栈清减（>4 KiB）、配置原子落盘、敏感内存擦除与 App 边界修复
+- [x] `src/a7_app_shade.c` & `src/ui/ui_shade.c`：避免截屏路径为 `/tmp/a7_capture.ppm` 时重复抓取帧缓冲
+- [x] `src/ui/ui_shade.c` / `ui_music_float.c` / `ui_control_center.c`：堆化 `a7_playerd_pub_t` 与 `a7_cc_media_state_t`（消除三处 5.4~5.6 KiB 栈帧）；`a7_cc_read_volume()` 校验 `endp != buf` 防误判 0 音量、`localtime_r` 清零检查、进度条乘法钳制防溢出
+- [x] `src/ui/ui_settings.c` & `src/hal_ai.c`：`kv_set_val()` 与 `a7_ai_config_save()` 改用 `.tmp`+`EINTR` 循环写+`fsync`+`rename` 原子落盘（保持 `ai.conf` `0600` 权限）；`a7_ai_config_load()` 堆化 4 KiB 读缓冲；`a7_ai_tts_to_file()` 转义 `model`/`voice`/`format`
+- [x] `src/ui/ui_kbd.c`：密码模式下销毁弹窗前用 `volatile` 指针擦除明文输入与显示缓冲
+- [x] `apps/a7_notes`：`del_modal_title` 改用 `%s` 配合 `LV_LABEL_LONG_DOT` 修复中文标题 `%.28s` 截断乱码；PGM 头部解析防 `uint32_t` 溢出；`asr_worker` 堆化清零
+- [x] `apps/a7_calc` / `a7_reader` / `demo_scan_voice`：全面堆化热路径 `on_app_tick()` 与后台线程 `a7_ocr_result_t`/`a7_asr_result_t`/`chunk[4096]`（消除 `demo_scan_voice` 6.6 KiB 等全部 >4 KiB 栈帧）；`a7_reader` 补齐 `r_parse_u64()` 与 `fseek` 溢出保护；`tools/a7_doctor.c` 注释对齐 `v2.1`

@@ -197,10 +197,11 @@ int a7_cc_read_volume(void) {
     while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
     if (n > 0) {
         buf[n] = '\0';
-        int v = (int)strtol(buf, NULL, 10);
-        if (v >= 0 && v <= 30) {
-            if (v > 0) s_saved_vol = v;
-            return v;
+        char *endp = NULL;
+        long v = strtol(buf, &endp, 10);
+        if (endp && endp != buf && v >= 0 && v <= 30) {
+            if (v > 0) s_saved_vol = (int)v;
+            return (int)v;
         }
     }
     return s_saved_vol;
@@ -275,12 +276,13 @@ static void sync_drawer_visibility(void) {
 }
 
 static void sync_media_card(void) {
-    a7_cc_media_state_t ms;
-    memset(&ms, 0, sizeof(ms));
-    bool has = (s_cfg.get_media_state && s_cfg.get_media_state(&ms, s_cfg.ud) &&
-                ms.kind != A7_CC_MEDIA_NONE);
+    a7_cc_media_state_t *ms = (a7_cc_media_state_t *)calloc(1, sizeof(*ms));
+    if (!ms) return;
+    bool has = (s_cfg.get_media_state && s_cfg.get_media_state(ms, s_cfg.ud) &&
+                ms->kind != A7_CC_MEDIA_NONE);
 
     if (!has) {
+        free(ms);
         lv_obj_add_flag(s_prev_img, LV_OBJ_FLAG_HIDDEN);
         lv_obj_remove_flag(s_prev_badge, LV_OBJ_FLAG_HIDDEN);
         lv_obj_set_style_bg_color(s_prev_badge, lv_color_hex(0x222634u), 0);
@@ -294,8 +296,8 @@ static void sync_media_card(void) {
         return;
     }
 
-    if (ms.has_preview) {
-        memcpy(s_prev_buf, ms.preview_rgb565, sizeof(s_prev_buf));
+    if (ms->has_preview) {
+        memcpy(s_prev_buf, ms->preview_rgb565, sizeof(s_prev_buf));
         lv_obj_add_flag(s_prev_badge, LV_OBJ_FLAG_HIDDEN);
         lv_obj_remove_flag(s_prev_img, LV_OBJ_FLAG_HIDDEN);
         lv_image_set_src(s_prev_img, &s_prev_dsc);
@@ -304,29 +306,31 @@ static void sync_media_card(void) {
         lv_obj_add_flag(s_prev_img, LV_OBJ_FLAG_HIDDEN);
         lv_obj_remove_flag(s_prev_badge, LV_OBJ_FLAG_HIDDEN);
         lv_obj_set_style_bg_color(s_prev_badge,
-            lv_color_hex(ms.kind == A7_CC_MEDIA_VIDEO ? 0xFB7299u : 0x2F7CF6u), 0);
-        lv_label_set_text(s_prev_badge_lbl, ms.kind == A7_CC_MEDIA_VIDEO ? "视频" : "音频");
+            lv_color_hex(ms->kind == A7_CC_MEDIA_VIDEO ? 0xFB7299u : 0x2F7CF6u), 0);
+        lv_label_set_text(s_prev_badge_lbl, ms->kind == A7_CC_MEDIA_VIDEO ? "视频" : "音频");
     }
 
-    lv_label_set_text(s_m_title, ms.title[0] ? ms.title : "正在播放");
-    lv_label_set_text(s_m_sub, ms.subtitle[0] ? ms.subtitle :
-                      (ms.playing ? "正在播放" : "已暂停"));
+    lv_label_set_text(s_m_title, ms->title[0] ? ms->title : "正在播放");
+    lv_label_set_text(s_m_sub, ms->subtitle[0] ? ms->subtitle :
+                      (ms->playing ? "正在播放" : "已暂停"));
 
     char pbuf[16], dbuf[16];
-    format_mmss(ms.pos_ms, pbuf, sizeof(pbuf));
-    if (ms.dur_ms > 0) {
-        format_mmss(ms.dur_ms, dbuf, sizeof(dbuf));
+    format_mmss(ms->pos_ms, pbuf, sizeof(pbuf));
+    if (ms->dur_ms > 0) {
+        format_mmss(ms->dur_ms, dbuf, sizeof(dbuf));
         lv_label_set_text_fmt(s_m_time, "%s / %s", pbuf, dbuf);
-        int pct = (int)((ms.pos_ms * 100LL) / ms.dur_ms);
+        int64_t clamped_pos = ms->pos_ms < 0 ? 0 : (ms->pos_ms > ms->dur_ms ? ms->dur_ms : ms->pos_ms);
+        int pct = (int)((clamped_pos * 100LL) / ms->dur_ms);
         lv_bar_set_value(s_m_bar, clamp_i(pct, 0, 100), LV_ANIM_OFF);
     } else {
         lv_label_set_text_fmt(s_m_time, "%s", pbuf);
-        lv_bar_set_value(s_m_bar, ms.playing ? 100 : 0, LV_ANIM_OFF);
+        lv_bar_set_value(s_m_bar, ms->playing ? 100 : 0, LV_ANIM_OFF);
     }
 
     lv_obj_set_style_bg_color(s_m_play_btn,
-        lv_color_hex(ms.playing ? 0xFB7299u : 0x2F7CF6u), 0);
-    lv_label_set_text(s_m_play_lbl, ms.playing ? "暂停" : "继续");
+        lv_color_hex(ms->playing ? 0xFB7299u : 0x2F7CF6u), 0);
+    lv_label_set_text(s_m_play_lbl, ms->playing ? "暂停" : "继续");
+    free(ms);
 }
 
 void a7_cc_refresh(void) {
@@ -340,7 +344,8 @@ void a7_cc_refresh(void) {
 
     time_t now = time(NULL);
     struct tm tmv;
-    localtime_r(&now, &tmv);
+    memset(&tmv, 0, sizeof(tmv));
+    (void)localtime_r(&now, &tmv);
     const char *ctx = (s_cfg.context_name && s_cfg.context_name[0]) ? s_cfg.context_name : "系统";
     lv_label_set_text_fmt(s_hdr_info, "控制中心 · %s   %02d:%02d  %d%%",
                           ctx, tmv.tm_hour, tmv.tm_min, bat);
@@ -434,7 +439,8 @@ static void on_shot_clicked(lv_event_t *e) {
     (void)mkdir("/userdisk/a7os/captures", 0755);
     time_t now = time(NULL);
     struct tm tmv;
-    localtime_r(&now, &tmv);
+    memset(&tmv, 0, sizeof(tmv));
+    (void)localtime_r(&now, &tmv);
     char path[128];
     snprintf(path, sizeof(path), "/userdisk/a7os/captures/shot_%04d%02d%02d_%02d%02d%02d.ppm",
              tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday,

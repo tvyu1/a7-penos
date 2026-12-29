@@ -42,22 +42,32 @@ bool a7_ai_config_load(const char *path, a7_ai_config_t *out) {
     const char *p = (path && path[0]) ? path : A7OS_AI_CONF_PATH;
     FILE *fp = fopen(p, "rb");
     if (!fp) return false;
-    char buf[4096];
-    size_t n = fread(buf, 1, sizeof(buf) - 1u, fp);
+    char *buf = (char *)malloc(4096u);
+    if (!buf) {
+        fclose(fp);
+        return false;
+    }
+    size_t n = fread(buf, 1, 4095u, fp);
     fclose(fp);
     buf[n] = '\0';
-    return a7_ai_config_parse(buf, out);
+    bool ok = a7_ai_config_parse(buf, out);
+    free(buf);
+    return ok;
 }
 
 bool a7_ai_config_save(const char *path, const a7_ai_config_t *cfg) {
     if (!cfg) return false;
     const char *p = (path && path[0]) ? path : A7OS_AI_CONF_PATH;
     (void)mkdir("/userdata/a7os", 0755);
-    int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    char tmp_path[288];
+    int tn = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", p);
+    if (tn <= 0 || (size_t)tn >= sizeof(tmp_path)) return false;
+    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
     if (fd < 0) return false;
     FILE *fp = fdopen(fd, "wb");
     if (!fp) {
         close(fd);
+        (void)unlink(tmp_path);
         return false;
     }
     fprintf(fp,
@@ -100,7 +110,14 @@ bool a7_ai_config_save(const char *path, const a7_ai_config_t *cfg) {
             cfg->insecure_tls ? 1 : 0,
             cfg->proxy,
             cfg->extra_header);
-    return fclose(fp) == 0;
+    bool ok = (fflush(fp) == 0);
+    if (ok) (void)fsync(fileno(fp));
+    if (fclose(fp) != 0) ok = false;
+    if (!ok || rename(tmp_path, p) != 0) {
+        (void)unlink(tmp_path);
+        return false;
+    }
+    return true;
 }
 
 bool a7_ai_config_ensure_template(const char *path) {
@@ -1134,13 +1151,17 @@ bool a7_ai_tts_to_file(const a7_ai_config_t *cfg,
                         : (local_cfg.tts_voice[0] ? local_cfg.tts_voice : "alloy");
     const char *fmt = (response_format && response_format[0]) ? response_format : "wav";
 
-    /* Build JSON body safely with strict bounds clamping */
+    /* Build JSON body safely with strict bounds clamping & escaping */
     size_t tlen = strlen(text);
     size_t bcap = tlen * 6u + strlen(model) * 2u + strlen(voice) * 2u + strlen(fmt) * 2u + 256u;
     char *body = (char *)malloc(bcap);
     if (!body) return false;
+    char esc_m[160], esc_v[160], esc_f[64];
+    a7_json_escape(model, esc_m, sizeof(esc_m));
+    a7_json_escape(voice, esc_v, sizeof(esc_v));
+    a7_json_escape(fmt, esc_f, sizeof(esc_f));
     int hdr_n = snprintf(body, bcap, "{\"model\":\"%s\",\"voice\":\"%s\",\"response_format\":\"%s\",\"input\":\"",
-                         model, voice, fmt);
+                         esc_m, esc_v, esc_f);
     if (hdr_n < 0 || (size_t)hdr_n + 8u >= bcap) {
         free(body);
         return false;

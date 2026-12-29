@@ -7,6 +7,7 @@
 #include "sys_log.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static a7_ui_ctx_t *s_ctx = NULL;
@@ -29,8 +30,10 @@ static void on_cc_sleep(void *ud) {
 static bool on_cc_screenshot(const char *path, void *ud) {
     (void)ud;
     if (!s_ctx || !s_ctx->disp) return false;
-    (void)hal_display_capture_ppm(s_ctx->disp, "/tmp/a7_capture.ppm");
     bool ok = hal_display_capture_ppm(s_ctx->disp, path);
+    if (ok && path && strcmp(path, "/tmp/a7_capture.ppm") != 0) {
+        (void)hal_display_capture_ppm(s_ctx->disp, "/tmp/a7_capture.ppm");
+    }
     ui_toast_show(ok ? "截屏已保存" : "截屏失败", 1500);
     return ok;
 }
@@ -70,22 +73,25 @@ static bool on_cc_get_media(a7_cc_media_state_t *out, void *ud) {
         out->has_preview = false;
         return true;
     }
-    a7_playerd_pub_t pd;
-    if (a7_playerd_read_state(&pd) && pd.has_track && pd.state != 0u) {
+    a7_playerd_pub_t *pd = (a7_playerd_pub_t *)malloc(sizeof(*pd));
+    if (!pd) return false;
+    bool found = false;
+    if (a7_playerd_read_state(pd) && pd->has_track && pd->state != 0u) {
         out->kind = A7_CC_MEDIA_AUDIO;
-        out->playing = (pd.playing != 0);
-        snprintf(out->title, sizeof(out->title), "%s", pd.title[0] ? pd.title : "笔上音乐");
+        out->playing = (pd->playing != 0);
+        snprintf(out->title, sizeof(out->title), "%s", pd->title[0] ? pd->title : "笔上音乐");
         snprintf(out->subtitle, sizeof(out->subtitle), "%s",
-                 pd.artist[0] ? pd.artist : (pd.playing ? "笔上音乐 · 后台播放中" : "笔上音乐 · 已暂停"));
-        out->pos_ms = pd.pos_ms;
-        out->dur_ms = pd.dur_ms;
-        out->has_preview = (pd.has_cc_preview != 0);
+                 pd->artist[0] ? pd->artist : (pd->playing ? "笔上音乐 · 后台播放中" : "笔上音乐 · 已暂停"));
+        out->pos_ms = pd->pos_ms;
+        out->dur_ms = pd->dur_ms;
+        out->has_preview = (pd->has_cc_preview != 0);
         if (out->has_preview) {
-            memcpy(out->preview_rgb565, pd.cc_preview_rgb565, sizeof(out->preview_rgb565));
+            memcpy(out->preview_rgb565, pd->cc_preview_rgb565, sizeof(out->preview_rgb565));
         }
-        return true;
+        found = true;
     }
-    return false;
+    free(pd);
+    return found;
 }
 
 static void on_cc_media_cmd(a7_cc_media_cmd_t cmd, void *ud) {

@@ -573,20 +573,27 @@ static void stop_scanner(calc_ctx_t *c) {
 
 static void *ocr_finish_worker(void *arg) {
     calc_ctx_t *c = (calc_ctx_t *)arg;
-    a7_ocr_result_t res;
-    memset(&res, 0, sizeof(res));
+    a7_ocr_result_t *res = (a7_ocr_result_t *)calloc(1, sizeof(*res));
 
-    if (c->ocr) {
-        (void)a7_ocr_scan_finish(c->ocr, &res);
-    } else {
-        snprintf(res.error, sizeof(res.error), "OCR 引擎未初始化");
+    if (res) {
+        if (c->ocr) {
+            (void)a7_ocr_scan_finish(c->ocr, res);
+        } else {
+            snprintf(res->error, sizeof(res->error), "OCR 引擎未初始化");
+        }
     }
 
     pthread_mutex_lock(&c->mu);
-    c->ocr_res = res;
+    if (res) {
+        c->ocr_res = *res;
+    } else {
+        memset(&c->ocr_res, 0, sizeof(c->ocr_res));
+        snprintf(c->ocr_res.error, sizeof(c->ocr_res.error), "内存不足");
+    }
     c->ocr_busy = false;
     c->ocr_done = true;
     pthread_mutex_unlock(&c->mu);
+    free(res);
     return NULL;
 }
 
@@ -708,23 +715,26 @@ static void on_app_tick(a7_app_t *app, uint64_t now_ms, void *ud) {
 
     /* Poll OCR worker completion */
     bool got_ocr = false;
-    a7_ocr_result_t res;
+    a7_ocr_result_t *res = NULL;
     pthread_mutex_lock(&c->mu);
     if (c->ocr_done) {
-        res = c->ocr_res;
-        c->ocr_done = false;
-        got_ocr = true;
+        res = (a7_ocr_result_t *)malloc(sizeof(*res));
+        if (res) {
+            *res = c->ocr_res;
+            c->ocr_done = false;
+            got_ocr = true;
+        }
     }
     pthread_mutex_unlock(&c->mu);
 
-    if (got_ocr) {
+    if (got_ocr && res) {
         update_status_ui(c);
-        if (res.ok && (res.text[0] != '\0' || res.raw_text[0] != '\0')) {
+        if (res->ok && (res->text[0] != '\0' || res->raw_text[0] != '\0')) {
             char norm[CALC_EXPR_MAX];
-            bool ok = a7_calc_normalize_ocr(res.text[0] ? res.text : res.raw_text,
+            bool ok = a7_calc_normalize_ocr(res->text[0] ? res->text : res->raw_text,
                                             norm, sizeof(norm));
-            if (!ok && res.raw_text[0] != '\0') {
-                ok = a7_calc_normalize_ocr(res.raw_text, norm, sizeof(norm));
+            if (!ok && res->raw_text[0] != '\0') {
+                ok = a7_calc_normalize_ocr(res->raw_text, norm, sizeof(norm));
             }
             if (ok) {
                 snprintf(c->expr, sizeof(c->expr), "%s", norm);
@@ -738,10 +748,11 @@ static void on_app_tick(a7_app_t *app, uint64_t now_ms, void *ud) {
         } else {
             c->result_is_err = true;
             snprintf(c->result_str, sizeof(c->result_str), "%.95s",
-                     res.error[0] ? res.error : "未识别到算式");
+                     res->error[0] ? res->error : "未识别到算式");
             refresh_display(c, false);
             a7_app_toast(c->app, c->result_str, 1800);
         }
+        free(res);
     }
 
     /* Seamlessly honor pen press that arrived while previous OCR was finishing */

@@ -219,31 +219,35 @@ void ui_music_float_tick(uint64_t now_ms) {
     }
     s_last_tick_ms = now_ms;
 
-    a7_playerd_pub_t st;
-    if (!a7_playerd_read_state(&st) || !st.has_track || st.state == 0u) {
+    a7_playerd_pub_t *st = (a7_playerd_pub_t *)malloc(sizeof(*st));
+    if (!st) return;
+    if (!a7_playerd_read_state(st) || !st->has_track || st->state == 0u) {
+        free(st);
         s_dismissed = false;
         set_visible(false);
         return;
     }
 
-    bool playing = (st.playing != 0);
-    if (st.track_gen != s_last_tgen || (playing && !s_last_playing)) {
-        s_last_tgen = st.track_gen;
+    bool playing = (st->playing != 0);
+    if (st->track_gen != s_last_tgen || (playing && !s_last_playing)) {
+        s_last_tgen = st->track_gen;
         if (playing) s_dismissed = false;
     }
     s_last_playing = playing;
 
     if (s_dismissed || (!playing && !s_visible)) {
+        free(st);
         set_visible(false);
         return;
     }
 
     set_visible(true);
-    const char *ttl = st.title[0] ? st.title : "后台播放中";
+    const char *ttl = st->title[0] ? st->title : "后台播放中";
     if (strcmp(ttl, s_last_title) != 0) {
         snprintf(s_last_title, sizeof(s_last_title), "%s", ttl);
         lv_label_set_text(s_title, ttl);
     }
+    free(st);
     lv_obj_set_style_bg_color(s_dot, UI_COLOR(playing ? UI_COL_GREEN : UI_COL_ORANGE), 0);
     lv_obj_set_style_bg_color(s_play_btn, UI_COLOR(playing ? UI_COL_BLUE : 0x242B3Bu), 0);
     lv_label_set_text(s_play_lbl, playing ? LV_SYMBOL_PAUSE : LV_SYMBOL_PLAY);

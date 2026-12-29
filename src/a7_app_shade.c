@@ -31,8 +31,10 @@ static void on_cc_sleep(void *ud) {
 static bool on_cc_shot(const char *path, void *ud) {
     (void)ud;
     if (!s_disp) return false;
-    (void)hal_display_capture_ppm(s_disp, "/tmp/a7_capture.ppm");
     bool ok = hal_display_capture_ppm(s_disp, path);
+    if (ok && path && strcmp(path, "/tmp/a7_capture.ppm") != 0) {
+        (void)hal_display_capture_ppm(s_disp, "/tmp/a7_capture.ppm");
+    }
     ui_toast_show(ok ? "截屏已保存" : "截屏失败", 1500);
     return ok;
 }
