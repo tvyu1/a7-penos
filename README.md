@@ -48,7 +48,7 @@ powershell -ExecutionPolicy Bypass -File scripts/deploy_os_v2.ps1
 
 ## Documentation
 
-- v2.0 Architecture & Developer Guide: [docs/OS_ARCHITECTURE_V2.md](docs/OS_ARCHITECTURE_V2.md)
+- v2.1 Architecture & Developer Guide: [docs/OS_ARCHITECTURE_V2.md](docs/OS_ARCHITECTURE_V2.md)
 - OpenAI-Compatible AI SDK Guide: [docs/AI_SDK.md](docs/AI_SDK.md)
-- v2.0 Roadmap & Verification Ledger: [docs/OS_V2_ROADMAP.md](docs/OS_V2_ROADMAP.md)
+- v2.1 Roadmap & Verification Ledger: [docs/OS_V2_ROADMAP.md](docs/OS_V2_ROADMAP.md)
 - Original Design Specification: [docs/superpowers/specs/2026-12-23-a7-lvgl-dualboot-design.md](docs/superpowers/specs/2026-12-23-a7-lvgl-dualboot-design.md)

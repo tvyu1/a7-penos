@@ -2,7 +2,7 @@
   "api_version": 1,
   "id": "a7-study",
   "name": "AI扫题学习",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "author": "A7-PenOS",
   "exec": "/usr/share/a7os/apps/a7-study/a7-study",
   "icon": "ai",

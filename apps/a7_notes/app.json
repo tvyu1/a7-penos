@@ -2,7 +2,7 @@
   "api_version": 1,
   "id": "a7-notes",
   "name": "错题与笔记",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "author": "A7-PenOS",
   "description": "错题本 · 翻卡复习 · 扫录",
   "exec": "/usr/share/a7os/apps/a7-notes/a7-notes",

@@ -2,7 +2,7 @@
   "api_version": 1,
   "id": "a7-calc",
   "name": "科学计算器",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "author": "A7-PenOS",
   "description": "科学算式 · 压笔扫算",
   "exec": "/usr/share/a7os/apps/a7-calc/a7-calc",

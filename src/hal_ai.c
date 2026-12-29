@@ -10,6 +10,7 @@
  */
 #include "a7os/ai.h"
 #include "a7os/scan_session.h"
+#include "sys_ipc_parse.h"
 
 #include <dlfcn.h>
 #include <errno.h>
@@ -715,29 +716,37 @@ bool a7_ai_chat_complete(const a7_ai_config_t *cfg,
     if (!out) return false;
     memset(out, 0, sizeof(*out));
 
-    a7_ai_config_t local_cfg;
+    a7_ai_config_t *local_cfg = (a7_ai_config_t *)malloc(sizeof(*local_cfg));
+    if (!local_cfg) {
+        snprintf(out->error, sizeof(out->error), "内存不足");
+        return false;
+    }
     if (cfg) {
-        local_cfg = *cfg;
+        *local_cfg = *cfg;
     } else {
-        (void)a7_ai_config_load(A7OS_AI_CONF_PATH, &local_cfg);
+        (void)a7_ai_config_load(A7OS_AI_CONF_PATH, local_cfg);
     }
 
-    if (!a7_ai_config_is_ready(&local_cfg)) {
+    if (!a7_ai_config_is_ready(local_cfg)) {
+        free(local_cfg);
         snprintf(out->error, sizeof(out->error),
                  "AI 未配置：请编辑 /userdata/a7os/ai.conf 或运行 a7-ai --set-config");
         return false;
     }
     if (!req || !req->messages || req->message_count == 0) {
+        free(local_cfg);
         snprintf(out->error, sizeof(out->error), "请求消息为空");
         return false;
     }
     if (access("/usr/bin/curl", X_OK) != 0) {
+        free(local_cfg);
         snprintf(out->error, sizeof(out->error), "系统缺少 /usr/bin/curl");
         return false;
     }
 
     char url[320];
-    if (!a7_ai_build_endpoint_url(local_cfg.base_url, "chat/completions", url, sizeof(url))) {
+    if (!a7_ai_build_endpoint_url(local_cfg->base_url, "chat/completions", url, sizeof(url))) {
+        free(local_cfg);
         snprintf(out->error, sizeof(out->error), "无效的 base_url");
         return false;
     }
@@ -748,6 +757,7 @@ bool a7_ai_chat_complete(const a7_ai_config_t *cfg,
     if (!msgs || !owned_uris) {
         free(msgs);
         free(owned_uris);
+        free(local_cfg);
         snprintf(out->error, sizeof(out->error), "内存不足");
         return false;
     }
@@ -763,6 +773,7 @@ bool a7_ai_chat_complete(const a7_ai_config_t *cfg,
                 for (size_t k = 0; k < i; k++) free(owned_uris[k]);
                 free(owned_uris);
                 free(msgs);
+                free(local_cfg);
                 return false;
             }
             msgs[i].image_url = owned_uris[i];
@@ -771,28 +782,32 @@ bool a7_ai_chat_complete(const a7_ai_config_t *cfg,
 
     a7_ai_request_t eff_req = *req;
     eff_req.messages = msgs;
-    char *json_body = a7_ai_build_chat_json(&local_cfg, &eff_req);
+    char *json_body = a7_ai_build_chat_json(local_cfg, &eff_req);
 
     for (size_t i = 0; i < req->message_count; i++) free(owned_uris[i]);
     free(owned_uris);
     free(msgs);
 
     if (!json_body) {
+        free(local_cfg);
         snprintf(out->error, sizeof(out->error), "构造请求 JSON 失败");
         return false;
     }
 
-    bool use_stream = (req->stream < 0) ? local_cfg.stream : (req->stream != 0);
+    bool use_stream = (req->stream < 0) ? local_cfg->stream : (req->stream != 0);
     char req_path[96] = {0}, cfg_path[96] = {0};
     if (!write_temp_body(req_path, sizeof(req_path), json_body, strlen(json_body))) {
         free(json_body);
+        free(local_cfg);
         snprintf(out->error, sizeof(out->error), "写入临时请求文件失败");
         return false;
     }
     free(json_body);
 
-    if (!write_curl_cfg_file(cfg_path, sizeof(cfg_path), &local_cfg, url, "POST",
-                             req_path, NULL, use_stream)) {
+    bool cfg_written = write_curl_cfg_file(cfg_path, sizeof(cfg_path), local_cfg, url, "POST",
+                                           req_path, NULL, use_stream);
+    free(local_cfg);
+    if (!cfg_written) {
         unlink(req_path);
         snprintf(out->error, sizeof(out->error), "写入 curl 配置文件失败");
         return false;
@@ -850,11 +865,12 @@ bool a7_ai_chat_complete(const a7_ai_config_t *cfg,
     if (resp_buf) resp_buf[0] = '\0';
 
     char tail_buf[128] = {0};
-    char rbuf[2048];
+    const size_t rbuf_sz = 2048u;
+    char *rbuf = (char *)malloc(rbuf_sz);
     bool cancelled = false;
 
-    for (;;) {
-        ssize_t n = read(out_pipe[0], rbuf, sizeof(rbuf));
+    for (; rbuf != NULL;) {
+        ssize_t n = read(out_pipe[0], rbuf, rbuf_sz);
         if (n < 0) {
             if (errno == EINTR) continue;
             break;
@@ -899,6 +915,7 @@ bool a7_ai_chat_complete(const a7_ai_config_t *cfg,
             }
         }
     }
+    free(rbuf);
     close(out_pipe[0]);
 
     char curl_err[256] = {0};

@@ -1,4 +1,4 @@
-# A7-PenOS v2.0 完整操作系统开发总表与跨窗口接力账本
+# A7-PenOS v2.1 完整操作系统开发总表与跨窗口接力账本
 
 > **设备目标**：有道词典笔 A7（Rockchip RV1106G 单核 ARMv7-A NEON，uClibc-ng，90.0 MiB RAM / 0 Swap，640×172 RGB565 DRM）
 > **当前环境**：无实机连接（全程离线开发、宿主机 TDD 单元测试、宿主机无头 LVGL `640×172` 渲染截图目检、ARMv7 多核交叉编译、离线 `rootfs_b.ext4` 整包构建与 `e2fsck -fn` 校验）
@@ -132,3 +132,7 @@
 - [x] `src/ui/ui_kbd.c`：密码模式下销毁弹窗前用 `volatile` 指针擦除明文输入与显示缓冲
 - [x] `apps/a7_notes`：`del_modal_title` 改用 `%s` 配合 `LV_LABEL_LONG_DOT` 修复中文标题 `%.28s` 截断乱码；PGM 头部解析防 `uint32_t` 溢出；`asr_worker` 堆化清零
 - [x] `apps/a7_calc` / `a7_reader` / `demo_scan_voice`：全面堆化热路径 `on_app_tick()` 与后台线程 `a7_ocr_result_t`/`a7_asr_result_t`/`chunk[4096]`（消除 `demo_scan_voice` 6.6 KiB 等全部 >4 KiB 栈帧）；`a7_reader` 补齐 `r_parse_u64()` 与 `fseek` 溢出保护；`tools/a7_doctor.c` 注释对齐 `v2.1`
+
+### Phase 20：`hal_ai` 零警告修复、最后 >4 KiB 栈帧清零、清单与文档版本统一
+- [x] `src/hal_ai.c`：补齐 `#include "sys_ipc_parse.h"` 清零 `a7_json_escape` 隐式声明警告；堆化 `a7_ai_chat_complete()` 的 `local_cfg` 与 `rbuf[2048]`（消除全系统非 CLI 二进制最后一处 >4 KiB 栈帧）
+- [x] `apps/{a7_calc,a7_clock,a7_notes,a7_reader,a7_study}/app.json`：统一 `"version"` 至 `"2.1.0"`；`README.md` 与 `docs/OS_V2_ROADMAP.md` 标题/链接统一对齐 `v2.1`

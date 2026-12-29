@@ -2,7 +2,7 @@
   "api_version": 1,
   "id": "a7-reader",
   "name": "离线阅读",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "author": "A7-PenOS",
   "description": "TXT/MD电子书 · 护眼阅读 · 扫词查义",
   "exec": "/usr/share/a7os/apps/a7-reader/a7-reader",
