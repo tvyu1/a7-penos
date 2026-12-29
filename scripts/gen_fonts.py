@@ -713,14 +713,15 @@ def main() -> int:
     fb_cps: Set[int] = read_ttf_cmap(fb_path) if fb_path else set()
     if fb_path:
         print(f"Fallback TTF loaded: {fb_path} ({len(fb_cps)} codepoints)")
-    # Lean shell subset excludes dict_local.c bulk definitions (still gets full IPA via SYMBOLS_AND_PUNCT);
-    # font_cn_full_18.c scans everything including dict_local.c for complete App OCR/dict rendering.
+    # Lean shell subset excludes dict_local.c and ime_pinyin.c bulk lexicons
+    # (still gets full UI chars + IPA via SYMBOLS_AND_PUNCT);
+    # font_cn_full_18.c scans everything for complete App OCR/dict/IME rendering.
     codepoints = build_charset(
         ttf_cps,
         gb2312_hi_end=args.gb2312_hi_end,
         repo_root=repo_root,
         fallback_cps=fb_cps,
-        exclude_names={"dict_local.c"},
+        exclude_names={"dict_local.c", "ime_pinyin.c"},
     )
     print(f"Charset built: {len(codepoints)} unique codepoints (TTF has {len(ttf_cps)} total)")
 

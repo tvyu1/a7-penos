@@ -22,6 +22,18 @@ static void escape_json(const char *src, char *dst, size_t dst_sz) {
             if (out + 3 >= dst_sz) break;
             dst[out++] = '\\';
             dst[out++] = (char)c;
+        } else if (c == '\n') {
+            if (out + 3 >= dst_sz) break;
+            dst[out++] = '\\';
+            dst[out++] = 'n';
+        } else if (c == '\r') {
+            if (out + 3 >= dst_sz) break;
+            dst[out++] = '\\';
+            dst[out++] = 'r';
+        } else if (c == '\t') {
+            if (out + 3 >= dst_sz) break;
+            dst[out++] = '\\';
+            dst[out++] = 't';
         } else if (c >= 0x20u) {
             dst[out++] = (char)c;
         }
@@ -67,7 +79,7 @@ static int send_and_print(const char *sock_path, const char *json_line, bool wat
         return 1;
     }
 
-    char out[768];
+    char out[896];
     int n = snprintf(out, sizeof(out), "%s\n", json_line);
     if (n <= 0 || (size_t)n >= sizeof(out)) {
         close(fd);
@@ -133,6 +145,10 @@ static void print_usage(void) {
         "  app launch <id>               Launch an app by manifest id\n"
         "  app kill                      Force-terminate current foreground app\n"
         "  app reload                    Rescan apps and refresh Home cards\n"
+        "  clip [get|set <text> [src]|clear]\n"
+        "                                Read, write, or clear system clipboard\n"
+        "  notify [list|push <title> [body] [info|warn|err]|clear]\n"
+        "                                List, push, or clear notifications\n"
         "  watch-events                  Stream real-time scan/key/headphone events\n"
         "  raw <json>                    Send raw JSON request\n");
 }
@@ -149,7 +165,7 @@ int main(int argc, char **argv) {
     }
 
     const char *cmd = argv[1];
-    char req[640];
+    char req[768];
     bool watch = false;
 
     if (strcmp(cmd, "ping") == 0) {
@@ -234,6 +250,56 @@ int main(int argc, char **argv) {
         snprintf(req, sizeof(req), "{\"cmd\":\"sys.storage\"}");
     } else if (strcmp(cmd, "time-sync") == 0) {
         snprintf(req, sizeof(req), "{\"cmd\":\"sys.timesync\"}");
+    } else if (strcmp(cmd, "clip") == 0) {
+        if (argc < 3 || strcmp(argv[2], "get") == 0) {
+            snprintf(req, sizeof(req), "{\"cmd\":\"clip.get\"}");
+        } else if (strcmp(argv[2], "clear") == 0) {
+            snprintf(req, sizeof(req), "{\"cmd\":\"clip.clear\"}");
+        } else if (strcmp(argv[2], "set") == 0 && argc >= 4) {
+            char esc_txt[384];
+            escape_json(argv[3], esc_txt, sizeof(esc_txt));
+            if (argc >= 5) {
+                char esc_src[64];
+                escape_json(argv[4], esc_src, sizeof(esc_src));
+                snprintf(req, sizeof(req),
+                         "{\"cmd\":\"clip.set\",\"text\":\"%s\",\"source\":\"%s\"}",
+                         esc_txt, esc_src);
+            } else {
+                snprintf(req, sizeof(req), "{\"cmd\":\"clip.set\",\"text\":\"%s\"}", esc_txt);
+            }
+        } else {
+            print_usage();
+            return 2;
+        }
+    } else if (strcmp(cmd, "notify") == 0) {
+        if (argc < 3 || strcmp(argv[2], "list") == 0) {
+            snprintf(req, sizeof(req), "{\"cmd\":\"notify.list\"}");
+        } else if (strcmp(argv[2], "clear") == 0) {
+            snprintf(req, sizeof(req), "{\"cmd\":\"notify.clear\"}");
+        } else if (strcmp(argv[2], "push") == 0 && argc >= 4) {
+            char esc_title[128];
+            char esc_body[320];
+            escape_json(argv[3], esc_title, sizeof(esc_title));
+            escape_json((argc >= 5) ? argv[4] : "", esc_body, sizeof(esc_body));
+            int level = 0;
+            if (argc >= 6) {
+                if (strcmp(argv[5], "warn") == 0 || strcmp(argv[5], "WARN") == 0 || strcmp(argv[5], "1") == 0) {
+                    level = 1;
+                } else if (strcmp(argv[5], "err") == 0 || strcmp(argv[5], "error") == 0 ||
+                           strcmp(argv[5], "ERR") == 0 || strcmp(argv[5], "ERROR") == 0 ||
+                           strcmp(argv[5], "2") == 0) {
+                    level = 2;
+                } else {
+                    level = 0;
+                }
+            }
+            snprintf(req, sizeof(req),
+                     "{\"cmd\":\"notify.push\",\"title\":\"%s\",\"body\":\"%s\",\"app\":\"cli\",\"level\":%d}",
+                     esc_title, esc_body, level);
+        } else {
+            print_usage();
+            return 2;
+        }
     } else if (strcmp(cmd, "watch-events") == 0) {
         snprintf(req, sizeof(req), "{\"cmd\":\"events.subscribe\"}");
         watch = true;

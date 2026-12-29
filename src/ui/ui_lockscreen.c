@@ -49,7 +49,7 @@ void ui_lockscreen_init(lv_obj_t *layer) {
     lv_obj_set_size(hdr, UI_W - 28, 22);
 
     lv_obj_t *brand = lv_label_create(hdr);
-    lv_label_set_text(brand, "A7-PenOS v2.1");
+    lv_label_set_text(brand, "A7-PenOS v2.2");
     lv_obj_set_style_text_font(brand, UI_FONT_14, 0);
     lv_obj_set_style_text_color(brand, UI_COLOR(UI_COL_BLUE), 0);
     lv_obj_align(brand, LV_ALIGN_LEFT_MID, 0, 0);

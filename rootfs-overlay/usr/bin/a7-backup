@@ -1,0 +1,522 @@
+#!/bin/sh
+# a7-backup: System Backup & Restore CLI for A7-PenOS (POSIX sh / BusyBox ash)
+#
+# Usage:
+#   a7-backup create [--include-secrets] [--dir <backup_dir>] [output.tar.gz]
+#   a7-backup list   [--dir <backup_dir>] [--json]
+#   a7-backup verify <archive.tar.gz>
+#   a7-backup restore <archive.tar.gz>
+#
+# Environment:
+#   A7_BACKUP_ROOT  Root prefix for source/target paths (default: /)
+
+set -e
+
+A7_VERSION="A7-PenOS v2.2"
+
+# Normalize root prefix: "/" -> "", "/tmp/foo/" -> "/tmp/foo"
+ROOT_RAW="${A7_BACKUP_ROOT:-/}"
+while [ "$ROOT_RAW" != "/" ] && [ "${ROOT_RAW%/}" != "$ROOT_RAW" ]; do
+    ROOT_RAW="${ROOT_RAW%/}"
+done
+if [ "$ROOT_RAW" = "/" ]; then
+    ROOT_PREFIX=""
+else
+    ROOT_PREFIX="$ROOT_RAW"
+fi
+
+DEFAULT_BACKUP_DIR="${ROOT_PREFIX}/userdisk/a7os/backups"
+STAGE_DIR=""
+OUT_TMP=""
+
+cleanup_tmp() {
+    if [ -n "$STAGE_DIR" ] && [ -d "$STAGE_DIR" ]; then
+        rm -rf "$STAGE_DIR"
+    fi
+    if [ -n "$OUT_TMP" ] && [ -e "$OUT_TMP" ]; then
+        rm -f "$OUT_TMP"
+    fi
+}
+trap cleanup_tmp EXIT INT TERM
+
+usage() {
+    echo "Usage:"
+    echo "  a7-backup create [--include-secrets] [--dir <backup_dir>] [output.tar.gz]"
+    echo "  a7-backup list [--dir <backup_dir>] [--json]"
+    echo "  a7-backup verify <archive.tar.gz>"
+    echo "  a7-backup restore <archive.tar.gz>"
+}
+
+make_stage_dir() {
+    if command -v mktemp >/dev/null 2>&1; then
+        STAGE_DIR=$(mktemp -d /tmp/a7-backup.XXXXXX 2>/dev/null || true)
+    fi
+    if [ -z "$STAGE_DIR" ] || [ ! -d "$STAGE_DIR" ]; then
+        STAGE_DIR="/tmp/.a7-backup-$$"
+        rm -rf "$STAGE_DIR"
+        mkdir -p "$STAGE_DIR"
+    fi
+    chmod 0700 "$STAGE_DIR" 2>/dev/null || true
+}
+
+detect_checksum_tool() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        echo "sha256sum"
+    elif command -v md5sum >/dev/null 2>&1; then
+        echo "md5sum"
+    else
+        echo "cksum"
+    fi
+}
+
+compute_file_hash() {
+    _tool="$1"
+    _file="$2"
+    case "$_tool" in
+        sha256sum) sha256sum "$_file" | awk '{print $1}' ;;
+        md5sum)    md5sum "$_file" | awk '{print $1}' ;;
+        cksum)     cksum "$_file" | awk '{printf "%s:%s", $1, $2}' ;;
+        *)         return 1 ;;
+    esac
+}
+
+human_size() {
+    _bytes="$1"
+    awk -v b="$_bytes" 'BEGIN {
+        if (b >= 1048576) printf "%.1fM", b / 1048576.0;
+        else if (b >= 1024) printf "%.1fK", b / 1024.0;
+        else printf "%dB", b;
+    }'
+}
+
+file_mtime_str() {
+    _f="$1"
+    _d=$(date -r "$_f" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || true)
+    if [ -n "$_d" ]; then
+        printf '%s' "$_d"
+        return 0
+    fi
+    _d=$(ls -l "$_f" 2>/dev/null | awk '{print $6 " " $7 " " $8}')
+    printf '%s' "${_d:-unknown}"
+}
+
+json_escape() {
+    printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+resolve_abs_path() {
+    _p="$1"
+    case "$_p" in
+        /*) printf '%s' "$_p" ;;
+        *)  printf '%s/%s' "$(pwd)" "$_p" ;;
+    esac
+}
+
+stage_regular_file() {
+    _src="$1"
+    _rel="$2"
+    [ -f "$_src" ] || return 0
+    [ ! -L "$_src" ] || return 0
+    _dst="${STAGE_DIR}/${_rel}"
+    _parent=$(dirname "$_dst")
+    mkdir -p "$_parent"
+    cp -p "$_src" "$_dst"
+    if [ "$_rel" = "userdata/a7os/ai.conf" ]; then
+        chmod 0600 "$_dst"
+    fi
+}
+
+stage_directory_files() {
+    _src_dir="$1"
+    _rel_dir="$2"
+    [ -d "$_src_dir" ] || return 0
+    [ ! -L "$_src_dir" ] || return 0
+
+    _list_file="${STAGE_DIR}/.scan_list"
+    (cd "$_src_dir" && find . -type f) | sed 's|^\./||' | LC_ALL=C sort > "$_list_file"
+    while IFS= read -r _sub; do
+        [ -n "$_sub" ] || continue
+        if [ -f "${_src_dir}/${_sub}" ] && [ ! -L "${_src_dir}/${_sub}" ]; then
+            stage_regular_file "${_src_dir}/${_sub}" "${_rel_dir}/${_sub}"
+        fi
+    done < "$_list_file"
+    rm -f "$_list_file"
+}
+
+cmd_create() {
+    _include_secrets=0
+    _bak_dir="$DEFAULT_BACKUP_DIR"
+    _out_file=""
+
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --include-secrets)
+                _include_secrets=1
+                shift
+                ;;
+            --dir)
+                if [ $# -lt 2 ] || [ -z "$2" ]; then
+                    echo "a7-backup: --dir requires a directory path" >&2
+                    exit 1
+                fi
+                _bak_dir="$2"
+                shift 2
+                ;;
+            -h|--help)
+                usage
+                exit 0
+                ;;
+            -*)
+                echo "a7-backup: unknown option for create: $1" >&2
+                exit 1
+                ;;
+            *)
+                if [ -n "$_out_file" ]; then
+                    echo "a7-backup: unexpected extra argument: $1" >&2
+                    exit 1
+                fi
+                _out_file="$1"
+                shift
+                ;;
+        esac
+    done
+
+    if [ -z "$_out_file" ]; then
+        _ts=$(date '+%Y%m%d_%H%M%S')
+        _out_file="${_bak_dir}/a7os_backup_${_ts}.tar.gz"
+    fi
+
+    _out_abs=$(resolve_abs_path "$_out_file")
+    _out_dir=$(dirname "$_out_abs")
+    mkdir -p "$_out_dir"
+
+    make_stage_dir
+
+    # Stage standard backup targets (if present)
+    stage_directory_files "${ROOT_PREFIX}/userdisk/a7os/notes" "userdisk/a7os/notes"
+    stage_regular_file    "${ROOT_PREFIX}/userdisk/a7os/vocab_srs.json" "userdisk/a7os/vocab_srs.json"
+    stage_regular_file    "${ROOT_PREFIX}/userdisk/a7os/reader_progress.json" "userdisk/a7os/reader_progress.json"
+    stage_regular_file    "${ROOT_PREFIX}/userdisk/a7os/dict_custom.tsv" "userdisk/a7os/dict_custom.tsv"
+    stage_regular_file    "${ROOT_PREFIX}/userdata/a7os/prefs.conf" "userdata/a7os/prefs.conf"
+
+    if [ "$_include_secrets" -eq 1 ]; then
+        stage_regular_file "${ROOT_PREFIX}/userdata/a7os/ai.conf" "userdata/a7os/ai.conf"
+    fi
+
+    _csum_tool=$(detect_checksum_tool)
+    _created=$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || date '+%Y-%m-%d %H:%M:%S')
+    _manifest="${STAGE_DIR}/manifest.txt"
+    _files_tmp="${STAGE_DIR}/.files_list"
+
+    (cd "$STAGE_DIR" && find . -type f ! -name 'manifest.txt' ! -name '.files_list') \
+        | sed 's|^\./||' | LC_ALL=C sort > "$_files_tmp"
+
+    _file_count=0
+    {
+        echo "# A7-PenOS System Backup Manifest"
+        echo "version=${A7_VERSION}"
+        echo "timestamp=${_created}"
+        if [ "$_include_secrets" -eq 1 ]; then
+            echo "include_secrets=yes"
+        else
+            echo "include_secrets=no"
+        fi
+        echo "checksum=${_csum_tool}"
+        echo "---"
+    } > "$_manifest"
+
+    while IFS= read -r _rel; do
+        [ -n "$_rel" ] || continue
+        _hash=$(compute_file_hash "$_csum_tool" "${STAGE_DIR}/${_rel}")
+        printf '%s  %s\n' "$_hash" "$_rel" >> "$_manifest"
+        _file_count=$((_file_count + 1))
+    done < "$_files_tmp"
+    rm -f "$_files_tmp"
+
+    OUT_TMP="${_out_abs}.tmp.$$"
+    rm -f "$OUT_TMP"
+
+    # Build clean archive with manifest.txt + existing top-level trees (no leading ./ or /)
+    _entries="manifest.txt"
+    [ -d "${STAGE_DIR}/userdisk" ] && _entries="${_entries} userdisk"
+    [ -d "${STAGE_DIR}/userdata" ] && _entries="${_entries} userdata"
+
+    # shellcheck disable=SC2086
+    (cd "$STAGE_DIR" && tar -czf "$OUT_TMP" $_entries)
+
+    if [ "$_include_secrets" -eq 1 ]; then
+        chmod 0600 "$OUT_TMP"
+    else
+        chmod 0644 "$OUT_TMP" 2>/dev/null || true
+    fi
+
+    mv -f "$OUT_TMP" "$_out_abs"
+    OUT_TMP=""
+
+    _sz=$(wc -c < "$_out_abs" | tr -d ' ')
+    _hsz=$(human_size "$_sz")
+    echo "Created backup: $_out_abs (${_hsz}, ${_file_count} files)"
+}
+
+cmd_list() {
+    _bak_dir="$DEFAULT_BACKUP_DIR"
+    _json_mode=0
+
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --dir)
+                if [ $# -lt 2 ] || [ -z "$2" ]; then
+                    echo "a7-backup: --dir requires a directory path" >&2
+                    exit 1
+                fi
+                _bak_dir="$2"
+                shift 2
+                ;;
+            --json)
+                _json_mode=1
+                shift
+                ;;
+            -h|--help)
+                usage
+                exit 0
+                ;;
+            *)
+                echo "a7-backup: unknown option for list: $1" >&2
+                exit 1
+                ;;
+        esac
+    done
+
+    if [ ! -d "$_bak_dir" ]; then
+        if [ "$_json_mode" -eq 1 ]; then
+            echo "[]"
+        else
+            echo "No backups found in $_bak_dir"
+        fi
+        return 0
+    fi
+
+    _first=1
+    _found=0
+    if [ "$_json_mode" -eq 1 ]; then
+        printf '['
+    fi
+
+    for _f in "$_bak_dir"/*.tar.gz; do
+        [ -f "$_f" ] || continue
+        _found=$((_found + 1))
+        _name=$(basename "$_f")
+        _bytes=$(wc -c < "$_f" | tr -d ' ')
+        _hsz=$(human_size "$_bytes")
+        _dt=$(file_mtime_str "$_f")
+
+        if [ "$_json_mode" -eq 1 ]; then
+            if [ "$_first" -eq 0 ]; then
+                printf ','
+            fi
+            _first=0
+            _jname=$(json_escape "$_name")
+            _jpath=$(json_escape "$_f")
+            _jdate=$(json_escape "$_dt")
+            printf '\n  {"name":"%s","path":"%s","size_bytes":%s,"size_human":"%s","date":"%s"}' \
+                "$_jname" "$_jpath" "$_bytes" "$_hsz" "$_jdate"
+        else
+            printf '%-8s  %-19s  %s\n' "$_hsz" "$_dt" "$_name"
+        fi
+    done
+
+    if [ "$_json_mode" -eq 1 ]; then
+        if [ "$_found" -gt 0 ]; then
+            printf '\n]\n'
+        else
+            printf ']\n'
+        fi
+    elif [ "$_found" -eq 0 ]; then
+        echo "No backups found in $_bak_dir"
+    fi
+}
+
+verify_archive_internal() {
+    _arc="$1"
+    if [ -z "$_arc" ] || [ ! -f "$_arc" ]; then
+        echo "a7-backup: archive not found: $_arc" >&2
+        return 1
+    fi
+
+    if command -v gzip >/dev/null 2>&1; then
+        if ! gzip -t "$_arc" 2>/dev/null; then
+            echo "a7-backup: invalid gzip archive: $_arc" >&2
+            return 1
+        fi
+    fi
+
+    _names=$(tar -tzf "$_arc" 2>/dev/null) || {
+        echo "a7-backup: invalid tar.gz archive: $_arc" >&2
+        return 1
+    }
+
+    if [ -z "$_names" ]; then
+        echo "a7-backup: archive is empty: $_arc" >&2
+        return 1
+    fi
+
+    # Reject absolute paths
+    if printf '%s\n' "$_names" | grep -Eq '^/'; then
+        echo "a7-backup: rejected absolute path in archive" >&2
+        return 1
+    fi
+
+    # Reject path traversal (.., ../x, x/../y, x/..)
+    if printf '%s\n' "$_names" | grep -Eq '(^|/)\.\.(/|$)'; then
+        echo "a7-backup: rejected path traversal in archive" >&2
+        return 1
+    fi
+
+    # Reject symlinks, hardlinks, block/char devices, and FIFOs
+    _verbose=$(tar -tzvf "$_arc" 2>/dev/null) || {
+        echo "a7-backup: failed to inspect archive metadata: $_arc" >&2
+        return 1
+    }
+    if printf '%s\n' "$_verbose" | grep -Eq '^[lhbcp]'; then
+        echo "a7-backup: rejected symlink, hardlink, or special device in archive" >&2
+        return 1
+    fi
+
+    # Confirm manifest.txt is present
+    if ! printf '%s\n' "$_names" | grep -Eq '^(\./)?manifest\.txt$'; then
+        echo "a7-backup: archive missing manifest.txt" >&2
+        return 1
+    fi
+
+    return 0
+}
+
+cmd_verify() {
+    _arc="${1:-}"
+    if ! verify_archive_internal "$_arc"; then
+        exit 1
+    fi
+    _cnt=$(tar -tzf "$_arc" 2>/dev/null | wc -l | tr -d ' ')
+    echo "Verified OK: $_arc (${_cnt} entries, manifest.txt present)"
+}
+
+cmd_restore() {
+    _arc="${1:-}"
+    if ! verify_archive_internal "$_arc"; then
+        exit 1
+    fi
+
+    make_stage_dir
+    tar -xzf "$_arc" -C "$STAGE_DIR"
+
+    # Defense in depth: ensure no symlinks or special files were unpacked
+    _bad=$(find "$STAGE_DIR" ! -type f ! -type d 2>/dev/null | head -n 1 || true)
+    if [ -n "$_bad" ]; then
+        echo "a7-backup: unexpected non-regular entry after extract: $_bad" >&2
+        exit 1
+    fi
+
+    _manifest="${STAGE_DIR}/manifest.txt"
+    if [ ! -f "$_manifest" ] || [ -L "$_manifest" ]; then
+        echo "a7-backup: extracted manifest.txt missing or invalid" >&2
+        exit 1
+    fi
+
+    # Verify manifest checksums if present
+    _csum_tool=$(sed -n 's/^checksum=//p' "$_manifest" | head -n 1 | tr -d '\r')
+    _in_files=0
+    _checked=0
+    while IFS= read -r _line; do
+        _line=$(printf '%s' "$_line" | tr -d '\r')
+        if [ "$_in_files" -eq 0 ]; then
+            if [ "$_line" = "---" ]; then
+                _in_files=1
+            fi
+            continue
+        fi
+        [ -n "$_line" ] || continue
+        _exp_hash="${_line%%  *}"
+        _rel="${_line#*  }"
+        if [ "$_exp_hash" = "$_line" ] || [ -z "$_rel" ]; then
+            echo "a7-backup: malformed checksum entry in manifest.txt" >&2
+            exit 1
+        fi
+        if printf '%s\n' "$_rel" | grep -Eq '(^/|(^|/)\.\.(/|$))'; then
+            echo "a7-backup: unsafe path in manifest.txt: $_rel" >&2
+            exit 1
+        fi
+        if [ ! -f "${STAGE_DIR}/${_rel}" ] || [ -L "${STAGE_DIR}/${_rel}" ]; then
+            echo "a7-backup: manifest file missing from archive: $_rel" >&2
+            exit 1
+        fi
+        if [ -n "$_csum_tool" ]; then
+            if ! command -v "$_csum_tool" >/dev/null 2>&1; then
+                echo "a7-backup: checksum tool '$_csum_tool' unavailable to verify manifest" >&2
+                exit 1
+            fi
+            _got_hash=$(compute_file_hash "$_csum_tool" "${STAGE_DIR}/${_rel}")
+            if [ "$_got_hash" != "$_exp_hash" ]; then
+                echo "a7-backup: checksum mismatch for $_rel" >&2
+                exit 1
+            fi
+            _checked=$((_checked + 1))
+        fi
+    done < "$_manifest"
+
+    # Copy staged files into ${A7_BACKUP_ROOT}
+    _files_tmp="${STAGE_DIR}/.restore_list"
+    (cd "$STAGE_DIR" && find . -type f ! -name 'manifest.txt' ! -name '.restore_list') \
+        | sed 's|^\./||' | LC_ALL=C sort > "$_files_tmp"
+
+    _restored=0
+    while IFS= read -r _rel; do
+        [ -n "$_rel" ] || continue
+        _dst="${ROOT_PREFIX}/${_rel}"
+        _dst_dir=$(dirname "$_dst")
+        mkdir -p "$_dst_dir"
+        if [ -L "$_dst" ]; then
+            echo "a7-backup: refusing to overwrite symlink destination: $_dst" >&2
+            exit 1
+        fi
+        _dst_tmp="${_dst}.a7bak.$$"
+        cp -p "${STAGE_DIR}/${_rel}" "$_dst_tmp"
+        if [ "$_rel" = "userdata/a7os/ai.conf" ]; then
+            chmod 0600 "$_dst_tmp"
+        fi
+        mv -f "$_dst_tmp" "$_dst"
+        if [ "$_rel" = "userdata/a7os/ai.conf" ]; then
+            chmod 0600 "$_dst"
+        fi
+        _restored=$((_restored + 1))
+    done < "$_files_tmp"
+    rm -f "$_files_tmp"
+
+    echo "Restored OK: ${_restored} files into ${ROOT_PREFIX:-/} (${_checked} checksums verified)"
+}
+
+case "${1:-}" in
+    create)
+        shift
+        cmd_create "$@"
+        ;;
+    list)
+        shift
+        cmd_list "$@"
+        ;;
+    verify)
+        shift
+        cmd_verify "$@"
+        ;;
+    restore)
+        shift
+        cmd_restore "$@"
+        ;;
+    -h|--help|help)
+        usage
+        exit 0
+        ;;
+    *)
+        usage >&2
+        exit 1
+        ;;
+esac

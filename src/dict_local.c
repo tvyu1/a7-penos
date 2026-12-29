@@ -2168,6 +2168,246 @@ size_t a7_dict_search_prefix(const char *prefix,
     return found;
 }
 
+static bool is_utf8_fullwidth_space(const char *s, size_t len) {
+    return len >= 3u &&
+           (unsigned char)s[0] == 0xE3u &&
+           (unsigned char)s[1] == 0x80u &&
+           (unsigned char)s[2] == 0x80u;
+}
+
+/* Return byte length of a Chinese/ASCII gloss separator at s[0..len-1], or 0. */
+static size_t cn_sep_len(const char *s, size_t len) {
+    if (len == 0u) return 0u;
+    unsigned char b0 = (unsigned char)s[0];
+    if (b0 == ';' || b0 == ',' || b0 == '/') return 1u;
+    if (len >= 3u) {
+        unsigned char b1 = (unsigned char)s[1];
+        unsigned char b2 = (unsigned char)s[2];
+        /* ； (EF BC 9B), ， (EF BC 8C), 、 (E3 80 81) */
+        if (b0 == 0xEFu && b1 == 0xBCu && (b2 == 0x9Bu || b2 == 0x8Cu)) return 3u;
+        if (b0 == 0xE3u && b1 == 0x80u && b2 == 0x81u) return 3u;
+    }
+    return 0u;
+}
+
+/* Trim leading/trailing ASCII whitespace and UTF-8 ideographic space (U+3000). */
+static void cn_trim_span(const char *s, size_t len, const char **out_ptr, size_t *out_len) {
+    size_t a = 0u;
+    size_t b = len;
+    while (a < b) {
+        if (is_ascii_space(s[a])) {
+            a++;
+        } else if (is_utf8_fullwidth_space(s + a, b - a)) {
+            a += 3u;
+        } else {
+            break;
+        }
+    }
+    while (b > a) {
+        if (is_ascii_space(s[b - 1u])) {
+            b--;
+        } else if (b - a >= 3u && is_utf8_fullwidth_space(s + b - 3u, 3u)) {
+            b -= 3u;
+        } else {
+            break;
+        }
+    }
+    *out_ptr = s + a;
+    *out_len = b - a;
+}
+
+/* Compute match priority score for `meaning` against trimmed query `q` (length `qlen`).
+ * Returns 0 if no match, otherwise higher score = better match. */
+static int score_cn_meaning(const char *meaning, const char *q, size_t qlen) {
+    if (!meaning || !meaning[0] || !q || qlen == 0u) return 0;
+    if (!strstr(meaning, q)) return 0;
+
+    size_t mlen = strlen(meaning);
+    const char *mptr = NULL;
+    size_t mtrimmed = 0u;
+    cn_trim_span(meaning, mlen, &mptr, &mtrimmed);
+    if (mtrimmed == qlen && memcmp(mptr, q, qlen) == 0) {
+        return 420;
+    }
+
+    int best = 100; /* General substring match */
+    size_t pos = 0u;
+    int seg_idx = 0;
+
+    while (pos <= mlen) {
+        size_t start = pos;
+        while (pos < mlen && cn_sep_len(meaning + pos, mlen - pos) == 0u) {
+            pos++;
+        }
+        size_t raw_len = pos - start;
+
+        const char *seg = NULL;
+        size_t seglen = 0u;
+        cn_trim_span(meaning + start, raw_len, &seg, &seglen);
+
+        if (seglen > 0u) {
+            int bonus = (seg_idx == 0) ? 10 : 0;
+            if (seglen == qlen && memcmp(seg, q, qlen) == 0) {
+                int sc = 400 + bonus;
+                if (sc > best) best = sc;
+            } else {
+                /* Also check segment core before opening parenthesis `（` or `(` */
+                size_t core_len = seglen;
+                for (size_t k = 0u; k < seglen; k++) {
+                    if (seg[k] == '(' ||
+                        (k + 2u < seglen &&
+                         (unsigned char)seg[k] == 0xEFu &&
+                         (unsigned char)seg[k + 1u] == 0xBCu &&
+                         (unsigned char)seg[k + 2u] == 0x88u)) {
+                        core_len = k;
+                        break;
+                    }
+                }
+                const char *core = NULL;
+                size_t clen = 0u;
+                cn_trim_span(seg, core_len, &core, &clen);
+                if (clen == qlen && memcmp(core, q, qlen) == 0) {
+                    int sc = 300 + bonus;
+                    if (sc > best) best = sc;
+                } else if (seglen > qlen && memcmp(seg, q, qlen) == 0) {
+                    int sc = 200 + bonus;
+                    if (sc > best) best = sc;
+                }
+            }
+            seg_idx++;
+        }
+
+        if (pos >= mlen) break;
+        size_t sep = cn_sep_len(meaning + pos, mlen - pos);
+        pos += (sep > 0u) ? sep : 1u;
+    }
+
+    return best;
+}
+
+typedef struct {
+    int    score;
+    size_t meaning_len;
+    size_t idx;
+    bool   from_custom;
+} cn_match_t;
+
+static const char *cn_match_word(const cn_match_t *m) {
+    return m->from_custom ? g_custom[m->idx].word : k_builtin_dict[m->idx].word;
+}
+
+static int cmp_cn_match(const void *va, const void *vb) {
+    const cn_match_t *a = (const cn_match_t *)va;
+    const cn_match_t *b = (const cn_match_t *)vb;
+    if (a->score != b->score) return (b->score > a->score) ? 1 : -1;
+    if (a->meaning_len != b->meaning_len) return (a->meaning_len < b->meaning_len) ? -1 : 1;
+    if (a->from_custom != b->from_custom) return a->from_custom ? -1 : 1;
+    return strcmp(cn_match_word(a), cn_match_word(b));
+}
+
+size_t a7_dict_search_cn(const char *cn_query,
+                         a7_dict_entry_t *out,
+                         size_t max_out) {
+    if (!cn_query || !out || max_out == 0u) return 0u;
+
+    const char *qptr = NULL;
+    size_t qlen = 0u;
+    cn_trim_span(cn_query, strlen(cn_query), &qptr, &qlen);
+    if (qlen == 0u) return 0u;
+
+    char qbuf[128];
+    if (qlen >= sizeof(qbuf)) qlen = sizeof(qbuf) - 1u;
+    memcpy(qbuf, qptr, qlen);
+    qbuf[qlen] = '\0';
+
+    size_t cap = 32u;
+    size_t count = 0u;
+    cn_match_t *matches = (cn_match_t *)malloc(cap * sizeof(cn_match_t));
+    if (!matches) return 0u;
+
+    /* 1. Search loaded custom TSV entries first */
+    for (size_t i = 0u; i < g_custom_count; i++) {
+        int sc = score_cn_meaning(g_custom[i].meaning, qbuf, qlen);
+        if (sc <= 0) continue;
+
+        size_t mlen = strlen(g_custom[i].meaning);
+        bool updated = false;
+        for (size_t k = 0u; k < count; k++) {
+            if (strcmp(cn_match_word(&matches[k]), g_custom[i].word) == 0) {
+                if (sc > matches[k].score ||
+                    (sc == matches[k].score && mlen < matches[k].meaning_len)) {
+                    matches[k].score = sc;
+                    matches[k].meaning_len = mlen;
+                    matches[k].idx = i;
+                    matches[k].from_custom = true;
+                }
+                updated = true;
+                break;
+            }
+        }
+        if (updated) continue;
+
+        if (count >= cap) {
+            size_t ncap = cap * 2u;
+            cn_match_t *nb = (cn_match_t *)realloc(matches, ncap * sizeof(cn_match_t));
+            if (!nb) break;
+            matches = nb;
+            cap = ncap;
+        }
+        matches[count].score = sc;
+        matches[count].meaning_len = mlen;
+        matches[count].idx = i;
+        matches[count].from_custom = true;
+        count++;
+    }
+
+    size_t custom_match_count = count;
+
+    /* 2. Search built-in static lexicon, deduplicating against matched custom words */
+    for (size_t i = 0u; i < k_builtin_count; i++) {
+        int sc = score_cn_meaning(k_builtin_dict[i].meaning, qbuf, qlen);
+        if (sc <= 0) continue;
+
+        bool dup = false;
+        for (size_t k = 0u; k < custom_match_count; k++) {
+            if (strcmp(g_custom[matches[k].idx].word, k_builtin_dict[i].word) == 0) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) continue;
+
+        if (count >= cap) {
+            size_t ncap = cap * 2u;
+            cn_match_t *nb = (cn_match_t *)realloc(matches, ncap * sizeof(cn_match_t));
+            if (!nb) break;
+            matches = nb;
+            cap = ncap;
+        }
+        matches[count].score = sc;
+        matches[count].meaning_len = strlen(k_builtin_dict[i].meaning);
+        matches[count].idx = i;
+        matches[count].from_custom = false;
+        count++;
+    }
+
+    if (count > 1u) {
+        qsort(matches, count, sizeof(cn_match_t), cmp_cn_match);
+    }
+
+    size_t out_n = (count < max_out) ? count : max_out;
+    for (size_t i = 0u; i < out_n; i++) {
+        if (matches[i].from_custom) {
+            out[i] = g_custom[matches[i].idx];
+        } else {
+            fill_from_static(&k_builtin_dict[matches[i].idx], &out[i]);
+        }
+    }
+
+    free(matches);
+    return out_n;
+}
+
 void a7_dict_unload_custom(void) {
     free(g_custom);
     g_custom = NULL;

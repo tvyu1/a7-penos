@@ -7,6 +7,8 @@
 #include "sys_wifi.h"
 #include "app_runner.h"
 #include "a7os/audio.h"
+#include "a7os/clipboard.h"
+#include "a7os/notify.h"
 #include "a7os/scanner.h"
 #include "a7os/system.h"
 #include "ui/ui_anim.h"
@@ -487,7 +489,7 @@ static void on_ipc_request(const a7_ipc_req_t *req,
 
     if (strcmp(req->cmd, "sys.version") == 0) {
         snprintf(resp, resp_sz,
-                 "{\"ok\":true,\"name\":\"A7-PenOS\",\"version\":\"2.1.0\","
+                 "{\"ok\":true,\"name\":\"A7-PenOS\",\"version\":\"2.2.0\","
                  "\"build_date\":\"%s\",\"arch\":\"armv7-a-neon\"}",
                  __DATE__);
         return;
@@ -505,10 +507,108 @@ static void on_ipc_request(const a7_ipc_req_t *req,
             dk_free = (unsigned long)(((uint64_t)st_disk.f_bavail * st_disk.f_frsize) / (1024ULL * 1024ULL));
         }
         snprintf(resp, resp_sz,
-                 "{\"ok\":true,\"version\":\"A7-PenOS v2.1.0\","
+                 "{\"ok\":true,\"version\":\"A7-PenOS v2.2.0\","
                  "\"userdata_total_mb\":%lu,\"userdata_free_mb\":%lu,"
                  "\"userdisk_total_mb\":%lu,\"userdisk_free_mb\":%lu}",
                  ud_tot, ud_free, dk_tot, dk_free);
+        return;
+    }
+
+    if (strcmp(req->cmd, "clip.get") == 0) {
+        char text[A7_CLIP_MAX_TEXT];
+        text[0] = '\0';
+        (void)a7_clip_get(text, sizeof(text));
+        size_t esc_cap = (resp_sz > 32u) ? (resp_sz - 32u) : 1u;
+        char *esc = (char *)malloc(esc_cap);
+        if (!esc) {
+            snprintf(resp, resp_sz, "{\"ok\":false,\"error\":\"oom\"}");
+            return;
+        }
+        a7_json_escape(text, esc, esc_cap);
+        snprintf(resp, resp_sz, "{\"ok\":true,\"text\":\"%s\"}", esc);
+        free(esc);
+        return;
+    }
+
+    if (strcmp(req->cmd, "clip.set") == 0) {
+        if (req->text[0] == '\0') {
+            snprintf(resp, resp_sz, "{\"ok\":false,\"error\":\"missing_text\"}");
+            return;
+        }
+        const char *src = (req->source[0] != '\0') ? req->source : "ipc";
+        bool ok = a7_clip_set(req->text, src);
+        snprintf(resp, resp_sz, "{\"ok\":%s}", ok ? "true" : "false");
+        return;
+    }
+
+    if (strcmp(req->cmd, "clip.clear") == 0) {
+        bool ok = a7_clip_clear();
+        snprintf(resp, resp_sz, "{\"ok\":%s}", ok ? "true" : "false");
+        return;
+    }
+
+    if (strcmp(req->cmd, "notify.push") == 0) {
+        if (req->title[0] == '\0' && req->body[0] == '\0') {
+            snprintf(resp, resp_sz, "{\"ok\":false,\"error\":\"missing_title\"}");
+            return;
+        }
+        a7_notify_level_t lv = A7_NOTIFY_INFO;
+        if (req->has_level) {
+            if (req->level == 1) lv = A7_NOTIFY_WARN;
+            else if (req->level >= 2) lv = A7_NOTIFY_ERR;
+        }
+        const char *app = (req->source[0] != '\0') ? req->source : "ipc";
+        uint32_t id = a7_notify_push(lv, app, req->title, req->body);
+        if (id == 0u) {
+            snprintf(resp, resp_sz, "{\"ok\":false,\"error\":\"push_failed\"}");
+            return;
+        }
+        snprintf(resp, resp_sz, "{\"ok\":true,\"id\":%u}", (unsigned)id);
+        return;
+    }
+
+    if (strcmp(req->cmd, "notify.list") == 0) {
+        a7_notify_item_t *items = (a7_notify_item_t *)calloc(A7_NOTIFY_MAX_ITEMS, sizeof(*items));
+        if (!items) {
+            snprintf(resp, resp_sz, "{\"ok\":false,\"error\":\"oom\"}");
+            return;
+        }
+        size_t n = a7_notify_list(items, A7_NOTIFY_MAX_ITEMS);
+        size_t unread = a7_notify_unread_count();
+        size_t pos = 0;
+        int h = snprintf(resp, resp_sz,
+                         "{\"ok\":true,\"unread\":%u,\"count\":%u,\"items\":[",
+                         (unsigned)unread, (unsigned)n);
+        if (h > 0 && (size_t)h < resp_sz) {
+            pos = (size_t)h;
+        }
+        for (size_t i = 0; i < n && pos + 64u < resp_sz; i++) {
+            char eapp[64], etitle[128], ebody[256];
+            a7_json_escape(items[i].app, eapp, sizeof(eapp));
+            a7_json_escape(items[i].title, etitle, sizeof(etitle));
+            a7_json_escape(items[i].body, ebody, sizeof(ebody));
+            int w = snprintf(resp + pos, resp_sz - pos,
+                             "%s{\"id\":%u,\"level\":%d,\"read\":%s,\"app\":\"%s\",\"title\":\"%s\",\"body\":\"%s\",\"ts\":%lld}",
+                             (i > 0u) ? "," : "",
+                             (unsigned)items[i].id,
+                             (int)items[i].level,
+                             items[i].read ? "true" : "false",
+                             eapp, etitle, ebody,
+                             (long long)items[i].timestamp);
+            if (w <= 0 || pos + (size_t)w + 4u >= resp_sz) {
+                resp[pos] = '\0';
+                break;
+            }
+            pos += (size_t)w;
+        }
+        free(items);
+        snprintf(resp + pos, resp_sz - pos, "]}");
+        return;
+    }
+
+    if (strcmp(req->cmd, "notify.clear") == 0) {
+        bool ok = a7_notify_clear();
+        snprintf(resp, resp_sz, "{\"ok\":%s}", ok ? "true" : "false");
         return;
     }
 
@@ -839,11 +939,15 @@ int main(int argc, char **argv) {
                         low_bat_warned_10 = true;
                         if (hw.brightness > 45) (void)sys_hw_set_brightness(45);
                         ui_manager_toast("电量严重不足 (<=5%)，已自动降低亮度", 3500);
+                        (void)a7_notify_push(A7_NOTIFY_WARN, "system", "电量偏低",
+                                             "电量严重不足 (<=5%)，已自动降低亮度");
                         if (ipc) sys_ipc_broadcast_event(ipc, "low_battery_critical");
                     } else if (hw.bat.capacity_pct <= 10 && !low_bat_warned_10) {
                         low_bat_warned_10 = true;
                         if (hw.brightness > 90) (void)sys_hw_set_brightness(90);
                         ui_manager_toast("电量低于 10%，请及时充电", 3000);
+                        (void)a7_notify_push(A7_NOTIFY_WARN, "system", "电量偏低",
+                                             "电量低于 10%，请及时充电");
                         if (ipc) sys_ipc_broadcast_event(ipc, "low_battery");
                     }
                 }

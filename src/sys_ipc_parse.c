@@ -265,6 +265,29 @@ bool a7_ipc_parse_request(const char *line, a7_ipc_req_t *out) {
             if (!parse_jstr(&p, out->page, sizeof(out->page))) return false;
         } else if (strcmp(key, "id") == 0) {
             if (!parse_jstr(&p, out->id, sizeof(out->id))) return false;
+        } else if (strcmp(key, "title") == 0) {
+            if (!parse_jstr(&p, out->title, sizeof(out->title))) return false;
+        } else if (strcmp(key, "body") == 0) {
+            if (!parse_jstr(&p, out->body, sizeof(out->body))) return false;
+        } else if (strcmp(key, "source") == 0 || strcmp(key, "app") == 0) {
+            if (!parse_jstr(&p, out->source, sizeof(out->source))) return false;
+        } else if (strcmp(key, "level") == 0) {
+            if (*p == '"') {
+                char lbuf[16];
+                if (!parse_jstr(&p, lbuf, sizeof(lbuf))) return false;
+                if (strcmp(lbuf, "warn") == 0 || strcmp(lbuf, "WARN") == 0) {
+                    out->level = 1;
+                } else if (strcmp(lbuf, "err") == 0 || strcmp(lbuf, "error") == 0 ||
+                           strcmp(lbuf, "ERR") == 0 || strcmp(lbuf, "ERROR") == 0) {
+                    out->level = 2;
+                } else {
+                    out->level = 0;
+                }
+                out->has_level = true;
+            } else {
+                if (!parse_jint(&p, &out->level)) return false;
+                out->has_level = true;
+            }
         } else if (strcmp(key, "val") == 0) {
             if (!parse_jint(&p, &out->val)) return false;
             out->has_val = true;

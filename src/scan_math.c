@@ -70,29 +70,31 @@ static size_t utf8_next(const char *s, uint32_t *out_cp) {
         if (out_cp) *out_cp = u[0];
         return 1;
     }
-    if ((u[0] & 0xE0u) == 0xC0u && (u[1] & 0xC0u) == 0x80u) {
+    if (u[0] >= 0xC2u && u[0] <= 0xDFu && (u[1] & 0xC0u) == 0x80u) {
         if (out_cp) *out_cp = ((uint32_t)(u[0] & 0x1Fu) << 6) | (u[1] & 0x3Fu);
         return 2;
     }
     if ((u[0] & 0xF0u) == 0xE0u && (u[1] & 0xC0u) == 0x80u && (u[2] & 0xC0u) == 0x80u) {
-        if (out_cp) {
-            *out_cp = ((uint32_t)(u[0] & 0x0Fu) << 12) |
+        uint32_t cp = ((uint32_t)(u[0] & 0x0Fu) << 12) |
                       ((uint32_t)(u[1] & 0x3Fu) << 6) |
                       (u[2] & 0x3Fu);
+        if (cp >= 0x800u && !(cp >= 0xD800u && cp <= 0xDFFFu)) {
+            if (out_cp) *out_cp = cp;
+            return 3;
         }
-        return 3;
     }
-    if ((u[0] & 0xF8u) == 0xF0u && (u[1] & 0xC0u) == 0x80u &&
+    if (u[0] >= 0xF0u && u[0] <= 0xF4u && (u[1] & 0xC0u) == 0x80u &&
         (u[2] & 0xC0u) == 0x80u && (u[3] & 0xC0u) == 0x80u) {
-        if (out_cp) {
-            *out_cp = ((uint32_t)(u[0] & 0x07u) << 18) |
+        uint32_t cp = ((uint32_t)(u[0] & 0x07u) << 18) |
                       ((uint32_t)(u[1] & 0x3Fu) << 12) |
                       ((uint32_t)(u[2] & 0x3Fu) << 6) |
                       (u[3] & 0x3Fu);
+        if (cp >= 0x10000u && cp <= 0x10FFFFu) {
+            if (out_cp) *out_cp = cp;
+            return 4;
         }
-        return 4;
     }
-    if (out_cp) *out_cp = u[0];
+    if (out_cp) *out_cp = 0xFFFDu;
     return 1;
 }
 
@@ -217,13 +219,14 @@ bool a7_scan_text_has_math(const char *utf8) {
             }
         } else if (cp >= '0' && cp <= '9') {
             has_digit = true;
-        } else if (cp < 0x80u && is_ascii_alpha((char)cp)) {
+        } else if (n == 1u && cp < 0x80u && is_ascii_alpha((char)cp)) {
             const char *wstart = p;
             while (is_ascii_alpha(*p)) p++;
             size_t wlen = (size_t)(p - wstart);
             if (is_math_func_word(wstart, wlen)) {
                 strong_hits++;
             }
+            if (p == wstart) p += n;
             continue;
         }
         p += n;

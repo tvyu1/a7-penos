@@ -133,6 +133,14 @@ static inline char v_to_lower(char c) {
     return (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : c;
 }
 
+static bool v_has_non_ascii(const char *s) {
+    if (!s) return false;
+    for (const unsigned char *p = (const unsigned char *)s; *p != 0u; p++) {
+        if (*p >= 0x80u) return true;
+    }
+    return false;
+}
+
 static int v_ascii_casecmp(const char *a, const char *b) {
     if (!a || !b) return (a == b) ? 0 : (a ? 1 : -1);
     while (*a && *b) {
@@ -516,6 +524,11 @@ static void load_search_results(vocab_ctx_t *v) {
                 }
             }
         }
+    } else if (v_has_non_ascii(v->search_query)) {
+        /* Offline Chinese -> English reverse lookup */
+        v->search_count = a7_dict_search_cn(v->search_query,
+                                            v->search_results,
+                                            VOCAB_SEARCH_MAX);
     } else {
         v->search_count = a7_dict_search_prefix(v->search_query,
                                                 v->search_results,
@@ -544,7 +557,7 @@ static void load_search_results(vocab_ctx_t *v) {
         lv_label_set_text(v->search_query_lbl, v->search_query);
         lv_obj_set_style_text_color(v->search_query_lbl, UI_COLOR(UI_COL_TEXT), 0);
     } else {
-        lv_label_set_text(v->search_query_lbl, "点击输入英文前缀查词 (支持词形还原)");
+        lv_label_set_text(v->search_query_lbl, "中/英文查词 (支持拼音/词形还原)");
         lv_obj_set_style_text_color(v->search_query_lbl, UI_COLOR(UI_COL_MUTED), 0);
     }
 
@@ -689,7 +702,7 @@ static void on_open_search_ime(lv_event_t *e) {
     memset(&opts, 0, sizeof(opts));
     opts.title = "查词搜索";
     opts.initial_text = v->search_query;
-    opts.placeholder = "输入英文前缀...";
+    opts.placeholder = "中/英文查词 (支持拼音/词形还原)";
     opts.max_len = 48u;
     opts.password_mode = false;
     opts.on_done = on_ime_search_done;

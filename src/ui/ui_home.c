@@ -27,6 +27,7 @@ static const char *resolve_app_icon(const char *icon) {
     if (strcmp(icon, "music") == 0 || strcmp(icon, "mic") == 0 || strcmp(icon, "voice") == 0) return LV_SYMBOL_AUDIO;
     if (strcmp(icon, "video") == 0) return LV_SYMBOL_VIDEO;
     if (strcmp(icon, "file") == 0) return LV_SYMBOL_DIRECTORY;
+    if (strcmp(icon, "term") == 0) return LV_SYMBOL_KEYBOARD;
     if (strcmp(icon, "lab") == 0 || strcmp(icon, "gear") == 0) return LV_SYMBOL_SETTINGS;
     if (strcmp(icon, "star") == 0) return LV_SYMBOL_OK;
     if (strcmp(icon, "wifi") == 0) return LV_SYMBOL_WIFI;

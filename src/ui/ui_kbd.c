@@ -3,14 +3,18 @@
  *
  * Layout:
  *  - Top input bar (y=2, h=36): title label, horizontally-scrollable live
- *    text preview box (masks with '*' in password_mode), 清空, 取消, 确定.
- *  - Bottom compact keyboard (y=42, h=126, 4 rows x 30px height, 2px row gap):
- *      * Mode 0 (小写): QWERTY lowercase + . / + 123 空格 - _ : 确定
- *      * Mode 1 (大写): QWERTY uppercase + . / + 123 空格 - _ : 确定
- *      * Mode 2 (数符): 0-9, common symbols, URL shortcuts (https://, .com)
+ *    text preview box (masks with '*' in password_mode), 粘贴, 清空, 取消, 确定.
+ *  - Pinyin candidate bar (y=40, h=26, visible only in IME_MODE_PINYIN).
+ *  - Bottom compact keyboard:
+ *      * Mode 0 (小写): y=42, h=126 (4 rows x 30px) QWERTY lowercase
+ *      * Mode 1 (大写): y=42, h=126 (4 rows x 30px) QWERTY uppercase
+ *      * Mode 2 (数符): y=42, h=126 (4 rows x 30px) 0-9, symbols, URL shortcuts
+ *      * Mode 3 (拼音): y=68, h=102 (4 rows x 24px) Pinyin input + candidates + assoc
  *  - Zero <ctype.h> usage; zero-leak cleanup via LV_EVENT_DELETE.
  */
 #include "a7os/ime.h"
+#include "a7os/clipboard.h"
+#include "a7os/pinyin.h"
 #include "ui/ui_anim.h"
 #include "ui/ui_theme.h"
 
@@ -26,9 +30,10 @@
 #define IME_HARD_MAX       4096u
 
 typedef enum {
-    IME_MODE_LOWER = 0,
-    IME_MODE_UPPER = 1,
-    IME_MODE_SYM   = 2,
+    IME_MODE_LOWER  = 0,
+    IME_MODE_UPPER  = 1,
+    IME_MODE_SYM    = 2,
+    IME_MODE_PINYIN = 3,
 } ime_mode_t;
 
 typedef enum {
@@ -37,6 +42,7 @@ typedef enum {
     KEY_KIND_SHIFT  = 2,
     KEY_KIND_MODE   = 3,
     KEY_KIND_OK     = 4,
+    KEY_KIND_PINYIN = 5,
 } ime_key_kind_t;
 
 typedef struct {
@@ -52,6 +58,7 @@ typedef struct {
     lv_obj_t        *modal;
     lv_obj_t        *preview_box;
     lv_obj_t        *preview_lbl;
+    lv_obj_t        *cand_bar;
     lv_obj_t        *kb_box;
 
     char            *buf;
@@ -59,6 +66,12 @@ typedef struct {
     size_t           max_len;
     char            *disp_buf;
     size_t           disp_cap;
+
+    char             py_buf[24];
+    size_t           py_len;
+    a7_pinyin_cand_t cands[16];
+    size_t           cand_count;
+    bool             showing_assoc;
 
     char             placeholder[128];
     bool             password_mode;
@@ -204,15 +217,47 @@ static void ime_buf_backspace(a7_ime_ctx_t *ctx) {
     ime_refresh_preview(ctx);
 }
 
+static void ime_py_refresh_bar(a7_ime_ctx_t *ctx);
+
+static void ime_py_clear_state(a7_ime_ctx_t *ctx) {
+    if (!ctx) return;
+    ctx->py_len = 0u;
+    ctx->py_buf[0] = '\0';
+    ctx->cand_count = 0u;
+    ctx->showing_assoc = false;
+}
+
+static void ime_py_commit_pending_raw(a7_ime_ctx_t *ctx) {
+    if (!ctx || ctx->py_len == 0u) return;
+    ime_buf_append(ctx, ctx->py_buf);
+    ime_py_clear_state(ctx);
+}
+
 static void ime_buf_clear(a7_ime_ctx_t *ctx) {
     if (!ctx) return;
     ctx->len = 0u;
     ctx->buf[0] = '\0';
+    ime_py_clear_state(ctx);
     ime_refresh_preview(ctx);
+    if (ctx->mode == IME_MODE_PINYIN) {
+        ime_py_refresh_bar(ctx);
+    }
 }
 
 static void ime_finish(a7_ime_ctx_t *ctx, bool confirmed) {
     if (!ctx || ctx->closing) return;
+    if (confirmed && ctx->py_len > 0u) {
+        if (!ctx->showing_assoc && ctx->cand_count > 0u) {
+            ime_buf_append(ctx, ctx->cands[0].text);
+            size_t cons = ctx->cands[0].consumed;
+            if (cons > 0u && cons < ctx->py_len) {
+                ime_buf_append(ctx, ctx->py_buf + cons);
+            }
+        } else {
+            ime_buf_append(ctx, ctx->py_buf);
+        }
+        ime_py_clear_state(ctx);
+    }
     ctx->closing = true;
 
     a7_ime_done_cb_t cb = ctx->on_done;
@@ -281,12 +326,13 @@ static const ime_key_def_t k_lower_r2[] = {
 };
 
 static const ime_key_def_t k_alpha_r3[] = {
-    {"123",  NULL, KEY_KIND_MODE, 2, UI_COL_BTN_SEC},
-    {"空格", " ",  KEY_KIND_CHAR, 4, UI_COL_SURFACE},
-    {"-",    "-",  KEY_KIND_CHAR, 1, UI_COL_SURFACE_HI},
-    {"_",    "_",  KEY_KIND_CHAR, 1, UI_COL_SURFACE_HI},
-    {":",    ":",  KEY_KIND_CHAR, 1, UI_COL_SURFACE_HI},
-    {"确定", NULL, KEY_KIND_OK,   2, UI_COL_BLUE},
+    {"拼",   NULL, KEY_KIND_PINYIN, 1, UI_COL_BTN_SEC},
+    {"123",  NULL, KEY_KIND_MODE,   1, UI_COL_BTN_SEC},
+    {"空格", " ",  KEY_KIND_CHAR,   4, UI_COL_SURFACE},
+    {"-",    "-",  KEY_KIND_CHAR,   1, UI_COL_SURFACE_HI},
+    {"_",    "_",  KEY_KIND_CHAR,   1, UI_COL_SURFACE_HI},
+    {":",    ":",  KEY_KIND_CHAR,   1, UI_COL_SURFACE_HI},
+    {"确定", NULL, KEY_KIND_OK,     2, UI_COL_BLUE},
 };
 
 static const ime_key_def_t k_upper_r0[] = {
@@ -368,14 +414,157 @@ static const ime_key_def_t k_sym_r2[] = {
 };
 
 static const ime_key_def_t k_sym_r3[] = {
-    {"abc",      NULL,       KEY_KIND_MODE, 2, UI_COL_BTN_SEC},
-    {"空格",     " ",        KEY_KIND_CHAR, 3, UI_COL_SURFACE},
-    {"https://", "https://", KEY_KIND_CHAR, 2, UI_COL_SURFACE_HI},
-    {".com",     ".com",     KEY_KIND_CHAR, 2, UI_COL_SURFACE_HI},
-    {"确定",     NULL,       KEY_KIND_OK,   2, UI_COL_BLUE},
+    {"拼",       NULL,       KEY_KIND_PINYIN, 1, UI_COL_BTN_SEC},
+    {"abc",      NULL,       KEY_KIND_MODE,   1, UI_COL_BTN_SEC},
+    {"空格",     " ",        KEY_KIND_CHAR,   3, UI_COL_SURFACE},
+    {"https://", "https://", KEY_KIND_CHAR,   2, UI_COL_SURFACE_HI},
+    {".com",     ".com",     KEY_KIND_CHAR,   2, UI_COL_SURFACE_HI},
+    {"确定",     NULL,       KEY_KIND_OK,     2, UI_COL_BLUE},
+};
+
+static const ime_key_def_t k_pinyin_r2[] = {
+    {LV_SYMBOL_UP, NULL, KEY_KIND_SHIFT, 1, UI_COL_BTN_SEC},
+    {"z",  "z",  KEY_KIND_CHAR, 1, UI_COL_SURFACE},
+    {"x",  "x",  KEY_KIND_CHAR, 1, UI_COL_SURFACE},
+    {"c",  "c",  KEY_KIND_CHAR, 1, UI_COL_SURFACE},
+    {"v",  "v",  KEY_KIND_CHAR, 1, UI_COL_SURFACE},
+    {"b",  "b",  KEY_KIND_CHAR, 1, UI_COL_SURFACE},
+    {"n",  "n",  KEY_KIND_CHAR, 1, UI_COL_SURFACE},
+    {"m",  "m",  KEY_KIND_CHAR, 1, UI_COL_SURFACE},
+    {"，", "，", KEY_KIND_CHAR, 1, UI_COL_SURFACE_HI},
+    {"。", "。", KEY_KIND_CHAR, 1, UI_COL_SURFACE_HI},
+};
+
+static const ime_key_def_t k_pinyin_r3[] = {
+    {"拼",   NULL, KEY_KIND_PINYIN, 1, UI_COL_BLUE},
+    {"123",  NULL, KEY_KIND_MODE,   1, UI_COL_BTN_SEC},
+    {"空格", " ",  KEY_KIND_CHAR,   4, UI_COL_SURFACE},
+    {"？",   "？", KEY_KIND_CHAR,   1, UI_COL_SURFACE_HI},
+    {"！",   "！", KEY_KIND_CHAR,   1, UI_COL_SURFACE_HI},
+    {"、",   "、", KEY_KIND_CHAR,   1, UI_COL_SURFACE_HI},
+    {"确定", NULL, KEY_KIND_OK,     2, UI_COL_BLUE},
 };
 
 static void ime_rebuild_keyboard(a7_ime_ctx_t *ctx);
+
+/* ---------------- Pinyin Candidate Bar Helpers ---------------- */
+
+static void ime_py_commit_candidate(a7_ime_ctx_t *ctx, size_t idx) {
+    if (!ctx || ctx->closing || idx >= ctx->cand_count) return;
+    a7_pinyin_cand_t chosen = ctx->cands[idx];
+    ime_buf_append(ctx, chosen.text);
+
+    if (!ctx->showing_assoc && ctx->py_len > 0u) {
+        size_t cons = chosen.consumed;
+        if (cons == 0u || cons >= ctx->py_len) {
+            ctx->py_len = 0u;
+            ctx->py_buf[0] = '\0';
+        } else {
+            size_t rem = ctx->py_len - cons;
+            memmove(ctx->py_buf, ctx->py_buf + cons, rem);
+            ctx->py_len = rem;
+            ctx->py_buf[rem] = '\0';
+        }
+    }
+
+    if (ctx->py_len > 0u) {
+        ctx->showing_assoc = false;
+        ctx->cand_count = a7_pinyin_query(ctx->py_buf, ctx->cands, 16u);
+    } else {
+        ctx->cand_count = a7_pinyin_associate(chosen.text, ctx->cands, 16u);
+        ctx->showing_assoc = (ctx->cand_count > 0u);
+    }
+    ime_py_refresh_bar(ctx);
+}
+
+static void on_ime_py_raw_clicked(lv_event_t *e) {
+    a7_ime_ctx_t *ctx = (a7_ime_ctx_t *)lv_event_get_user_data(e);
+    if (!ctx || ctx->closing || ctx->py_len == 0u) return;
+    ime_py_commit_pending_raw(ctx);
+    ime_py_refresh_bar(ctx);
+}
+
+static void on_ime_cand_clicked(lv_event_t *e) {
+    lv_obj_t *btn = lv_event_get_target(e);
+    a7_ime_ctx_t *ctx = (a7_ime_ctx_t *)lv_event_get_user_data(e);
+    if (!ctx || !btn || ctx->closing) return;
+    size_t idx = (size_t)(uintptr_t)lv_obj_get_user_data(btn);
+    ime_py_commit_candidate(ctx, idx);
+}
+
+static void ime_py_refresh_bar(a7_ime_ctx_t *ctx) {
+    if (!ctx || !ctx->cand_bar) return;
+    lv_obj_clean(ctx->cand_bar);
+    lv_obj_scroll_to_x(ctx->cand_bar, 0, LV_ANIM_OFF);
+
+    if (ctx->py_len > 0u) {
+        /* Leading [py_buf] raw ASCII commit pill */
+        lv_obj_t *raw_btn = lv_button_create(ctx->cand_bar);
+        lv_obj_set_size(raw_btn, LV_SIZE_CONTENT, 20);
+        ui_style_button(raw_btn, UI_COL_BLUE, UI_COL_TEXT, 5);
+        lv_obj_set_style_pad_hor(raw_btn, 7, 0);
+        lv_obj_add_event_cb(raw_btn, on_ime_py_raw_clicked, LV_EVENT_CLICKED, ctx);
+
+        lv_obj_t *raw_lbl = lv_label_create(raw_btn);
+        lv_label_set_text(raw_lbl, ctx->py_buf);
+        lv_obj_set_style_text_font(raw_lbl, UI_FONT_14, 0);
+        lv_obj_center(raw_lbl);
+
+        for (size_t i = 0u; i < ctx->cand_count; i++) {
+            lv_obj_t *btn = lv_button_create(ctx->cand_bar);
+            lv_obj_set_size(btn, LV_SIZE_CONTENT, 20);
+            ui_style_button(btn, (i == 0u) ? UI_COL_SURFACE_HI : UI_COL_SURFACE,
+                            UI_COL_TEXT, 5);
+            lv_obj_set_style_bg_color(btn, UI_COLOR(UI_COL_BLUE), LV_STATE_PRESSED);
+            lv_obj_set_style_pad_hor(btn, 8, 0);
+            lv_obj_set_user_data(btn, (void *)(uintptr_t)i);
+            lv_obj_add_event_cb(btn, on_ime_cand_clicked, LV_EVENT_CLICKED, ctx);
+
+            lv_obj_t *lbl = lv_label_create(btn);
+            lv_label_set_text(lbl, ctx->cands[i].text);
+            lv_obj_set_style_text_font(lbl, &a7_font_ft_14, 0);
+            lv_obj_center(lbl);
+        }
+        return;
+    }
+
+    if (ctx->showing_assoc && ctx->cand_count > 0u) {
+        lv_obj_t *hint = lv_obj_create(ctx->cand_bar);
+        ui_style_clear_container(hint);
+        lv_obj_set_size(hint, LV_SIZE_CONTENT, 20);
+        lv_obj_set_style_bg_color(hint, UI_COLOR(UI_COL_TINT_INDIGO), 0);
+        lv_obj_set_style_bg_opa(hint, LV_OPA_COVER, 0);
+        lv_obj_set_style_radius(hint, 5, 0);
+        lv_obj_set_style_pad_hor(hint, 6, 0);
+
+        lv_obj_t *hlbl = lv_label_create(hint);
+        lv_label_set_text(hlbl, "联想");
+        lv_obj_set_style_text_font(hlbl, UI_FONT_14, 0);
+        lv_obj_set_style_text_color(hlbl, UI_COLOR(UI_COL_BLUE), 0);
+        lv_obj_center(hlbl);
+
+        for (size_t i = 0u; i < ctx->cand_count; i++) {
+            lv_obj_t *btn = lv_button_create(ctx->cand_bar);
+            lv_obj_set_size(btn, LV_SIZE_CONTENT, 20);
+            ui_style_button(btn, UI_COL_SURFACE, UI_COL_TEXT, 5);
+            lv_obj_set_style_bg_color(btn, UI_COLOR(UI_COL_BLUE), LV_STATE_PRESSED);
+            lv_obj_set_style_pad_hor(btn, 8, 0);
+            lv_obj_set_user_data(btn, (void *)(uintptr_t)i);
+            lv_obj_add_event_cb(btn, on_ime_cand_clicked, LV_EVENT_CLICKED, ctx);
+
+            lv_obj_t *lbl = lv_label_create(btn);
+            lv_label_set_text(lbl, ctx->cands[i].text);
+            lv_obj_set_style_text_font(lbl, &a7_font_ft_14, 0);
+            lv_obj_center(lbl);
+        }
+        return;
+    }
+
+    lv_obj_t *tip = lv_label_create(ctx->cand_bar);
+    lv_label_set_text(tip, "拼音模式 · 输入字母选字 (空格上屏首项)");
+    lv_obj_set_style_text_font(tip, UI_FONT_14, 0);
+    lv_obj_set_style_text_color(tip, UI_COLOR(UI_COL_DIM), 0);
+}
 
 /* ---------------- Event Handlers ---------------- */
 
@@ -398,6 +587,15 @@ static void on_ime_modal_delete(lv_event_t *e) {
     free(ctx);
 }
 
+static void on_ime_paste_clicked(lv_event_t *e) {
+    a7_ime_ctx_t *ctx = (a7_ime_ctx_t *)lv_event_get_user_data(e);
+    if (!ctx || ctx->closing) return;
+    char clip_buf[A7_CLIP_MAX_TEXT];
+    if (a7_clip_get(clip_buf, sizeof(clip_buf)) && clip_buf[0] != '\0') {
+        ime_buf_append(ctx, clip_buf);
+    }
+}
+
 static void on_ime_clear_clicked(lv_event_t *e) {
     a7_ime_ctx_t *ctx = (a7_ime_ctx_t *)lv_event_get_user_data(e);
     ime_buf_clear(ctx);
@@ -413,6 +611,27 @@ static void on_ime_confirm_clicked(lv_event_t *e) {
     ime_finish(ctx, true);
 }
 
+static void ime_handle_backspace(a7_ime_ctx_t *ctx) {
+    if (!ctx) return;
+    if (ctx->mode == IME_MODE_PINYIN) {
+        if (ctx->py_len > 0u) {
+            ctx->py_buf[--ctx->py_len] = '\0';
+            ctx->showing_assoc = false;
+            ctx->cand_count = (ctx->py_len > 0u)
+                ? a7_pinyin_query(ctx->py_buf, ctx->cands, 16u)
+                : 0u;
+            ime_py_refresh_bar(ctx);
+            return;
+        }
+        if (ctx->showing_assoc) {
+            ctx->cand_count = 0u;
+            ctx->showing_assoc = false;
+            ime_py_refresh_bar(ctx);
+        }
+    }
+    ime_buf_backspace(ctx);
+}
+
 static void on_ime_key_event(lv_event_t *e) {
     lv_event_code_t code = lv_event_get_code(e);
     lv_obj_t *btn = lv_event_get_target(e);
@@ -422,7 +641,7 @@ static void on_ime_key_event(lv_event_t *e) {
 
     if (code == LV_EVENT_LONG_PRESSED_REPEAT) {
         if (kd->kind == KEY_KIND_BS) {
-            ime_buf_backspace(ctx);
+            ime_handle_backspace(ctx);
         }
         return;
     }
@@ -431,18 +650,86 @@ static void on_ime_key_event(lv_event_t *e) {
     switch (kd->kind) {
     case KEY_KIND_CHAR:
         if (kd->insert) {
-            ime_buf_append(ctx, kd->insert);
+            if (ctx->mode == IME_MODE_PINYIN) {
+                char c0 = kd->insert[0];
+                if (c0 >= 'a' && c0 <= 'z' && kd->insert[1] == '\0') {
+                    if (ctx->py_len < 20u) {
+                        ctx->py_buf[ctx->py_len++] = c0;
+                        ctx->py_buf[ctx->py_len] = '\0';
+                        ctx->showing_assoc = false;
+                        ctx->cand_count = a7_pinyin_query(ctx->py_buf, ctx->cands, 16u);
+                        ime_py_refresh_bar(ctx);
+                    }
+                } else if (c0 == ' ' && kd->insert[1] == '\0') {
+                    if (ctx->py_len > 0u) {
+                        if (!ctx->showing_assoc && ctx->cand_count > 0u) {
+                            ime_py_commit_candidate(ctx, 0u);
+                        } else {
+                            ime_py_commit_pending_raw(ctx);
+                            ime_py_refresh_bar(ctx);
+                        }
+                    } else {
+                        if (ctx->showing_assoc) {
+                            ctx->cand_count = 0u;
+                            ctx->showing_assoc = false;
+                            ime_py_refresh_bar(ctx);
+                        }
+                        ime_buf_append(ctx, " ");
+                    }
+                } else {
+                    if (ctx->py_len > 0u) {
+                        if (!ctx->showing_assoc && ctx->cand_count > 0u) {
+                            ime_buf_append(ctx, ctx->cands[0].text);
+                            size_t cons = ctx->cands[0].consumed;
+                            if (cons > 0u && cons < ctx->py_len) {
+                                ime_buf_append(ctx, ctx->py_buf + cons);
+                            }
+                            ime_py_clear_state(ctx);
+                        } else {
+                            ime_py_commit_pending_raw(ctx);
+                        }
+                    } else {
+                        ctx->cand_count = 0u;
+                        ctx->showing_assoc = false;
+                    }
+                    ime_buf_append(ctx, kd->insert);
+                    ime_py_refresh_bar(ctx);
+                }
+            } else {
+                ime_buf_append(ctx, kd->insert);
+            }
         }
         break;
     case KEY_KIND_BS:
-        ime_buf_backspace(ctx);
+        ime_handle_backspace(ctx);
         break;
     case KEY_KIND_SHIFT:
-        ctx->mode = (ctx->mode == IME_MODE_UPPER) ? IME_MODE_LOWER : IME_MODE_UPPER;
+        if (ctx->mode == IME_MODE_PINYIN) {
+            ime_py_commit_pending_raw(ctx);
+            ctx->mode = IME_MODE_UPPER;
+        } else {
+            ctx->mode = (ctx->mode == IME_MODE_UPPER) ? IME_MODE_LOWER : IME_MODE_UPPER;
+        }
         ime_rebuild_keyboard(ctx);
         break;
     case KEY_KIND_MODE:
-        ctx->mode = (ctx->mode == IME_MODE_SYM) ? IME_MODE_LOWER : IME_MODE_SYM;
+        if (ctx->mode == IME_MODE_PINYIN) {
+            ime_py_commit_pending_raw(ctx);
+            ctx->mode = IME_MODE_SYM;
+        } else {
+            ctx->mode = (ctx->mode == IME_MODE_SYM) ? IME_MODE_LOWER : IME_MODE_SYM;
+        }
+        ime_rebuild_keyboard(ctx);
+        break;
+    case KEY_KIND_PINYIN:
+        if (ctx->password_mode) break;
+        if (ctx->mode == IME_MODE_PINYIN) {
+            ime_py_commit_pending_raw(ctx);
+            ctx->mode = IME_MODE_LOWER;
+        } else {
+            ime_py_clear_state(ctx);
+            ctx->mode = IME_MODE_PINYIN;
+        }
         ime_rebuild_keyboard(ctx);
         break;
     case KEY_KIND_OK:
@@ -453,18 +740,22 @@ static void on_ime_key_event(lv_event_t *e) {
     }
 }
 
-static void ime_build_row(a7_ime_ctx_t *ctx, const ime_key_def_t *keys, size_t count) {
+static void ime_build_row(a7_ime_ctx_t *ctx, const ime_key_def_t *keys,
+                          size_t count, int32_t row_h) {
     lv_obj_t *row = lv_obj_create(ctx->kb_box);
     ui_style_clear_container(row);
-    lv_obj_set_size(row, UI_W - 8, 30);
+    lv_obj_set_size(row, UI_W - 8, row_h);
     lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(row, LV_FLEX_ALIGN_CENTER,
                           LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_style_pad_column(row, 3, 0);
 
     for (size_t i = 0; i < count; i++) {
+        if (keys[i].kind == KEY_KIND_PINYIN && ctx->password_mode) {
+            continue;
+        }
         lv_obj_t *btn = lv_button_create(row);
-        lv_obj_set_height(btn, 30);
+        lv_obj_set_height(btn, row_h);
         lv_obj_set_flex_grow(btn, (uint8_t)keys[i].grow);
         ui_style_button(btn, keys[i].bg_hex, UI_COL_TEXT, 6);
         lv_obj_set_style_bg_color(btn, UI_COLOR(UI_COL_BLUE), LV_STATE_PRESSED);
@@ -485,21 +776,42 @@ static void ime_rebuild_keyboard(a7_ime_ctx_t *ctx) {
     if (!ctx || !ctx->kb_box) return;
     lv_obj_clean(ctx->kb_box);
 
+    if (ctx->mode == IME_MODE_PINYIN) {
+        if (ctx->cand_bar) {
+            lv_obj_remove_flag(ctx->cand_bar, LV_OBJ_FLAG_HIDDEN);
+        }
+        lv_obj_set_pos(ctx->kb_box, 4, 68);
+        lv_obj_set_size(ctx->kb_box, UI_W - 8, 102);
+
+        ime_build_row(ctx, k_lower_r0, sizeof(k_lower_r0) / sizeof(k_lower_r0[0]), 24);
+        ime_build_row(ctx, k_lower_r1, sizeof(k_lower_r1) / sizeof(k_lower_r1[0]), 24);
+        ime_build_row(ctx, k_pinyin_r2, sizeof(k_pinyin_r2) / sizeof(k_pinyin_r2[0]), 24);
+        ime_build_row(ctx, k_pinyin_r3, sizeof(k_pinyin_r3) / sizeof(k_pinyin_r3[0]), 24);
+        ime_py_refresh_bar(ctx);
+        return;
+    }
+
+    if (ctx->cand_bar) {
+        lv_obj_add_flag(ctx->cand_bar, LV_OBJ_FLAG_HIDDEN);
+    }
+    lv_obj_set_pos(ctx->kb_box, 4, 42);
+    lv_obj_set_size(ctx->kb_box, UI_W - 8, 126);
+
     if (ctx->mode == IME_MODE_LOWER) {
-        ime_build_row(ctx, k_lower_r0, sizeof(k_lower_r0) / sizeof(k_lower_r0[0]));
-        ime_build_row(ctx, k_lower_r1, sizeof(k_lower_r1) / sizeof(k_lower_r1[0]));
-        ime_build_row(ctx, k_lower_r2, sizeof(k_lower_r2) / sizeof(k_lower_r2[0]));
-        ime_build_row(ctx, k_alpha_r3, sizeof(k_alpha_r3) / sizeof(k_alpha_r3[0]));
+        ime_build_row(ctx, k_lower_r0, sizeof(k_lower_r0) / sizeof(k_lower_r0[0]), 30);
+        ime_build_row(ctx, k_lower_r1, sizeof(k_lower_r1) / sizeof(k_lower_r1[0]), 30);
+        ime_build_row(ctx, k_lower_r2, sizeof(k_lower_r2) / sizeof(k_lower_r2[0]), 30);
+        ime_build_row(ctx, k_alpha_r3, sizeof(k_alpha_r3) / sizeof(k_alpha_r3[0]), 30);
     } else if (ctx->mode == IME_MODE_UPPER) {
-        ime_build_row(ctx, k_upper_r0, sizeof(k_upper_r0) / sizeof(k_upper_r0[0]));
-        ime_build_row(ctx, k_upper_r1, sizeof(k_upper_r1) / sizeof(k_upper_r1[0]));
-        ime_build_row(ctx, k_upper_r2, sizeof(k_upper_r2) / sizeof(k_upper_r2[0]));
-        ime_build_row(ctx, k_alpha_r3, sizeof(k_alpha_r3) / sizeof(k_alpha_r3[0]));
+        ime_build_row(ctx, k_upper_r0, sizeof(k_upper_r0) / sizeof(k_upper_r0[0]), 30);
+        ime_build_row(ctx, k_upper_r1, sizeof(k_upper_r1) / sizeof(k_upper_r1[0]), 30);
+        ime_build_row(ctx, k_upper_r2, sizeof(k_upper_r2) / sizeof(k_upper_r2[0]), 30);
+        ime_build_row(ctx, k_alpha_r3, sizeof(k_alpha_r3) / sizeof(k_alpha_r3[0]), 30);
     } else {
-        ime_build_row(ctx, k_sym_r0, sizeof(k_sym_r0) / sizeof(k_sym_r0[0]));
-        ime_build_row(ctx, k_sym_r1, sizeof(k_sym_r1) / sizeof(k_sym_r1[0]));
-        ime_build_row(ctx, k_sym_r2, sizeof(k_sym_r2) / sizeof(k_sym_r2[0]));
-        ime_build_row(ctx, k_sym_r3, sizeof(k_sym_r3) / sizeof(k_sym_r3[0]));
+        ime_build_row(ctx, k_sym_r0, sizeof(k_sym_r0) / sizeof(k_sym_r0[0]), 30);
+        ime_build_row(ctx, k_sym_r1, sizeof(k_sym_r1) / sizeof(k_sym_r1[0]), 30);
+        ime_build_row(ctx, k_sym_r2, sizeof(k_sym_r2) / sizeof(k_sym_r2[0]), 30);
+        ime_build_row(ctx, k_sym_r3, sizeof(k_sym_r3) / sizeof(k_sym_r3[0]), 30);
     }
 }
 
@@ -576,7 +888,7 @@ lv_obj_t *a7_ime_open(lv_obj_t *parent, const a7_ime_opts_t *opts) {
 
     if (opts && opts->title && opts->title[0] != '\0') {
         lv_obj_t *title_lbl = lv_label_create(topbar);
-        lv_obj_set_width(title_lbl, 112);
+        lv_obj_set_size(title_lbl, 100, 18);
         lv_label_set_long_mode(title_lbl, LV_LABEL_LONG_DOT);
         lv_label_set_text(title_lbl, opts->title);
         lv_obj_set_style_text_font(title_lbl, UI_FONT_14, 0);
@@ -601,15 +913,35 @@ lv_obj_t *a7_ime_open(lv_obj_t *parent, const a7_ime_opts_t *opts) {
 
     ctx->preview_lbl = lv_label_create(ctx->preview_box);
     lv_obj_set_width(ctx->preview_lbl, LV_SIZE_CONTENT);
-    lv_obj_set_style_text_font(ctx->preview_lbl, UI_FONT_14, 0);
+    lv_obj_set_style_text_font(ctx->preview_lbl, &a7_font_ft_14, 0);
     lv_obj_set_style_text_color(ctx->preview_lbl, UI_COLOR(UI_COL_TEXT), 0);
     lv_obj_align(ctx->preview_lbl, LV_ALIGN_LEFT_MID, 0, 0);
 
-    (void)make_top_btn(topbar, "清空", 46, UI_COL_SURFACE_HI, on_ime_clear_clicked, ctx);
-    (void)make_top_btn(topbar, "取消", 46, UI_COL_BTN_SEC, on_ime_cancel_clicked, ctx);
-    (void)make_top_btn(topbar, "确定", 52, UI_COL_BLUE, on_ime_confirm_clicked, ctx);
+    (void)make_top_btn(topbar, "粘贴", 42, UI_COL_SURFACE_HI, on_ime_paste_clicked, ctx);
+    (void)make_top_btn(topbar, "清空", 42, UI_COL_SURFACE_HI, on_ime_clear_clicked, ctx);
+    (void)make_top_btn(topbar, "取消", 42, UI_COL_BTN_SEC, on_ime_cancel_clicked, ctx);
+    (void)make_top_btn(topbar, "确定", 48, UI_COL_BLUE, on_ime_confirm_clicked, ctx);
 
-    /* Bottom compact keyboard: y=42, h=126 (4 rows x 30px + 3 x 2px gap = 126px) */
+    /* Pinyin candidate bar: y=40, h=26 (hidden unless IME_MODE_PINYIN) */
+    ctx->cand_bar = lv_obj_create(modal);
+    ui_style_clear_container(ctx->cand_bar);
+    lv_obj_set_pos(ctx->cand_bar, 4, 40);
+    lv_obj_set_size(ctx->cand_bar, UI_W - 8, 26);
+    lv_obj_set_style_bg_color(ctx->cand_bar, lv_color_hex(0x141925u), 0);
+    lv_obj_set_style_bg_opa(ctx->cand_bar, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(ctx->cand_bar, 6, 0);
+    lv_obj_set_style_pad_hor(ctx->cand_bar, 4, 0);
+    lv_obj_set_style_pad_ver(ctx->cand_bar, 2, 0);
+    lv_obj_set_style_pad_column(ctx->cand_bar, 4, 0);
+    lv_obj_set_flex_flow(ctx->cand_bar, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(ctx->cand_bar, LV_FLEX_ALIGN_START,
+                          LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_add_flag(ctx->cand_bar, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_scroll_dir(ctx->cand_bar, LV_DIR_HOR);
+    lv_obj_set_scrollbar_mode(ctx->cand_bar, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_add_flag(ctx->cand_bar, LV_OBJ_FLAG_HIDDEN);
+
+    /* Bottom compact keyboard: y=42, h=126 (or y=68, h=102 in Pinyin mode) */
     ctx->kb_box = lv_obj_create(modal);
     ui_style_clear_container(ctx->kb_box);
     lv_obj_set_pos(ctx->kb_box, 4, 42);
@@ -618,6 +950,22 @@ lv_obj_t *a7_ime_open(lv_obj_t *parent, const a7_ime_opts_t *opts) {
     lv_obj_set_flex_align(ctx->kb_box, LV_FLEX_ALIGN_START,
                           LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_style_pad_row(ctx->kb_box, 2, 0);
+
+    const char *env_py = getenv("A7_IME_PREVIEW_PINYIN");
+    if (!ctx->password_mode && env_py && env_py[0] != '\0') {
+        ctx->mode = IME_MODE_PINYIN;
+        for (size_t i = 0u; env_py[i] != '\0' && ctx->py_len < 20u; i++) {
+            char c = env_py[i];
+            if (c >= 'A' && c <= 'Z') c = (char)(c + ('a' - 'A'));
+            if (c >= 'a' && c <= 'z') {
+                ctx->py_buf[ctx->py_len++] = c;
+            }
+        }
+        ctx->py_buf[ctx->py_len] = '\0';
+        if (ctx->py_len > 0u) {
+            ctx->cand_count = a7_pinyin_query(ctx->py_buf, ctx->cands, 16u);
+        }
+    }
 
     ime_rebuild_keyboard(ctx);
 

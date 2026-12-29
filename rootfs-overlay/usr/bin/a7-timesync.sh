@@ -54,10 +54,10 @@ sync_via_http() {
         case "$url" in
             https://*)
                 # shellcheck disable=SC2086
-                hdr=$(/usr/bin/curl -sI $ca_arg --connect-timeout 4 --max-time 6 "$url" 2>/dev/null | grep -i '^Date:' | head -n 1 | sed 's/^[Dd][Aa][Tt][Ee]:[[:space:]]*//; s/\r$//')
+                hdr=$(/usr/bin/curl -sI $ca_arg --connect-timeout 4 --max-time 6 "$url" 2>/dev/null | grep -i '^Date:' | head -n 1 | tr -d '\r' | sed 's/^[Dd][Aa][Tt][Ee]:[[:space:]]*//')
                 ;;
             *)
-                hdr=$(/usr/bin/curl -sI --connect-timeout 4 --max-time 6 "$url" 2>/dev/null | grep -i '^Date:' | head -n 1 | sed 's/^[Dd][Aa][Tt][Ee]:[[:space:]]*//; s/\r$//')
+                hdr=$(/usr/bin/curl -sI --connect-timeout 4 --max-time 6 "$url" 2>/dev/null | grep -i '^Date:' | head -n 1 | tr -d '\r' | sed 's/^[Dd][Aa][Tt][Ee]:[[:space:]]*//')
                 ;;
         esac
         [ -n "$hdr" ] || continue
@@ -70,9 +70,9 @@ sync_via_http() {
             }
             {
                 day=$2; mon=m[$3]; yr=$4; tm=$5;
-                if (mon != "" && yr ~ /^[0-9]{4}$/ && (yr + 0) >= 2025 && (yr + 0) <= 2040 &&
+                if (mon != "" && yr ~ /^[0-9][0-9][0-9][0-9]$/ && (yr + 0) >= 2025 && (yr + 0) <= 2040 &&
                     day ~ /^[0-9]+$/ && (day + 0) >= 1 && (day + 0) <= 31 &&
-                    tm ~ /^[0-9]{2}:[0-9]{2}:[0-9]{2}$/) {
+                    tm ~ /^[0-9][0-9]:[0-9][0-9]:[0-9][0-9]$/) {
                     printf "%s-%s-%02d %s", yr, mon, day + 0, tm;
                 }
             }')

@@ -19,6 +19,9 @@
 #include "a7os/notes.h"
 #include "a7os/dict.h"
 #include "a7os/srs.h"
+#include "a7os/pinyin.h"
+#include "a7os/clipboard.h"
+#include "a7os/notify.h"
 #include "a7os/system.h"
 #include "ocr_parse.h"
 #include "asr_parse.h"
@@ -2016,6 +2019,245 @@ static void test_v10_rfc1918_srs_clamp_and_prefs_edges(void) {
     assert(pf.perf_overlay_x == 0 && pf.perf_overlay_y == 171);
 }
 
+static bool cand_list_contains(const a7_pinyin_cand_t *cands, size_t n,
+                               const char *text, uint8_t expected_consumed,
+                               bool check_consumed) {
+    for (size_t i = 0; i < n; i++) {
+        if (strcmp(cands[i].text, text) == 0) {
+            if (!check_consumed || cands[i].consumed == expected_consumed) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static bool dict_list_contains_word(const a7_dict_entry_t *entries, size_t n, const char *word) {
+    for (size_t i = 0; i < n; i++) {
+        if (strcmp(entries[i].word, word) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void test_v7_pinyin_clipboard_notify_and_cn_dict(void) {
+    /* 1. Pinyin syllable validator */
+    assert(a7_pinyin_is_syllable("a"));
+    assert(!a7_pinyin_is_syllable("zh")); /* initial only, not a full syllable */
+    assert(!a7_pinyin_is_syllable("ch"));
+    assert(!a7_pinyin_is_syllable("sh"));
+    assert(a7_pinyin_is_syllable("zhuang"));
+    assert(a7_pinyin_is_syllable("ZHUANG"));
+    assert(a7_pinyin_is_syllable("lv"));
+    assert(a7_pinyin_is_syllable("nv"));
+    assert(a7_pinyin_is_syllable("zuo"));
+    assert(!a7_pinyin_is_syllable(""));
+    assert(!a7_pinyin_is_syllable(NULL));
+    assert(!a7_pinyin_is_syllable("123"));
+    assert(!a7_pinyin_is_syllable("zzz"));
+
+    /* 2. Pinyin query ranking & edge cases */
+    a7_pinyin_cand_t cands[24];
+    size_t n = a7_pinyin_query("nihao", cands, 24);
+    assert(n >= 2u);
+    assert(strcmp(cands[0].text, "你好") == 0);
+    assert(cands[0].consumed == 5u);
+    assert(cands[0].is_phrase);
+    assert(cand_list_contains(cands, n, "你", 2u, true));
+
+    n = a7_pinyin_query("nh", cands, 24);
+    assert(n > 0u);
+    assert(cand_list_contains(cands, n, "你好", 2u, true));
+
+    n = a7_pinyin_query("xuexi", cands, 24);
+    assert(n > 0u);
+    assert(strcmp(cands[0].text, "学习") == 0);
+    assert(cands[0].consumed == 5u);
+
+    n = a7_pinyin_query("ct", cands, 24);
+    assert(n > 0u);
+    assert(cand_list_contains(cands, n, "错题", 2u, true));
+
+    n = a7_pinyin_query("zh", cands, 24);
+    assert(n > 0u);
+
+    assert(a7_pinyin_query("", cands, 24) == 0u);
+    assert(a7_pinyin_query(NULL, cands, 24) == 0u);
+    assert(a7_pinyin_query("123", cands, 24) == 0u);
+    assert(a7_pinyin_query("ZZZ", cands, 24) == 0u);
+    assert(a7_pinyin_query("nihao", cands, 0u) == 0u);
+    assert(a7_pinyin_query("nihao", NULL, 8u) == 0u);
+
+    /* 3. Pinyin associative prediction */
+    n = a7_pinyin_associate("学", cands, 24);
+    assert(n > 0u);
+    assert(cand_list_contains(cands, n, "习", 0u, false));
+
+    n = a7_pinyin_associate("错题", cands, 24);
+    assert(n > 0u);
+    assert(cand_list_contains(cands, n, "本", 0u, false));
+
+    assert(a7_pinyin_associate(NULL, cands, 24) == 0u);
+    assert(a7_pinyin_associate("", cands, 24) == 0u);
+    assert(a7_pinyin_associate("学", cands, 0u) == 0u);
+
+    /* 4. System Clipboard atomic persistence, 0600 mode, dedup & cap */
+    const char *clip_path = "/tmp/a7_ut_clip.json";
+    (void)remove(clip_path);
+
+    const char *sample_clip = "Hello \"A7-PenOS\"\n中文剪贴板\\path\tend";
+    assert(a7_clip_set_at(clip_path, sample_clip, "unit-test"));
+
+    struct stat st_clip;
+    assert(stat(clip_path, &st_clip) == 0);
+    assert((st_clip.st_mode & 0777) == 0600);
+
+    char got_clip[A7_CLIP_MAX_TEXT] = {0};
+    assert(a7_clip_get_at(clip_path, got_clip, sizeof(got_clip)));
+    assert(strcmp(got_clip, sample_clip) == 0);
+
+    assert(a7_clip_set_at(clip_path, "item_alpha", "app1"));
+    assert(a7_clip_set_at(clip_path, "item_beta", "app2"));
+    assert(a7_clip_set_at(clip_path, "item_alpha", "app3")); /* dedup promotes to index 0 */
+
+    a7_clip_item_t *clip_hist = (a7_clip_item_t *)calloc(16u, sizeof(*clip_hist));
+    assert(clip_hist != NULL);
+    size_t ch_n = a7_clip_history_at(clip_path, clip_hist, 16u);
+    assert(ch_n == 3u);
+    assert(strcmp(clip_hist[0].text, "item_alpha") == 0);
+    assert(strcmp(clip_hist[0].source, "app3") == 0);
+    assert(strcmp(clip_hist[1].text, "item_beta") == 0);
+    assert(strcmp(clip_hist[2].text, sample_clip) == 0);
+
+    /* Exceed A7_CLIP_MAX_ITEMS (12) -> caps at 12, newest at index 0 */
+    for (int i = 0; i < 15; i++) {
+        char buf[64];
+        snprintf(buf, sizeof(buf), "clip_entry_%02d", i);
+        assert(a7_clip_set_at(clip_path, buf, "loop"));
+    }
+    ch_n = a7_clip_history_at(clip_path, clip_hist, 16u);
+    assert(ch_n == A7_CLIP_MAX_ITEMS);
+    assert(strcmp(clip_hist[0].text, "clip_entry_14") == 0);
+
+    assert(a7_clip_clear_at(clip_path));
+    assert(a7_clip_history_at(clip_path, clip_hist, 16u) == 0u);
+    assert(!a7_clip_get_at(clip_path, got_clip, sizeof(got_clip)));
+    free(clip_hist);
+    (void)remove(clip_path);
+
+    /* 5. Notification bus: push INFO/WARN/ERR, unread, ordering, mark read, cap, corrupt JSON */
+    const char *notify_path = "/tmp/a7_ut_notify.json";
+    (void)remove(notify_path);
+
+    uint32_t id1 = a7_notify_push_at(notify_path, A7_NOTIFY_INFO, "sync", "同步完成", "时钟已校准");
+    uint32_t id2 = a7_notify_push_at(notify_path, A7_NOTIFY_WARN, "system", "电量偏低", "电量低于 10%");
+    uint32_t id3 = a7_notify_push_at(notify_path, A7_NOTIFY_ERR,  "ai",     "请求失败", "网络连接超时");
+    assert(id1 > 0u && id2 > id1 && id3 > id2);
+
+    struct stat st_notify;
+    assert(stat(notify_path, &st_notify) == 0);
+    assert((st_notify.st_mode & 0777) == 0600);
+
+    assert(a7_notify_unread_count_at(notify_path) == 3u);
+
+    a7_notify_item_t *nitems = (a7_notify_item_t *)calloc(20u, sizeof(*nitems));
+    assert(nitems != NULL);
+    size_t nn = a7_notify_list_at(notify_path, nitems, 20u);
+    assert(nn == 3u);
+    /* Newest-first ordering */
+    assert(nitems[0].id == id3 && nitems[0].level == A7_NOTIFY_ERR && !nitems[0].read);
+    assert(strcmp(nitems[0].app, "ai") == 0 && strcmp(nitems[0].title, "请求失败") == 0);
+    assert(nitems[1].id == id2 && nitems[1].level == A7_NOTIFY_WARN && !nitems[1].read);
+    assert(nitems[2].id == id1 && nitems[2].level == A7_NOTIFY_INFO && !nitems[2].read);
+
+    assert(a7_notify_mark_all_read_at(notify_path));
+    assert(a7_notify_unread_count_at(notify_path) == 0u);
+    nn = a7_notify_list_at(notify_path, nitems, 20u);
+    assert(nn == 3u && nitems[0].read && nitems[1].read && nitems[2].read);
+
+    /* Push >16 items -> caps at A7_NOTIFY_MAX_ITEMS (16) */
+    for (int i = 0; i < 18; i++) {
+        char ttl[48];
+        snprintf(ttl, sizeof(ttl), "Note %02d", i);
+        assert(a7_notify_push_at(notify_path, A7_NOTIFY_INFO, "test", ttl, "body") > 0u);
+    }
+    nn = a7_notify_list_at(notify_path, nitems, 20u);
+    assert(nn == A7_NOTIFY_MAX_ITEMS);
+    assert(strcmp(nitems[0].title, "Note 17") == 0);
+
+    /* Corrupted JSON resilience */
+    FILE *nf = fopen(notify_path, "wb");
+    assert(nf != NULL);
+    fputs("{\"next_id\": [corrupted!!", nf);
+    fclose(nf);
+    assert(a7_notify_list_at(notify_path, nitems, 20u) == 0u);
+    assert(a7_notify_unread_count_at(notify_path) == 0u);
+    assert(a7_notify_push_at(notify_path, A7_NOTIFY_INFO, "sys", "恢复", "正常写入") > 0u);
+    assert(a7_notify_unread_count_at(notify_path) == 1u);
+
+    assert(a7_notify_clear_at(notify_path));
+    assert(a7_notify_list_at(notify_path, nitems, 20u) == 0u);
+    assert(a7_notify_unread_count_at(notify_path) == 0u);
+    free(nitems);
+    (void)remove(notify_path);
+
+    /* 6. Reverse Chinese-to-English dictionary search */
+    a7_dict_entry_t *cn_res = (a7_dict_entry_t *)calloc(16u, sizeof(*cn_res));
+    assert(cn_res != NULL);
+    size_t cn_n = a7_dict_search_cn("能力", cn_res, 16u);
+    assert(cn_n > 0u);
+    assert(strcmp(cn_res[0].word, "ability") == 0);
+
+    cn_n = a7_dict_search_cn("学习", cn_res, 16u);
+    assert(cn_n > 0u);
+    assert(dict_list_contains_word(cn_res, cn_n, "study") ||
+           dict_list_contains_word(cn_res, cn_n, "learn"));
+
+    cn_n = a7_dict_search_cn("   能力   ", cn_res, 16u);
+    assert(cn_n > 0u);
+    assert(strcmp(cn_res[0].word, "ability") == 0);
+
+    assert(a7_dict_search_cn("", cn_res, 16u) == 0u);
+    assert(a7_dict_search_cn(NULL, cn_res, 16u) == 0u);
+    assert(a7_dict_search_cn("能力", cn_res, 0u) == 0u);
+    free(cn_res);
+
+    /* 7. IPC parser for v2.2 clipboard & notification payloads */
+    a7_ipc_req_t req;
+    assert(a7_ipc_parse_request(
+        "{\"cmd\":\"clip.set\",\"text\":\"Hello \\\"剪贴板\\\"\\nLine2\",\"source\":\"reader\"}",
+        &req));
+    assert(strcmp(req.cmd, "clip.set") == 0);
+    assert(strcmp(req.text, "Hello \"剪贴板\"\nLine2") == 0);
+    assert(strcmp(req.source, "reader") == 0);
+
+    assert(a7_ipc_parse_request("{\"cmd\":\"clip.get\"}", &req));
+    assert(strcmp(req.cmd, "clip.get") == 0);
+    assert(a7_ipc_parse_request("{\"cmd\":\"clip.clear\"}", &req));
+    assert(strcmp(req.cmd, "clip.clear") == 0);
+
+    assert(a7_ipc_parse_request(
+        "{\"cmd\":\"notify.push\",\"title\":\"电量偏低\",\"body\":\"电量低于 10%\",\"app\":\"system\",\"level\":1}",
+        &req));
+    assert(strcmp(req.cmd, "notify.push") == 0);
+    assert(strcmp(req.title, "电量偏低") == 0);
+    assert(strcmp(req.body, "电量低于 10%") == 0);
+    assert(strcmp(req.source, "system") == 0);
+    assert(req.has_level && req.level == 1);
+
+    assert(a7_ipc_parse_request(
+        "{\"cmd\":\"notify.push\",\"title\":\"错误\",\"body\":\"超时\",\"source\":\"net\",\"level\":\"err\"}",
+        &req));
+    assert(strcmp(req.source, "net") == 0);
+    assert(req.has_level && req.level == 2);
+
+    assert(a7_ipc_parse_request("{\"cmd\":\"notify.list\"}", &req));
+    assert(strcmp(req.cmd, "notify.list") == 0);
+    assert(a7_ipc_parse_request("{\"cmd\":\"notify.clear\"}", &req));
+    assert(strcmp(req.cmd, "notify.clear") == 0);
+}
+
 int main(void) {
     test_hal_rotate_corners_and_pitch();
     test_proc_stat_and_cpu_percent();
@@ -2040,6 +2282,7 @@ int main(void) {
     test_v8_hardening_and_lifecycle();
     test_v9_edge_cases_and_roundtrips();
     test_v10_rfc1918_srs_clamp_and_prefs_edges();
+    test_v7_pinyin_clipboard_notify_and_cn_dict();
     printf("ALL CORE UNIT TESTS PASSED\n");
     return 0;
 }

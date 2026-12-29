@@ -95,14 +95,15 @@ bool sys_hw_is_stage2(void) { return true; }
 
 size_t app_runner_scan_all(a7_app_manifest_t *out, size_t cap) {
     static const struct { const char *id, *name, *ver, *icon; uint32_t col; } k_apps[] = {
-        {"a7-study",        "AI扫题学习", "2.1.0", "ai",    0x5E5CE6u},
-        {"a7-vocab",        "单词记忆",   "2.1.0", "vocab", 0x30D158u},
-        {"a7-notes",        "错题与笔记", "2.1.0", "note",  0xFF9F0Au},
-        {"a7-calc",         "科学计算器", "2.1.0", "calc",  0x3482FFu},
-        {"a7-clock",        "专注时钟",   "2.1.0", "clock", 0x30D158u},
-        {"a7-reader",       "离线阅读",   "2.1.0", "book",  0x0A84FFu},
-        {"a7-recorder",     "录音笔记",   "2.1.0", "mic",   0xFF453Au},
-        {"demo-scan-voice", "扫词语音",   "2.1.0", "scan",  0x64D2FFu},
+        {"a7-study",        "AI扫题学习", "2.2.0", "ai",    0x5E5CE6u},
+        {"a7-vocab",        "单词记忆",   "2.2.0", "vocab", 0x30D158u},
+        {"a7-notes",        "错题与笔记", "2.2.0", "note",  0xFF9F0Au},
+        {"a7-calc",         "科学计算器", "2.2.0", "calc",  0x3482FFu},
+        {"a7-clock",        "专注时钟",   "2.2.0", "clock", 0x30D158u},
+        {"a7-reader",       "离线阅读",   "2.2.0", "book",  0x0A84FFu},
+        {"a7-recorder",     "录音笔记",   "2.2.0", "mic",   0xFF453Au},
+        {"a7-term",         "系统终端",   "2.2.0", "term",  0x34D399u},
+        {"demo-scan-voice", "扫词语音",   "2.2.0", "scan",  0x64D2FFu},
     };
     size_t n = sizeof(k_apps) / sizeof(k_apps[0]);
     if (n > cap) n = cap;
@@ -172,7 +173,7 @@ int main(int argc, char **argv) {
     lv_obj_set_style_text_color(scr, UI_COLOR(UI_COL_TEXT), 0);
 
     /* 1. Render Home Launcher */
-    build_topbar(scr, "A7-PenOS v2.1");
+    build_topbar(scr, "A7-PenOS v2.2");
     lv_obj_t *content = lv_obj_create(scr);
     ui_style_clear_container(content);
     lv_obj_set_pos(content, 0, UI_TOPBAR_H);
@@ -205,7 +206,7 @@ int main(int argc, char **argv) {
         }
     }
 
-    /* 3. Render Global Soft Keyboard / IME Modal */
+    /* 3. Render Global Soft Keyboard / IME Modal (EN + Chinese Pinyin) */
     a7_ime_opts_t iopt;
     memset(&iopt, 0, sizeof(iopt));
     iopt.title = "输入 AI 接口地址";
@@ -216,6 +217,19 @@ int main(int argc, char **argv) {
     pump(4);
     save_png(out_dir, "preview_shell_ime.png");
     a7_ime_close(ime);
+
+    /* 3b. Render Chinese Pinyin IME Mode with live candidates */
+    memset(&iopt, 0, sizeof(iopt));
+    iopt.title = "中文拼音输入";
+    iopt.initial_text = "今日";
+    iopt.placeholder = "拼音输入中文";
+    iopt.max_len = 128;
+    setenv("A7_IME_PREVIEW_PINYIN", "xuexi", 1);
+    lv_obj_t *ime_py = a7_ime_open(lv_layer_top(), &iopt);
+    unsetenv("A7_IME_PREVIEW_PINYIN");
+    pump(4);
+    save_png(out_dir, "preview_shell_ime_pinyin.png");
+    a7_ime_close(ime_py);
 
     /* 4. Render HyperOS-Style Wake Lock Screen */
     ui_lockscreen_init(lv_layer_top());

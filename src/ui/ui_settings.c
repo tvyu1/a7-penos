@@ -7,7 +7,7 @@
  *              and masked /userdata/a7os/ai.conf status summary
  *  2. 应用管理: lists built-in & user apps, refresh desktop cards, safe uninstall of user apps
  *  3. 时间存储: live clock + one-tap NTP/HTTP sync, /userdata & /userdisk bars, cache cleanup
- *  4. 关于本机: A7-PenOS v2.1.0, slot, kernel, hardware capabilities & device SN
+ *  4. 关于本机: A7-PenOS v2.2.0, slot, kernel, hardware capabilities & device SN
  */
 #include "ui/ui_manager.h"
 #include "ui/ui_anim.h"
@@ -518,7 +518,7 @@ static void refresh_tab_about(void) {
     (void)uname(&uts);
     const char *slot_str = (s_ctx && s_ctx->hw.is_stage2) ? "B槽 独立双系统" : "A槽 安全试用";
     lv_label_set_text_fmt(s_about_lbl,
-                          "系统版本: A7-PenOS v2.1.0 (%s)\n"
+                          "系统版本: A7-PenOS v2.2.0 (%s)\n"
                           "内核架构: %s %s (RV1106G NEON)\n"
                           "设备序号: %s\n"
                           "硬件能力: 扫描头[%s] NPU[%s] RGA[%s] 音频[%s] RTC[%s]\n"
