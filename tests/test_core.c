@@ -1,8 +1,10 @@
 #include <assert.h>
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #include "hal_rotate.h"
 #include "hal_gesture.h"
@@ -12,6 +14,9 @@
 #include "a7os/scan_session.h"
 #include "a7os/asr.h"
 #include "a7os/ai.h"
+#include "a7os/calc_eval.h"
+#include "a7os/notes.h"
+#include "a7os/dict.h"
 #include "a7os/system.h"
 #include "ocr_parse.h"
 #include "asr_parse.h"
@@ -1285,6 +1290,109 @@ static void test_v3_openai_api_sdk(void) {
     assert(strcmp(ml.ids[0], "gpt-4o-mini") == 0 && strcmp(ml.ids[1], "deepseek-chat") == 0);
 }
 
+static void test_v4_os_v2_calc_notes_dict_and_png(void) {
+    /* 1. Scientific Calculator Engine (calc_eval) */
+    double val = 0.0;
+    char fmt[64] = {0}, err[128] = {0};
+    assert(a7_calc_eval("2 + 3 * 4", true, &val, fmt, sizeof(fmt), err, sizeof(err)) && fabs(val - 14.0) < 1e-9);
+    assert(a7_calc_eval("2^3^2", true, &val, fmt, sizeof(fmt), err, sizeof(err)) && fabs(val - 512.0) < 1e-9);
+    assert(a7_calc_eval("-2^2 + 3(4+1)", true, &val, fmt, sizeof(fmt), err, sizeof(err)) && fabs(val - 11.0) < 1e-9);
+    assert(a7_calc_eval("2sin(30) + cos(60)", true, &val, fmt, sizeof(fmt), err, sizeof(err)) && fabs(val - 1.5) < 1e-9);
+    assert(a7_calc_eval("sin(pi/2) + ln(e^2) + log(1000)", false, &val, fmt, sizeof(fmt), err, sizeof(err)) && fabs(val - 6.0) < 1e-9);
+    assert(a7_calc_eval_with_ans("2ans + sqrt(16)", true, 5.5, &val, fmt, sizeof(fmt), err, sizeof(err)) && fabs(val - 15.0) < 1e-9);
+    assert(!a7_calc_eval("10 / (3 - 3)", true, &val, fmt, sizeof(fmt), err, sizeof(err)) && err[0] != '\0');
+
+    char norm_expr[128] = {0};
+    assert(a7_calc_normalize_ocr("计算：3×(4+5)² ÷ 9 =", norm_expr, sizeof(norm_expr)));
+    assert(a7_calc_eval(norm_expr, true, &val, fmt, sizeof(fmt), err, sizeof(err)) && fabs(val - 27.0) < 1e-9);
+
+    /* 2. Notes & Mistake Book Engine (notes_store) */
+    const char *ndir = "/tmp/a7_ut_notes";
+    int rc_rm = system("rm -rf /tmp/a7_ut_notes");
+    (void)rc_rm;
+    a7_note_t n1, n2;
+    memset(&n1, 0, sizeof(n1));
+    snprintf(n1.tag, sizeof(n1.tag), "错题");
+    snprintf(n1.front, sizeof(n1.front), "已知 x^2 - 5x + 6 = 0，求 x");
+    snprintf(n1.back, sizeof(n1.back), "因式分解得 (x-2)(x-3)=0，故 x=2 或 3");
+    n1.created_ms = 1700000001000ULL;
+    assert(a7_notes_save(ndir, &n1) && n1.id[0] != '\0' && n1.title[0] != '\0');
+
+    memset(&n2, 0, sizeof(n2));
+    snprintf(n2.tag, sizeof(n2.tag), "生词");
+    snprintf(n2.front, sizeof(n2.front), "velocity");
+    snprintf(n2.back, sizeof(n2.back), "n. 速度（矢量）");
+    n2.created_ms = 1700000002000ULL;
+    assert(a7_notes_save(ndir, &n2));
+
+    a7_note_t loaded;
+    assert(a7_notes_load(ndir, n1.id, &loaded));
+    assert(strcmp(loaded.tag, "错题") == 0 && strstr(loaded.back, "x=2") != NULL);
+    assert(!a7_notes_load(ndir, "../etc/passwd", &loaded)); /* path traversal blocked */
+
+    a7_note_t list[8];
+    assert(a7_notes_list(ndir, "全部", list, 8) == 2);
+    assert(strcmp(list[0].id, n2.id) == 0); /* newest first */
+    assert(a7_notes_list(ndir, "生词", list, 8) == 1);
+    assert(a7_notes_set_mastered(ndir, n1.id, true));
+    assert(a7_notes_list(ndir, "未掌握", list, 8) == 1 && strcmp(list[0].id, n2.id) == 0);
+    assert(a7_notes_delete(ndir, n1.id));
+    assert(a7_notes_delete(ndir, n2.id));
+    rc_rm = system("rm -rf /tmp/a7_ut_notes");
+    (void)rc_rm;
+
+    /* 3. Offline English-Chinese Dictionary Engine (dict_local) */
+    size_t dcnt = a7_dict_builtin_count();
+    assert(dcnt >= 500);
+    /* Mathematically prove built-in dictionary is strictly sorted for O(log N) bsearch */
+    a7_dict_entry_t prev_e, cur_e;
+    assert(a7_dict_builtin_get(0, &prev_e));
+    for (size_t i = 1; i < dcnt; i++) {
+        assert(a7_dict_builtin_get(i, &cur_e));
+        assert(strcmp(prev_e.word, cur_e.word) < 0);
+        prev_e = cur_e;
+    }
+
+    char clean_w[64] = {0}, stem[64] = {0};
+    assert(a7_dict_is_single_english_word("  \"Velocity,\" ", clean_w, sizeof(clean_w)));
+    assert(strcmp(clean_w, "velocity") == 0);
+    assert(!a7_dict_is_single_english_word("two words", clean_w, sizeof(clean_w)));
+
+    assert(a7_dict_lookup("Velocity!", &cur_e, stem, sizeof(stem)));
+    assert(strcmp(cur_e.word, "velocity") == 0 && stem[0] == '\0');
+    assert(a7_dict_lookup("went", &cur_e, stem, sizeof(stem)) && strcmp(cur_e.word, "go") == 0);
+    assert(a7_dict_lookup("children", &cur_e, stem, sizeof(stem)) && strcmp(cur_e.word, "child") == 0);
+    assert(a7_dict_lookup("running", &cur_e, stem, sizeof(stem)) && strcmp(cur_e.word, "run") == 0);
+    assert(a7_dict_lookup("making", &cur_e, stem, sizeof(stem)) && strcmp(cur_e.word, "make") == 0);
+    assert(a7_dict_lookup("stopped", &cur_e, stem, sizeof(stem)) && strcmp(cur_e.word, "stop") == 0);
+    assert(a7_dict_lookup("equations", &cur_e, stem, sizeof(stem)) && strcmp(cur_e.word, "equation") == 0);
+
+    a7_dict_entry_t pref[8];
+    size_t pn = a7_dict_search_prefix("calc", pref, 8);
+    assert(pn >= 1 && strcmp(pref[0].word, "calculate") == 0);
+
+    /* Custom TSV user dictionary override test */
+    FILE *cfp = fopen("/tmp/a7_ut_dict.tsv", "w");
+    assert(cfp != NULL);
+    fprintf(cfp, "# comment line\nrv1106\t/ɑːr viː/\tn.\t瑞芯微低功耗AI芯片\tRV1106 powers A7-PenOS.\n");
+    fclose(cfp);
+    assert(a7_dict_load_custom("/tmp/a7_ut_dict.tsv") && a7_dict_custom_count() == 1);
+    assert(a7_dict_lookup("RV1106", &cur_e, NULL, 0) && cur_e.from_custom);
+    a7_dict_unload_custom();
+    (void)remove("/tmp/a7_ut_dict.tsv");
+
+    /* 4. Zlib-compressed PNG export verification */
+    uint8_t *strip = make_synthetic_strip(640, 120, 245, 22, false);
+    const char *zpng = "/tmp/a7_ut_zpng.png";
+    assert(a7_scan_save_png_y8(zpng, strip, 640, 120));
+    struct stat st;
+    assert(stat(zpng, &st) == 0);
+    /* Raw uncompressed would be > 76,800 bytes; zlib Sub-filter should crush it to < 10 KB */
+    assert(st.st_size > 100 && st.st_size < 12000);
+    (void)remove(zpng);
+    free(strip);
+}
+
 int main(void) {
     test_hal_rotate_corners_and_pitch();
     test_proc_stat_and_cpu_percent();
@@ -1302,6 +1410,7 @@ int main(void) {
     test_v15_npu_back_overlay_and_files();
     test_v2_multiline_math_stitch_and_youdao_asr();
     test_v3_openai_api_sdk();
+    test_v4_os_v2_calc_notes_dict_and_png();
     printf("ALL CORE UNIT TESTS PASSED\n");
     return 0;
 }

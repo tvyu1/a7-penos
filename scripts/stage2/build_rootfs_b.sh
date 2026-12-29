@@ -152,8 +152,8 @@ fi
 # ---------------------------------------------------------------------------
 # Step 2: Ensure freshly stripped build/arm/a7-shell exists
 # ---------------------------------------------------------------------------
-echo "[2/7] Building freshly stripped ARMv7 a7-shell..."
-make -C "$REPO_ROOT" strip
+echo "[2/7] Building freshly stripped ARMv7 A7-PenOS v2.0 binaries..."
+make -C "$REPO_ROOT" -j"$(nproc)" strip
 A7_SHELL_BIN="$REPO_ROOT/build/arm/a7-shell"
 if [ ! -f "$A7_SHELL_BIN" ]; then
     echo "ERROR: missing $A7_SHELL_BIN after make strip" >&2
@@ -295,22 +295,33 @@ for rel in \
 done
 ln -snf ../tmp/resolv.conf "$STAGING/etc/resolv.conf"
 
-# 3f. Install freshly stripped a7-shell, CLI tools, CA certs, and built-in demo app
+# 3f. Install freshly stripped a7-shell, CLI tools, CA certs, and first-party apps
 cp -f "$A7_SHELL_BIN" "$STAGING/usr/bin/a7-shell"
 chmod 0755 "$STAGING/usr/bin/a7-shell"
-for tool_bin in a7-ctl a7-ocr a7-asr; do
+for tool_bin in a7-ctl a7-doctor a7-ocr a7-asr a7-ai; do
     if [ -f "$REPO_ROOT/build/arm/$tool_bin" ]; then
         cp -f "$REPO_ROOT/build/arm/$tool_bin" "$STAGING/usr/bin/$tool_bin"
         chmod 0755 "$STAGING/usr/bin/$tool_bin"
     fi
 done
-if [ -f "$REPO_ROOT/build/arm/demo-scan-voice" ] && [ -f "$REPO_ROOT/apps/demo_scan_voice/app.json" ]; then
-    mkdir -p "$STAGING/usr/share/a7os/apps/demo-scan-voice"
-    cp -f "$REPO_ROOT/build/arm/demo-scan-voice" "$STAGING/usr/share/a7os/apps/demo-scan-voice/demo-scan-voice"
-    tr -d '\r' < "$REPO_ROOT/apps/demo_scan_voice/app.json" > "$STAGING/usr/share/a7os/apps/demo-scan-voice/app.json"
-    chmod 0755 "$STAGING/usr/share/a7os/apps/demo-scan-voice/demo-scan-voice"
-    chmod 0644 "$STAGING/usr/share/a7os/apps/demo-scan-voice/app.json"
-fi
+
+install_builtin_app() {
+    local app_id="$1"
+    local src_dir="$2"
+    if [ -f "$REPO_ROOT/build/arm/$app_id" ] && [ -f "$REPO_ROOT/apps/$src_dir/app.json" ]; then
+        mkdir -p "$STAGING/usr/share/a7os/apps/$app_id"
+        cp -f "$REPO_ROOT/build/arm/$app_id" "$STAGING/usr/share/a7os/apps/$app_id/$app_id"
+        tr -d '\r' < "$REPO_ROOT/apps/$src_dir/app.json" > "$STAGING/usr/share/a7os/apps/$app_id/app.json"
+        chmod 0755 "$STAGING/usr/share/a7os/apps/$app_id/$app_id"
+        chmod 0644 "$STAGING/usr/share/a7os/apps/$app_id/app.json"
+    fi
+}
+install_builtin_app "a7-study"        "a7_study"
+install_builtin_app "a7-notes"        "a7_notes"
+install_builtin_app "a7-calc"         "a7_calc"
+install_builtin_app "a7-clock"        "a7_clock"
+install_builtin_app "a7-reader"       "a7_reader"
+install_builtin_app "demo-scan-voice" "demo_scan_voice"
 if [ -f /etc/ssl/certs/ca-certificates.crt ]; then
     mkdir -p "$STAGING/etc/ssl/certs"
     cp -f /etc/ssl/certs/ca-certificates.crt "$STAGING/etc/ssl/certs/ca-certificates.crt"
@@ -388,9 +399,9 @@ extract_interp() {
     "$READELF" -l "$1" 2>/dev/null | awk '/Requesting program interpreter:/ { gsub(/^.*: |\]$/, "", $0); print }'
 }
 
-# Ensure open-source runtime libs needed by native Slot B apps (e.g. BiliPen)
+# Ensure open-source runtime libs needed by native Slot B apps (BiliPen, zlib PNG, FreeType)
 # are present in /usr/lib so Step 4's closure loop also pulls their DT_NEEDED deps.
-for extra_lib in libsqlite3.so.0 libfreetype.so.6; do
+for extra_lib in libsqlite3.so.0 libfreetype.so.6 libz.so.1; do
     copy_lib_chain "$extra_lib" || echo "WARN: optional $extra_lib not found in rootfs_a cache" >&2
 done
 
@@ -429,7 +440,7 @@ while true; do
                 missing=$((missing + 1))
             fi
         done < <(extract_needed "$f")
-    done < <(find "$STAGING/bin" "$STAGING/sbin" "$STAGING/lib" "$STAGING/usr/bin" "$STAGING/usr/sbin" "$STAGING/usr/lib" \
+    done < <(find "$STAGING/bin" "$STAGING/sbin" "$STAGING/lib" "$STAGING/usr/bin" "$STAGING/usr/sbin" "$STAGING/usr/lib" "$STAGING/usr/share/a7os/apps" \
         -path "$STAGING/lib/modules" -prune -o \
         -path "$STAGING/lib/firmware" -prune -o \
         -type f -print0)
@@ -487,7 +498,8 @@ while IFS= read -r -d '' src; do
 done < <(find "$OVERLAY_DIR" -type f -print0)
 
 # Enforce permissions
-chmod 0755 "$STAGING/etc/init.d/"* "$STAGING/usr/bin/adbd_auth.sh" "$STAGING/usr/bin/a7-watchdog.sh"
+chmod 0755 "$STAGING/etc/init.d/"* "$STAGING/usr/bin/adbd_auth.sh" "$STAGING/usr/bin/a7-watchdog.sh" \
+           "$STAGING/usr/bin/a7-timesync.sh" "$STAGING/usr/bin/a7-pkg"
 for cfg in inittab fstab hostname hosts TZ profile passwd group shells services protocols dhcpcd.conf wpa_supplicant.conf asound.conf; do
     [ -f "$STAGING/etc/$cfg" ] && chmod 0644 "$STAGING/etc/$cfg"
 done

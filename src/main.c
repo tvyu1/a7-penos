@@ -478,6 +478,14 @@ static void on_ipc_request(const a7_ipc_req_t *req,
         return;
     }
 
+    if (strcmp(req->cmd, "sys.version") == 0) {
+        snprintf(resp, resp_sz,
+                 "{\"ok\":true,\"name\":\"A7-PenOS\",\"version\":\"2.0.0\","
+                 "\"build_date\":\"%s\",\"arch\":\"armv7-a-neon\"}",
+                 __DATE__);
+        return;
+    }
+
     if (strcmp(req->cmd, "sys.storage") == 0) {
         struct statvfs st_ud, st_disk;
         unsigned long ud_tot = 0, ud_free = 0, dk_tot = 0, dk_free = 0;
@@ -617,6 +625,8 @@ int main(int argc, char **argv) {
 
     bool app_running = false;
     bool app_kill_req = false;
+    bool low_bat_warned_10 = false;
+    bool low_bat_warned_5 = false;
 
     ipc_ctx_t ipc_ctx = {
         .disp = disp,
@@ -796,6 +806,24 @@ int main(int argc, char **argv) {
                     sys_wifi_get_snapshot(wifi, &wifi_snap);
                 }
                 ui_manager_update(&hw, &wifi_snap);
+                /* Low-battery non-intrusive warning & gentle auto-dim power save */
+                if (hw.bat.charging || hw.bat.capacity_pct >= 15) {
+                    low_bat_warned_10 = false;
+                    low_bat_warned_5 = false;
+                } else if (hw.bat.capacity_pct > 0) {
+                    if (hw.bat.capacity_pct <= 5 && !low_bat_warned_5) {
+                        low_bat_warned_5 = true;
+                        low_bat_warned_10 = true;
+                        if (hw.brightness > 45) (void)sys_hw_set_brightness(45);
+                        ui_manager_toast("电量严重不足 (<=5%)，已自动降低亮度", 3500);
+                        if (ipc) sys_ipc_broadcast_event(ipc, "low_battery_critical");
+                    } else if (hw.bat.capacity_pct <= 10 && !low_bat_warned_10) {
+                        low_bat_warned_10 = true;
+                        if (hw.brightness > 90) (void)sys_hw_set_brightness(90);
+                        ui_manager_toast("电量低于 10%，请及时充电", 3000);
+                        if (ipc) sys_ipc_broadcast_event(ipc, "low_battery");
+                    }
+                }
                 last_refresh_ms = now;
             }
             next_lv_ms = lv_timer_handler();

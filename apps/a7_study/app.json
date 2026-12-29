@@ -1,0 +1,10 @@
+{
+  "id": "a7-study",
+  "name": "AI扫题学习",
+  "version": "2.0.0",
+  "exec": "/usr/share/a7os/apps/a7-study/a7-study",
+  "icon": "ai",
+  "color": "#5E5CE6",
+  "description": "多行扫题 · 离线查词 · AI流式讲题 · 语音追问",
+  "permissions": ["scanner", "ocr", "audio", "asr", "network", "ai"]
+}

@@ -12,10 +12,16 @@ HOST_DIR     := build/host
 OUT_BIN      := $(BUILD_DIR)/a7-shell
 BOOT_KEY_BIN := $(BUILD_DIR)/a7-boot-key
 CTL_BIN      := $(BUILD_DIR)/a7-ctl
+DOCTOR_BIN   := $(BUILD_DIR)/a7-doctor
 OCR_BIN      := $(BUILD_DIR)/a7-ocr
 ASR_BIN      := $(BUILD_DIR)/a7-asr
 AI_BIN       := $(BUILD_DIR)/a7-ai
 DEMO_BIN     := $(BUILD_DIR)/demo-scan-voice
+STUDY_BIN    := $(BUILD_DIR)/a7-study
+NOTES_BIN    := $(BUILD_DIR)/a7-notes
+CALC_BIN     := $(BUILD_DIR)/a7-calc
+CLOCK_BIN    := $(BUILD_DIR)/a7-clock
+READER_BIN   := $(BUILD_DIR)/a7-reader
 HAL_LIB      := $(BUILD_DIR)/liba7hal.a
 APP_LIB      := $(BUILD_DIR)/liba7app.a
 LVGL_LIB     := $(BUILD_DIR)/liblvgl.a
@@ -40,6 +46,7 @@ HAL_C_SRCS   := src/hal_scanner.c src/hal_audio.c src/sys_prefs.c \
                 src/scan_stitch.c src/scan_tenline.c src/scan_session.c \
                 src/asr_parse.c src/asr_youdao_ws.c src/hal_asr.c \
                 src/ai_parse.c src/hal_ai.c \
+                src/calc_eval.c src/notes_store.c src/dict_local.c \
                 src/a7_ipc_client.c src/sys_ipc_parse.c
 HAL_CXX_SRCS := src/ocr_stitch_bridge.cpp
 HAL_OBJS     := $(patsubst src/%.c,$(BUILD_DIR)/app/%.o,$(HAL_C_SRCS)) \
@@ -49,7 +56,7 @@ HAL_OBJS     := $(patsubst src/%.c,$(BUILD_DIR)/app/%.o,$(HAL_C_SRCS)) \
 APP_SDK_SRCS := src/a7_app_runtime.c src/a7_app_shade.c src/hal_display.c src/hal_rotate.c \
                 src/hal_input.c src/hal_gesture.c src/sys_log.c src/sys_hw_parse.c \
                 src/ui/ui_anim.c src/ui/ui_toast.c src/ui/ui_back_ind.c \
-                src/ui/ui_control_center.c src/ui/ui_perf_overlay.c \
+                src/ui/ui_control_center.c src/ui/ui_perf_overlay.c src/ui/ui_kbd.c \
                 src/fonts/font_cn_14.c src/fonts/font_cn_18.c src/fonts/font_cn_full_18.c \
                 src/fonts/font_ft_fallback.c
 APP_SDK_OBJS := $(patsubst src/%.c,$(BUILD_DIR)/app/%.o,$(APP_SDK_SRCS))
@@ -60,6 +67,7 @@ SHELL_EXCLUDE := src/a7_app_runtime.c src/a7_app_shade.c src/a7_ipc_client.c \
                  src/scan_stitch.c src/scan_tenline.c src/scan_session.c \
                  src/asr_parse.c src/asr_youdao_ws.c src/hal_asr.c \
                  src/ai_parse.c src/hal_ai.c \
+                 src/calc_eval.c src/notes_store.c src/dict_local.c \
                  src/fonts/font_cn_full_18.c
 SHELL_SRCS    := $(filter-out $(SHELL_EXCLUDE),$(wildcard src/*.c src/ui/*.c src/fonts/*.c))
 SHELL_OBJS    := $(patsubst src/%.c,$(BUILD_DIR)/app/%.o,$(SHELL_SRCS))
@@ -67,11 +75,12 @@ SHELL_OBJS    := $(patsubst src/%.c,$(BUILD_DIR)/app/%.o,$(SHELL_SRCS))
 TEST_SRCS := tests/test_core.c src/hal_rotate.c src/hal_gesture.c src/hal_scanner.c \
              src/hal_audio.c src/sys_hw_parse.c src/sys_wifi_parse.c src/sys_prefs.c \
              src/sys_ipc_parse.c src/sys_files.c src/ocr_parse.c src/asr_parse.c \
-             src/ai_parse.c src/scan_math.c src/scan_stitch.c src/scan_tenline.c src/scan_session.c
+             src/ai_parse.c src/calc_eval.c src/notes_store.c src/dict_local.c \
+             src/scan_math.c src/scan_stitch.c src/scan_tenline.c src/scan_session.c
 
-.PHONY: all clean test strip
+.PHONY: all clean test strip preview
 
-all: $(OUT_BIN) $(BOOT_KEY_BIN) $(CTL_BIN) $(OCR_BIN) $(ASR_BIN) $(AI_BIN) $(HAL_LIB) $(APP_LIB) $(DEMO_BIN)
+all: $(OUT_BIN) $(BOOT_KEY_BIN) $(CTL_BIN) $(DOCTOR_BIN) $(OCR_BIN) $(ASR_BIN) $(AI_BIN) $(HAL_LIB) $(APP_LIB) $(DEMO_BIN) $(STUDY_BIN) $(NOTES_BIN) $(CALC_BIN) $(CLOCK_BIN) $(READER_BIN)
 
 $(BUILD_DIR)/lvgl/%.o: third_party/lvgl/src/%.c lv_conf.h
 	@mkdir -p $(dir $@)
@@ -110,6 +119,10 @@ $(CTL_BIN): tools/a7_ctl.c include/a7os/system.h
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS_ARM) tools/a7_ctl.c --sysroot=$(SYSROOT) -o $@
 
+$(DOCTOR_BIN): tools/a7_doctor.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS_ARM) tools/a7_doctor.c --sysroot=$(SYSROOT) -o $@
+
 $(OCR_BIN): tools/a7_ocr_cli.c $(HAL_LIB)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS_ARM) -c tools/a7_ocr_cli.c -o $(BUILD_DIR)/app/a7_ocr_cli.o
@@ -130,9 +143,88 @@ $(DEMO_BIN): apps/demo_scan_voice/main.c $(APP_LIB) $(HAL_LIB) $(LVGL_LIB)
 	$(CC) $(CFLAGS_ARM) -c apps/demo_scan_voice/main.c -o $(BUILD_DIR)/app/demo_scan_voice.o
 	$(CXX) $(BUILD_DIR)/app/demo_scan_voice.o $(APP_LIB) $(HAL_LIB) $(LVGL_LIB) $(LDFLAGS_ARM) -Wl,-rpath,/userdisk/a7os/lib -ldl -o $@
 
+$(STUDY_BIN): apps/a7_study/main.c $(APP_LIB) $(HAL_LIB) $(LVGL_LIB)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS_ARM) -c apps/a7_study/main.c -o $(BUILD_DIR)/app/a7_study.o
+	$(CXX) $(BUILD_DIR)/app/a7_study.o $(APP_LIB) $(HAL_LIB) $(LVGL_LIB) $(LDFLAGS_ARM) -Wl,-rpath,/userdisk/a7os/lib -ldl -o $@
+
+$(NOTES_BIN): apps/a7_notes/main.c $(APP_LIB) $(HAL_LIB) $(LVGL_LIB)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS_ARM) -c apps/a7_notes/main.c -o $(BUILD_DIR)/app/a7_notes.o
+	$(CXX) $(BUILD_DIR)/app/a7_notes.o $(APP_LIB) $(HAL_LIB) $(LVGL_LIB) $(LDFLAGS_ARM) -Wl,-rpath,/userdisk/a7os/lib -ldl -o $@
+
+$(CALC_BIN): apps/a7_calc/main.c $(APP_LIB) $(HAL_LIB) $(LVGL_LIB)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS_ARM) -c apps/a7_calc/main.c -o $(BUILD_DIR)/app/a7_calc.o
+	$(CXX) $(BUILD_DIR)/app/a7_calc.o $(APP_LIB) $(HAL_LIB) $(LVGL_LIB) $(LDFLAGS_ARM) -Wl,-rpath,/userdisk/a7os/lib -ldl -o $@
+
+$(CLOCK_BIN): apps/a7_clock/main.c $(APP_LIB) $(HAL_LIB) $(LVGL_LIB)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS_ARM) -c apps/a7_clock/main.c -o $(BUILD_DIR)/app/a7_clock.o
+	$(CC) $(BUILD_DIR)/app/a7_clock.o $(APP_LIB) $(HAL_LIB) $(LVGL_LIB) $(LDFLAGS_ARM) -o $@
+
+$(READER_BIN): apps/a7_reader/main.c $(APP_LIB) $(HAL_LIB) $(LVGL_LIB)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS_ARM) -c apps/a7_reader/main.c -o $(BUILD_DIR)/app/a7_reader.o
+	$(CXX) $(BUILD_DIR)/app/a7_reader.o $(APP_LIB) $(HAL_LIB) $(LVGL_LIB) $(LDFLAGS_ARM) -Wl,-rpath,/userdisk/a7os/lib -ldl -o $@
+
 strip: all
-	$(STRIP) --strip-unneeded $(OUT_BIN) $(BOOT_KEY_BIN) $(CTL_BIN) $(OCR_BIN) $(ASR_BIN) $(AI_BIN) $(DEMO_BIN)
-	ls -lh $(OUT_BIN) $(BOOT_KEY_BIN) $(CTL_BIN) $(OCR_BIN) $(ASR_BIN) $(AI_BIN) $(DEMO_BIN) $(HAL_LIB) $(APP_LIB)
+	$(STRIP) --strip-unneeded $(OUT_BIN) $(BOOT_KEY_BIN) $(CTL_BIN) $(DOCTOR_BIN) $(OCR_BIN) $(ASR_BIN) $(AI_BIN) $(DEMO_BIN) $(STUDY_BIN) $(NOTES_BIN) $(CALC_BIN) $(CLOCK_BIN) $(READER_BIN)
+	ls -lh $(OUT_BIN) $(BOOT_KEY_BIN) $(CTL_BIN) $(DOCTOR_BIN) $(OCR_BIN) $(ASR_BIN) $(AI_BIN) $(DEMO_BIN) $(STUDY_BIN) $(NOTES_BIN) $(CALC_BIN) $(CLOCK_BIN) $(READER_BIN) $(HAL_LIB) $(APP_LIB)
+
+HOST_LVGL_OBJS := $(patsubst third_party/lvgl/src/%.c,$(HOST_DIR)/lvgl/%.o,$(LVGL_SRCS))
+HOST_LVGL_LIB  := $(HOST_DIR)/liblvgl_host.a
+HOST_UI_CFLAGS := $(CFLAGS_COMMON) -DLV_CONF_INCLUDE_SIMPLE -D_GNU_SOURCE
+HOST_CORE_SRCS := src/hal_scanner.c src/hal_audio.c src/sys_prefs.c src/sys_ipc_parse.c src/ocr_parse.c \
+                  src/asr_parse.c src/ai_parse.c src/calc_eval.c src/notes_store.c \
+                  src/dict_local.c src/scan_math.c src/scan_stitch.c src/scan_tenline.c \
+                  src/scan_session.c src/ui/ui_kbd.c \
+                  src/fonts/font_cn_14.c src/fonts/font_cn_18.c src/fonts/font_cn_full_18.c
+HOST_CORE_OBJS := $(patsubst src/%.c,$(HOST_DIR)/core/%.o,$(HOST_CORE_SRCS))
+PREVIEW_OUT    ?= build/host/preview
+
+$(HOST_DIR)/lvgl/%.o: third_party/lvgl/src/%.c lv_conf.h
+	@mkdir -p $(dir $@)
+	$(HOST_CC) $(HOST_UI_CFLAGS) -Wno-unused-parameter -Wno-shadow -c $< -o $@
+
+$(HOST_LVGL_LIB): $(HOST_LVGL_OBJS)
+	@mkdir -p $(dir $@)
+	ar rcs $@ $^
+
+$(HOST_DIR)/core/%.o: src/%.c lv_conf.h
+	@mkdir -p $(dir $@)
+	$(HOST_CC) $(HOST_UI_CFLAGS) -c $< -o $@
+
+$(HOST_DIR)/host_a7app_shim.o: tests/host_a7app_shim.c lv_conf.h
+	@mkdir -p $(dir $@)
+	$(HOST_CC) $(HOST_UI_CFLAGS) -c $< -o $@
+
+$(HOST_DIR)/preview_shell: tests/host_shell_preview.c src/ui/ui_home.c src/ui/ui_settings.c src/ui/ui_kbd.c src/sys_prefs.c src/hal_scanner.c src/fonts/font_cn_14.c src/fonts/font_cn_18.c src/fonts/font_cn_full_18.c $(HOST_LVGL_LIB)
+	@mkdir -p $(dir $@)
+	$(HOST_CC) $(HOST_UI_CFLAGS) tests/host_shell_preview.c src/ui/ui_home.c src/ui/ui_settings.c src/ui/ui_kbd.c src/sys_prefs.c src/hal_scanner.c src/fonts/font_cn_14.c src/fonts/font_cn_18.c src/fonts/font_cn_full_18.c $(HOST_LVGL_LIB) -lpthread -lm -ldl -o $@
+
+$(HOST_DIR)/preview_study: apps/a7_study/main.c $(HOST_DIR)/host_a7app_shim.o $(HOST_CORE_OBJS) $(HOST_LVGL_LIB)
+	$(HOST_CC) $(HOST_UI_CFLAGS) apps/a7_study/main.c $(HOST_DIR)/host_a7app_shim.o $(HOST_CORE_OBJS) $(HOST_LVGL_LIB) -lpthread -lm -ldl -o $@
+
+$(HOST_DIR)/preview_notes: apps/a7_notes/main.c $(HOST_DIR)/host_a7app_shim.o $(HOST_CORE_OBJS) $(HOST_LVGL_LIB)
+	$(HOST_CC) $(HOST_UI_CFLAGS) apps/a7_notes/main.c $(HOST_DIR)/host_a7app_shim.o $(HOST_CORE_OBJS) $(HOST_LVGL_LIB) -lpthread -lm -ldl -o $@
+
+$(HOST_DIR)/preview_calc: apps/a7_calc/main.c $(HOST_DIR)/host_a7app_shim.o $(HOST_CORE_OBJS) $(HOST_LVGL_LIB)
+	$(HOST_CC) $(HOST_UI_CFLAGS) apps/a7_calc/main.c $(HOST_DIR)/host_a7app_shim.o $(HOST_CORE_OBJS) $(HOST_LVGL_LIB) -lpthread -lm -ldl -o $@
+
+$(HOST_DIR)/preview_clock: apps/a7_clock/main.c $(HOST_DIR)/host_a7app_shim.o $(HOST_CORE_OBJS) $(HOST_LVGL_LIB)
+	$(HOST_CC) $(HOST_UI_CFLAGS) apps/a7_clock/main.c $(HOST_DIR)/host_a7app_shim.o $(HOST_CORE_OBJS) $(HOST_LVGL_LIB) -lpthread -lm -ldl -o $@
+
+$(HOST_DIR)/preview_reader: apps/a7_reader/main.c $(HOST_DIR)/host_a7app_shim.o $(HOST_CORE_OBJS) $(HOST_LVGL_LIB)
+	$(HOST_CC) $(HOST_UI_CFLAGS) apps/a7_reader/main.c $(HOST_DIR)/host_a7app_shim.o $(HOST_CORE_OBJS) $(HOST_LVGL_LIB) -lpthread -lm -ldl -o $@
+
+preview: $(HOST_DIR)/preview_shell $(HOST_DIR)/preview_study $(HOST_DIR)/preview_notes $(HOST_DIR)/preview_calc $(HOST_DIR)/preview_clock $(HOST_DIR)/preview_reader
+	$(HOST_DIR)/preview_shell "$(PREVIEW_OUT)"
+	A7_PREVIEW_OUT="$(PREVIEW_OUT)/preview_study.png" $(HOST_DIR)/preview_study
+	A7_PREVIEW_OUT="$(PREVIEW_OUT)/preview_notes.png" $(HOST_DIR)/preview_notes
+	A7_PREVIEW_OUT="$(PREVIEW_OUT)/preview_calc.png" $(HOST_DIR)/preview_calc
+	A7_PREVIEW_OUT="$(PREVIEW_OUT)/preview_clock.png" $(HOST_DIR)/preview_clock
+	A7_PREVIEW_OUT="$(PREVIEW_OUT)/preview_reader.png" $(HOST_DIR)/preview_reader
 
 test:
 	@mkdir -p $(HOST_DIR)

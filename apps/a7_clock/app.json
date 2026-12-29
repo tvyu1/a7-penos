@@ -1,0 +1,12 @@
+{
+  "api_version": 1,
+  "id": "a7-clock",
+  "name": "专注时钟",
+  "version": "2.0.0",
+  "author": "A7-PenOS",
+  "description": "桌面时钟 · 番茄专注 · 秒表",
+  "exec": "/usr/share/a7os/apps/a7-clock/a7-clock",
+  "icon": "clock",
+  "color": "#30D158",
+  "permissions": ["audio"]
+}

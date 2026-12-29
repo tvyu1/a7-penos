@@ -13,6 +13,7 @@
 #include "ui/ui_anim.h"
 #include "ui/ui_perf_overlay.h"
 #include "ui/ui_theme.h"
+#include "a7os/ime.h"
 #include "a7os/system.h"
 
 #include <dirent.h>
@@ -282,6 +283,49 @@ static void refresh_tab_scan_ai(void) {
     }
 }
 
+static char s_ime_ai_key[32];
+
+static void on_ai_ime_done(bool confirmed, const char *text, void *ud) {
+    (void)ud;
+    if (!confirmed || !s_ime_ai_key[0]) return;
+    (void)mkdir("/userdata/a7os", 0755);
+    bool ok = kv_set_val("/userdata/a7os/ai.conf", s_ime_ai_key, text ? text : "");
+    (void)chmod("/userdata/a7os/ai.conf", 0600);
+    refresh_tab_scan_ai();
+    ui_manager_toast(ok ? "AI 配置已加密权限(0600)保存" : "保存失败", 1600);
+}
+
+static void on_edit_ai_field_clicked(lv_event_t *e) {
+    int field = (int)(intptr_t)lv_event_get_user_data(e);
+    const char *key = "base_url";
+    const char *title = "AI 接口地址";
+    const char *ph = "https://api.openai.com/v1";
+    bool pwd = false;
+    if (field == 1) {
+        key = "model";
+        title = "默认 AI 模型";
+        ph = "gpt-4o-mini / deepseek-chat";
+    } else if (field == 2) {
+        key = "api_key";
+        title = "API 密钥";
+        ph = "sk-...";
+        pwd = true;
+    }
+    snprintf(s_ime_ai_key, sizeof(s_ime_ai_key), "%s", key);
+    char cur[192] = {0};
+    (void)kv_read_val("/userdata/a7os/ai.conf", key, cur, sizeof(cur));
+
+    a7_ime_opts_t opt;
+    memset(&opt, 0, sizeof(opt));
+    opt.title = title;
+    opt.initial_text = cur;
+    opt.placeholder = ph;
+    opt.max_len = 191;
+    opt.password_mode = pwd;
+    opt.on_done = on_ai_ime_done;
+    (void)a7_ime_open(lv_layer_top(), &opt);
+}
+
 static void refresh_tab_apps(void);
 
 static void do_confirm_uninstall(void *ud) {
@@ -382,22 +426,32 @@ static void refresh_tab_storage(void) {
         }
     }
     struct statvfs st;
-    if (s_ud_bar && s_ud_lbl && statvfs("/userdata", &st) == 0 && st.f_blocks > 0) {
-        unsigned long tot = (unsigned long)(((uint64_t)st.f_blocks * st.f_frsize) / (1024ULL * 1024ULL));
-        unsigned long avail = (unsigned long)(((uint64_t)st.f_bavail * st.f_frsize) / (1024ULL * 1024ULL));
-        unsigned long used = (tot > avail) ? (tot - avail) : 0;
-        int pct = tot ? (int)((used * 100UL) / tot) : 0;
-        lv_bar_set_value(s_ud_bar, pct, LV_ANIM_OFF);
-        lv_label_set_text_fmt(s_ud_lbl, "/userdata  已用 %luM / %luM (余 %luM)", used, tot, avail);
+    if (s_ud_bar && s_ud_lbl) {
+        if (statvfs("/userdata", &st) == 0 && st.f_blocks > 0) {
+            unsigned long tot = (unsigned long)(((uint64_t)st.f_blocks * st.f_frsize) / (1024ULL * 1024ULL));
+            unsigned long avail = (unsigned long)(((uint64_t)st.f_bavail * st.f_frsize) / (1024ULL * 1024ULL));
+            unsigned long used = (tot > avail) ? (tot - avail) : 0;
+            int pct = tot ? (int)((used * 100UL) / tot) : 0;
+            lv_bar_set_value(s_ud_bar, pct, LV_ANIM_OFF);
+            lv_label_set_text_fmt(s_ud_lbl, "/userdata  已用 %luM / %luM (余 %luM)", used, tot, avail);
+        } else {
+            lv_bar_set_value(s_ud_bar, 0, LV_ANIM_OFF);
+            lv_label_set_text(s_ud_lbl, "/userdata  未挂载");
+        }
     }
-    if (s_dk_bar && s_dk_lbl && statvfs("/userdisk", &st) == 0 && st.f_blocks > 0) {
-        unsigned long tot = (unsigned long)(((uint64_t)st.f_blocks * st.f_frsize) / (1024ULL * 1024ULL));
-        unsigned long avail = (unsigned long)(((uint64_t)st.f_bavail * st.f_frsize) / (1024ULL * 1024ULL));
-        unsigned long used = (tot > avail) ? (tot - avail) : 0;
-        int pct = tot ? (int)((used * 100UL) / tot) : 0;
-        lv_bar_set_value(s_dk_bar, pct, LV_ANIM_OFF);
-        lv_label_set_text_fmt(s_dk_lbl, "/userdisk  已用 %luM / %luM (余 %.1fG)",
-                              used, tot, (double)avail / 1024.0);
+    if (s_dk_bar && s_dk_lbl) {
+        if (statvfs("/userdisk", &st) == 0 && st.f_blocks > 0) {
+            unsigned long tot = (unsigned long)(((uint64_t)st.f_blocks * st.f_frsize) / (1024ULL * 1024ULL));
+            unsigned long avail = (unsigned long)(((uint64_t)st.f_bavail * st.f_frsize) / (1024ULL * 1024ULL));
+            unsigned long used = (tot > avail) ? (tot - avail) : 0;
+            int pct = tot ? (int)((used * 100UL) / tot) : 0;
+            lv_bar_set_value(s_dk_bar, pct, LV_ANIM_OFF);
+            lv_label_set_text_fmt(s_dk_lbl, "/userdisk  已用 %luM / %luM (余 %.1fG)",
+                                  used, tot, (double)avail / 1024.0);
+        } else {
+            lv_bar_set_value(s_dk_bar, 0, LV_ANIM_OFF);
+            lv_label_set_text(s_dk_lbl, "/userdisk  未挂载");
+        }
     }
 }
 
@@ -726,16 +780,26 @@ lv_obj_t *ui_settings_create(lv_obj_t *parent, a7_ui_ctx_t *ctx) {
 
     lv_obj_t *ai_box = lv_obj_create(v1);
     ui_style_clear_container(ai_box);
-    lv_obj_set_size(ai_box, 478, 76);
+    lv_obj_set_size(ai_box, 478, 48);
     lv_obj_set_style_bg_color(ai_box, UI_COLOR(UI_COL_BG), 0);
     lv_obj_set_style_bg_opa(ai_box, LV_OPA_COVER, 0);
-    lv_obj_set_style_radius(ai_box, 12, 0);
-    lv_obj_set_style_pad_all(ai_box, 8, 0);
+    lv_obj_set_style_radius(ai_box, 10, 0);
+    lv_obj_set_style_pad_hor(ai_box, 8, 0);
+    lv_obj_set_style_pad_ver(ai_box, 5, 0);
     s_ai_info_lbl = lv_label_create(ai_box);
     lv_obj_set_width(s_ai_info_lbl, 462);
     lv_label_set_long_mode(s_ai_info_lbl, LV_LABEL_LONG_WRAP);
     lv_obj_set_style_text_font(s_ai_info_lbl, UI_FONT_14, 0);
     lv_obj_set_style_text_color(s_ai_info_lbl, UI_COLOR(UI_COL_TEXT), 0);
+
+    lv_obj_t *r1b = lv_obj_create(v1);
+    ui_style_clear_container(r1b);
+    lv_obj_set_size(r1b, 478, 28);
+    lv_obj_set_flex_flow(r1b, LV_FLEX_FLOW_ROW);
+    lv_obj_set_style_pad_column(r1b, 6, 0);
+    (void)make_pill_btn(r1b, "改接口 URL", UI_COL_BLUE,   26, on_edit_ai_field_clicked, (void *)(intptr_t)0, NULL);
+    (void)make_pill_btn(r1b, "改模型名",   UI_COL_INDIGO, 26, on_edit_ai_field_clicked, (void *)(intptr_t)1, NULL);
+    (void)make_pill_btn(r1b, "改 API 密钥", UI_COL_ORANGE, 26, on_edit_ai_field_clicked, (void *)(intptr_t)2, NULL);
 
     /* ===== Tab 2: App Manager ===== */
     lv_obj_t *v2 = lv_obj_create(panel);
