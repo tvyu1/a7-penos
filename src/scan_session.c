@@ -298,7 +298,8 @@ static bool is_duplicate_stroke_text(const a7_scan_session_t *sess, const char *
     size_t icnt = split_raw_text_lines(raw_text, inc, A7_TENLINE_MAX_ROWS);
     if (icnt == 0) return false;
 
-    a7_doc_line_t existing[A7_TENLINE_MAX_DOC_LINES];
+    a7_doc_line_t *existing = (a7_doc_line_t *)calloc(A7_TENLINE_MAX_DOC_LINES, sizeof(*existing));
+    if (!existing) return false;
     size_t ecnt = 0;
     for (uint32_t i = 0; i < sess->count; i++) {
         if (sess->strokes[i].kind == A7_STRIP_KIND_FIGURE || sess->strokes[i].dup_skipped) continue;
@@ -306,8 +307,12 @@ static bool is_duplicate_stroke_text(const a7_scan_session_t *sess, const char *
         size_t sc = split_raw_text_lines(sess->strokes[i].raw_text, sl, A7_TENLINE_MAX_ROWS);
         ecnt = a7_scan_tenline_merge_lines(existing, ecnt, A7_TENLINE_MAX_DOC_LINES, sl, sc);
     }
-    if (ecnt == 0) return false;
+    if (ecnt == 0) {
+        free(existing);
+        return false;
+    }
 
+    bool all_covered = true;
     for (size_t k = 0; k < icnt; k++) {
         bool covered = false;
         size_t in_len = utf8_visible_len(inc[k].text);
@@ -321,9 +326,13 @@ static bool is_duplicate_stroke_text(const a7_scan_session_t *sess, const char *
                 break;
             }
         }
-        if (!covered) return false;
+        if (!covered) {
+            all_covered = false;
+            break;
+        }
     }
-    return true;
+    free(existing);
+    return all_covered;
 }
 
 bool a7_scan_session_end_stroke(a7_scan_session_t *sess,
@@ -516,14 +525,22 @@ bool a7_study_payload_export(a7_study_payload_t *payload, const char *dir) {
         return img_ok;
     }
 
-    char esc_plain[8192];
-    char esc_latex[8192];
-    char esc_fmt[8192];
-    char esc_png[512];
-    a7_json_escape(payload->plain_text, esc_plain, sizeof(esc_plain));
-    a7_json_escape(payload->latex_text, esc_latex, sizeof(esc_latex));
-    a7_json_escape(payload->formatted_text, esc_fmt, sizeof(esc_fmt));
-    a7_json_escape(payload->image_png_path, esc_png, sizeof(esc_png));
+    struct export_esc_buf {
+        char plain[8192];
+        char latex[8192];
+        char fmt[8192];
+        char png[512];
+    };
+    struct export_esc_buf *esc = (struct export_esc_buf *)calloc(1, sizeof(*esc));
+    if (!esc) {
+        fclose(fp);
+        payload->bundle_json_path[0] = '\0';
+        return false;
+    }
+    a7_json_escape(payload->plain_text, esc->plain, sizeof(esc->plain));
+    a7_json_escape(payload->latex_text, esc->latex, sizeof(esc->latex));
+    a7_json_escape(payload->formatted_text, esc->fmt, sizeof(esc->fmt));
+    a7_json_escape(payload->image_png_path, esc->png, sizeof(esc->png));
 
     fprintf(fp,
             "{\n"
@@ -562,14 +579,15 @@ bool a7_study_payload_export(a7_study_payload_t *payload, const char *dir) {
             payload->figure_count,
             payload->total_frames,
             payload->elapsed_ms,
-            esc_plain,
-            esc_latex,
-            esc_fmt,
-            esc_png,
+            esc->plain,
+            esc->latex,
+            esc->fmt,
+            esc->png,
             payload->stitched_img.w,
             payload->stitched_img.h,
             payload->text_bbox.x, payload->text_bbox.y, payload->text_bbox.w, payload->text_bbox.h,
             payload->figure_bbox.x, payload->figure_bbox.y, payload->figure_bbox.w, payload->figure_bbox.h);
+    free(esc);
 
     for (uint32_t i = 0; i < payload->stroke_count && i < A7_SCAN_MAX_STROKES; i++) {
         char eraw[512], efmt[768], estrip[512];
@@ -614,7 +632,11 @@ bool a7_scan_session_finalize(a7_scan_session_t *sess, a7_study_payload_t *out) 
      * ten-line mode AND regular multi-line mode!) and compute tight row-aligned vertical
      * crops (crop_y0..crop_y1) + left text alignment (align_x0) so overlapped rows and
      * sliced edge rows are cleanly removed from the stitched page image too! */
-    a7_doc_line_t doc_lines[A7_TENLINE_MAX_DOC_LINES];
+    a7_doc_line_t *doc_lines = (a7_doc_line_t *)calloc(A7_TENLINE_MAX_DOC_LINES, sizeof(*doc_lines));
+    if (!doc_lines) {
+        snprintf(out->error, sizeof(out->error), "out of memory");
+        return false;
+    }
     size_t doc_cnt = 0;
 
     for (uint32_t i = 0; i < sess->count; i++) {
@@ -774,6 +796,7 @@ bool a7_scan_session_finalize(a7_scan_session_t *sess, a7_study_payload_t *out) 
         if (hm1 || hm3) any_math = true;
         text_lines = (uint32_t)doc_cnt;
     }
+    free(doc_lines);
 
     if (out->formatted_text[0] == '\0' && fig_cnt > 0) {
         snprintf(out->formatted_text, sizeof(out->formatted_text),

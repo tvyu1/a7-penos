@@ -521,6 +521,16 @@ bool a7_audio_probe_wav(const char *wav_path, a7_wav_info_t *out) {
     if (!fp) {
         return false;
     }
+    if (fseek(fp, 0, SEEK_END) != 0) {
+        fclose(fp);
+        return false;
+    }
+    long fsz = ftell(fp);
+    if (fsz <= 44 || fseek(fp, 0, SEEK_SET) != 0) {
+        fclose(fp);
+        return false;
+    }
+    uint64_t fsz_u64 = (uint64_t)fsz;
     uint8_t riff[12];
     if (fread(riff, 1, sizeof(riff), fp) != sizeof(riff) ||
         memcmp(riff, "RIFF", 4) != 0 || memcmp(riff + 8, "WAVE", 4) != 0) {
@@ -530,12 +540,17 @@ bool a7_audio_probe_wav(const char *wav_path, a7_wav_info_t *out) {
     bool have_fmt = false, have_data = false;
     uint16_t audio_fmt = 0;
     while (!have_fmt || !have_data) {
+        long cur = ftell(fp);
+        if (cur < 0 || (uint64_t)cur + 8u > fsz_u64) break;
         uint8_t chdr[8];
         if (fread(chdr, 1, sizeof(chdr), fp) != sizeof(chdr)) {
             break;
         }
         uint32_t csz = read_le32(chdr + 4);
-        if (memcmp(chdr, "fmt ", 4) == 0 && csz >= 16u) {
+        long body_pos = ftell(fp);
+        if (body_pos < 0 || (uint64_t)body_pos > fsz_u64) break;
+        uint64_t avail = fsz_u64 - (uint64_t)body_pos;
+        if (memcmp(chdr, "fmt ", 4) == 0 && csz >= 16u && avail >= 16u) {
             uint8_t fbuf[16];
             if (fread(fbuf, 1, sizeof(fbuf), fp) != sizeof(fbuf)) break;
             audio_fmt = read_le16(fbuf + 0);
@@ -543,13 +558,18 @@ bool a7_audio_probe_wav(const char *wav_path, a7_wav_info_t *out) {
             out->sample_rate = read_le32(fbuf + 4);
             out->bits_per_sample = read_le16(fbuf + 14);
             have_fmt = true;
-            if (csz > 16u) (void)fseek(fp, (long)(csz - 16u), SEEK_CUR);
+            uint64_t skip = (uint64_t)(csz - 16u) + (uint64_t)(csz & 1u);
+            if (skip > 0u) {
+                if (skip > avail - 16u || fseek(fp, (long)skip, SEEK_CUR) != 0) break;
+            }
         } else if (memcmp(chdr, "data", 4) == 0) {
-            out->data_bytes = csz;
+            uint64_t eff = ((uint64_t)csz <= avail) ? (uint64_t)csz : avail;
+            out->data_bytes = (eff > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : (uint32_t)eff;
             have_data = true;
             break;
         } else {
-            if (fseek(fp, (long)(csz + (csz & 1u)), SEEK_CUR) != 0) break;
+            uint64_t skip = (uint64_t)csz + (uint64_t)(csz & 1u);
+            if (skip > avail || fseek(fp, (long)skip, SEEK_CUR) != 0) break;
         }
     }
     fclose(fp);
@@ -573,6 +593,16 @@ bool a7_audio_play_wav_ex(const char *wav_path, const volatile bool *cancel_flag
     if (!fp) {
         return false;
     }
+    if (fseek(fp, 0, SEEK_END) != 0) {
+        fclose(fp);
+        return false;
+    }
+    long fsz = ftell(fp);
+    if (fsz <= 44 || fseek(fp, 0, SEEK_SET) != 0) {
+        fclose(fp);
+        return false;
+    }
+    uint64_t fsz_u64 = (uint64_t)fsz;
     uint8_t riff[12];
     if (fread(riff, 1, sizeof(riff), fp) != sizeof(riff) ||
         memcmp(riff, "RIFF", 4) != 0 || memcmp(riff + 8, "WAVE", 4) != 0) {
@@ -583,10 +613,15 @@ bool a7_audio_play_wav_ex(const char *wav_path, const volatile bool *cancel_flag
     uint32_t rate = 0, data_bytes = 0;
     bool have_fmt = false, have_data = false;
     while (!have_fmt || !have_data) {
+        long cur = ftell(fp);
+        if (cur < 0 || (uint64_t)cur + 8u > fsz_u64) break;
         uint8_t chdr[8];
         if (fread(chdr, 1, sizeof(chdr), fp) != sizeof(chdr)) break;
         uint32_t csz = read_le32(chdr + 4);
-        if (memcmp(chdr, "fmt ", 4) == 0 && csz >= 16u) {
+        long body_pos = ftell(fp);
+        if (body_pos < 0 || (uint64_t)body_pos > fsz_u64) break;
+        uint64_t avail = fsz_u64 - (uint64_t)body_pos;
+        if (memcmp(chdr, "fmt ", 4) == 0 && csz >= 16u && avail >= 16u) {
             uint8_t fbuf[16];
             if (fread(fbuf, 1, sizeof(fbuf), fp) != sizeof(fbuf)) break;
             fmt = read_le16(fbuf + 0);
@@ -594,13 +629,18 @@ bool a7_audio_play_wav_ex(const char *wav_path, const volatile bool *cancel_flag
             rate = read_le32(fbuf + 4);
             bits = read_le16(fbuf + 14);
             have_fmt = true;
-            if (csz > 16u) (void)fseek(fp, (long)(csz - 16u), SEEK_CUR);
+            uint64_t skip = (uint64_t)(csz - 16u) + (uint64_t)(csz & 1u);
+            if (skip > 0u) {
+                if (skip > avail - 16u || fseek(fp, (long)skip, SEEK_CUR) != 0) break;
+            }
         } else if (memcmp(chdr, "data", 4) == 0) {
-            data_bytes = csz;
+            uint64_t eff = ((uint64_t)csz <= avail) ? (uint64_t)csz : avail;
+            data_bytes = (eff > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : (uint32_t)eff;
             have_data = true;
             break;
         } else {
-            if (fseek(fp, (long)(csz + (csz & 1u)), SEEK_CUR) != 0) break;
+            uint64_t skip = (uint64_t)csz + (uint64_t)(csz & 1u);
+            if (skip > avail || fseek(fp, (long)skip, SEEK_CUR) != 0) break;
         }
     }
     if (!have_fmt || !have_data || fmt != 1 || bits != 16 ||

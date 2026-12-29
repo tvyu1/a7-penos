@@ -378,10 +378,16 @@ bool a7_files_copy_file(const char *src_path, const char *dst_dir, char *out_pat
         return false;
     }
 
-    uint8_t buf[16384];
+    uint8_t *buf = (uint8_t *)malloc(16384u);
+    if (!buf) {
+        close(sfd);
+        close(dfd);
+        (void)unlink(dst);
+        return false;
+    }
     bool ok = true;
     for (;;) {
-        ssize_t r = read(sfd, buf, sizeof(buf));
+        ssize_t r = read(sfd, buf, 16384u);
         if (r < 0) {
             if (errno == EINTR) continue;
             ok = false;
@@ -400,6 +406,7 @@ bool a7_files_copy_file(const char *src_path, const char *dst_dir, char *out_pat
         }
         if (!ok) break;
     }
+    free(buf);
 
     close(sfd);
     if (ok) (void)fsync(dfd);

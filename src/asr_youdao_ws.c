@@ -57,6 +57,7 @@ typedef int (*fn_SSL_CTX_load_verify_locations_t)(SSL_CTX *, const char *, const
 typedef SSL *(*fn_SSL_new_t)(SSL_CTX *);
 typedef void (*fn_SSL_free_t)(SSL *);
 typedef int (*fn_SSL_set_fd_t)(SSL *, int);
+typedef int (*fn_SSL_set1_host_t)(SSL *, const char *);
 typedef long (*fn_SSL_ctrl_t)(SSL *, int, long, void *);
 typedef int (*fn_SSL_connect_t)(SSL *);
 typedef int (*fn_SSL_read_t)(SSL *, void *, int);
@@ -78,6 +79,7 @@ typedef struct {
     fn_SSL_new_t                      SSL_new;
     fn_SSL_free_t                     SSL_free;
     fn_SSL_set_fd_t                   SSL_set_fd;
+    fn_SSL_set1_host_t                SSL_set1_host;
     fn_SSL_ctrl_t                     SSL_ctrl;
     fn_SSL_connect_t                  SSL_connect;
     fn_SSL_read_t                     SSL_read;
@@ -132,6 +134,7 @@ static bool load_openssl(char *err, size_t err_sz) {
     LOAD_SYM(hs, SSL_new, "SSL_new");
     LOAD_SYM(hs, SSL_free, "SSL_free");
     LOAD_SYM(hs, SSL_set_fd, "SSL_set_fd");
+    LOAD_SYM(hs, SSL_set1_host, "SSL_set1_host");
     LOAD_SYM(hs, SSL_ctrl, "SSL_ctrl");
     LOAD_SYM(hs, SSL_connect, "SSL_connect");
     LOAD_SYM(hs, SSL_read, "SSL_read");
@@ -425,13 +428,20 @@ static int16_t *read_wav_pcm16_mono(const char *path, size_t *out_samples, uint3
     bool have_fmt = false;
     long data_off = 0;
     uint32_t data_sz = 0;
+    const uint64_t fsz_u64 = (uint64_t)fsz;
+    const uint64_t max_pcm_bytes = 16u * 1024u * 1024u;
 
-    while (ftell(fp) + 8 <= fsz) {
+    for (;;) {
+        long cur = ftell(fp);
+        if (cur < 0 || (uint64_t)cur + 8u > fsz_u64) break;
         unsigned char ch[8];
         if (fread(ch, 1, 8, fp) != 8) break;
         uint32_t csz = (uint32_t)ch[4] | ((uint32_t)ch[5] << 8) |
                        ((uint32_t)ch[6] << 16) | ((uint32_t)ch[7] << 24);
-        if (memcmp(ch, "fmt ", 4) == 0 && csz >= 16u) {
+        long body_pos = ftell(fp);
+        if (body_pos < 0 || (uint64_t)body_pos > fsz_u64) break;
+        uint64_t avail = fsz_u64 - (uint64_t)body_pos;
+        if (memcmp(ch, "fmt ", 4) == 0 && csz >= 16u && avail >= 16u) {
             unsigned char fb[16];
             if (fread(fb, 1, 16, fp) != 16) break;
             chans = (uint16_t)(fb[2] | (fb[3] << 8));
@@ -439,14 +449,21 @@ static int16_t *read_wav_pcm16_mono(const char *path, size_t *out_samples, uint3
                    ((uint32_t)fb[6] << 16) | ((uint32_t)fb[7] << 24);
             bits = (uint16_t)(fb[14] | (fb[15] << 8));
             have_fmt = true;
-            if (csz > 16u) (void)fseek(fp, (long)(csz - 16u), SEEK_CUR);
+            uint64_t skip = (uint64_t)(csz - 16u) + (uint64_t)(csz & 1u);
+            if (skip > 0u) {
+                if (skip > avail - 16u) break;
+                if (fseek(fp, (long)skip, SEEK_CUR) != 0) break;
+            }
         } else if (memcmp(ch, "data", 4) == 0) {
-            data_off = ftell(fp);
-            long avail = fsz - data_off;
-            data_sz = (csz > 0 && (long)csz <= avail) ? csz : (uint32_t)avail;
+            data_off = body_pos;
+            uint64_t eff = (csz > 0u && (uint64_t)csz <= avail) ? (uint64_t)csz : avail;
+            if (eff > max_pcm_bytes) eff = max_pcm_bytes;
+            data_sz = (uint32_t)eff;
             break;
         } else {
-            (void)fseek(fp, (long)(csz + (csz & 1u)), SEEK_CUR);
+            uint64_t skip = (uint64_t)csz + (uint64_t)(csz & 1u);
+            if (skip > avail) break;
+            if (fseek(fp, (long)skip, SEEK_CUR) != 0) break;
         }
     }
 
@@ -536,13 +553,18 @@ bool a7_asr_youdao_ws_recognize_wav(const a7_asr_config_t *cfg,
         return false;
     }
 
-    if (cfg && cfg->insecure_tls) {
+    bool verify_tls = !(cfg && cfg->insecure_tls);
+    if (!verify_tls) {
         g_ossl.SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, NULL);
     } else if (access(YD_ASR_CA_CERT, R_OK) == 0 &&
                g_ossl.SSL_CTX_load_verify_locations(ctx, YD_ASR_CA_CERT, NULL) == 1) {
         g_ossl.SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
     } else {
-        g_ossl.SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, NULL);
+        g_ossl.SSL_CTX_free(ctx);
+        free(pcm);
+        snprintf(out->error, sizeof(out->error),
+                 "缺少 CA 证书，拒绝未校验 TLS（可在 asr.conf 设置 insecure_tls=1）");
+        return false;
     }
 
     int timeout_sec = (cfg && cfg->timeout_sec >= 3) ? cfg->timeout_sec : 12;
@@ -565,6 +587,14 @@ bool a7_asr_youdao_ws_recognize_wav(const a7_asr_config_t *cfg,
     g_ossl.SSL_set_fd(ssl, fd);
     (void)g_ossl.SSL_ctrl(ssl, SSL_CTRL_SET_TLSEXT_HOSTNAME,
                           TLSEXT_NAMETYPE_host_name, (void *)YD_ASR_HOST);
+    if (verify_tls && g_ossl.SSL_set1_host(ssl, YD_ASR_HOST) != 1) {
+        g_ossl.SSL_free(ssl);
+        close(fd);
+        g_ossl.SSL_CTX_free(ctx);
+        free(pcm);
+        snprintf(out->error, sizeof(out->error), "TLS 主机名校验初始化失败");
+        return false;
+    }
 
     if (g_ossl.SSL_connect(ssl) != 1) {
         g_ossl.SSL_free(ssl);
@@ -590,7 +620,7 @@ bool a7_asr_youdao_ws_recognize_wav(const a7_asr_config_t *cfg,
                         "Sec-WebSocket-Key: %s\r\n"
                         "Sec-WebSocket-Version: 13\r\n\r\n",
                         target, YD_ASR_HOST, wskey);
-    if (rlen <= 0 || ssl_write_all(ssl, req, (size_t)rlen) != 0) {
+    if (rlen <= 0 || (size_t)rlen >= sizeof(req) || ssl_write_all(ssl, req, (size_t)rlen) != 0) {
         g_ossl.SSL_shutdown(ssl);
         g_ossl.SSL_free(ssl);
         close(fd);
@@ -665,7 +695,8 @@ bool a7_asr_youdao_ws_recognize_wav(const a7_asr_config_t *cfg,
                             "{\"frameNum\":%zu,\"frameStatus\":%d,"
                             "\"payloadAudio\":{\"audio\":\"%s\",\"source\":\"xunfei_asr_v1\"}}}",
                             ci + 1u, status, b64);
-        if (jlen <= 0 || ws_send_frame(ssl, 1, jbuf, (size_t)jlen) != 0) {
+        if (jlen <= 0 || (size_t)jlen >= b64_cap + 256u ||
+            ws_send_frame(ssl, 1, jbuf, (size_t)jlen) != 0) {
             send_ok = false;
             break;
         }

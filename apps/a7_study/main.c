@@ -267,13 +267,19 @@ static void persist_scan_options(study_ctx_t *s) {
 }
 
 static void update_status_badge(study_ctx_t *s) {
-    if (s->ai_busy) {
+    pthread_mutex_lock(&s->mu);
+    bool ai_b = s->ai_busy;
+    bool asr_b = s->asr_busy;
+    bool ocr_b = s->ocr_busy;
+    pthread_mutex_unlock(&s->mu);
+
+    if (ai_b) {
         a7_app_set_status(s->app, "AI生成中", UI_COL_INDIGO);
     } else if (s->voice_recording) {
         a7_app_set_status(s->app, "语音录音", UI_COL_RED);
-    } else if (s->asr_busy) {
+    } else if (asr_b) {
         a7_app_set_status(s->app, "语音转写", UI_COL_BLUE);
-    } else if (s->ocr_busy) {
+    } else if (ocr_b) {
         a7_app_set_status(s->app, "识别中", UI_COL_BLUE);
     } else if (s->scan_recording) {
         a7_app_set_status(s->app, "扫题中", UI_COL_GREEN);
@@ -334,8 +340,13 @@ static void set_scan_pill(study_ctx_t *s, const char *txt, uint32_t bg) {
 }
 
 static void sync_ai_buttons(study_ctx_t *s) {
+    pthread_mutex_lock(&s->mu);
+    bool ai_b = s->ai_busy;
+    bool asr_b = s->asr_busy;
+    pthread_mutex_unlock(&s->mu);
+
     if (s->ai_btn_act && s->ai_btn_act_lbl) {
-        if (s->ai_busy) {
+        if (ai_b) {
             lv_obj_set_style_bg_color(s->ai_btn_act, UI_COLOR(UI_COL_RED), 0);
             lv_label_set_text(s->ai_btn_act_lbl, "中止生成");
         } else {
@@ -347,7 +358,7 @@ static void sync_ai_buttons(study_ctx_t *s) {
         if (s->voice_recording) {
             lv_obj_set_style_bg_color(s->ai_btn_voice, UI_COLOR(UI_COL_RED), 0);
             lv_label_set_text(s->ai_btn_voice_lbl, "停止说话");
-        } else if (s->asr_busy) {
+        } else if (asr_b) {
             lv_obj_set_style_bg_color(s->ai_btn_voice, UI_COLOR(UI_COL_BLUE), 0);
             lv_label_set_text(s->ai_btn_voice_lbl, "转写中...");
         } else {
@@ -409,7 +420,10 @@ static void *scanner_capture_thread(void *arg) {
         if (!a7_scanner_grab(s->scanner, &f, 30)) continue;
 
         pthread_mutex_lock(&s->scan_mu);
-        bool is_rec = s->scan_recording && !s->ocr_busy;
+        pthread_mutex_lock(&s->mu);
+        bool ocr_b = s->ocr_busy;
+        pthread_mutex_unlock(&s->mu);
+        bool is_rec = s->scan_recording && !ocr_b;
         if (is_rec && s->scan_frames < STUDY_MAX_SCAN_FRM && s->scan_sess) {
             (void)a7_scan_session_push_y8(s->scan_sess, f.data, f.stride);
             s->scan_frames++;
@@ -1533,7 +1547,10 @@ static void on_app_tick(a7_app_t *app, uint64_t now_ms, void *ud) {
             set_scan_pill(s, "未识别出字", UI_COL_ORANGE);
         }
         update_status_badge(s);
-        if (s->pending_pen_start && s->pen_down && !s->ocr_busy) {
+        pthread_mutex_lock(&s->mu);
+        bool ocr_b = s->ocr_busy;
+        pthread_mutex_unlock(&s->mu);
+        if (s->pending_pen_start && s->pen_down && !ocr_b) {
             start_pen_scan(s);
         }
     }
@@ -1563,7 +1580,10 @@ static void on_app_tick(a7_app_t *app, uint64_t now_ms, void *ud) {
         }
         sync_scan_controls(s);
         update_status_badge(s);
-        if (s->pending_pen_start && s->pen_down && !s->ocr_busy) {
+        pthread_mutex_lock(&s->mu);
+        bool ocr_b = s->ocr_busy;
+        pthread_mutex_unlock(&s->mu);
+        if (s->pending_pen_start && s->pen_down && !ocr_b) {
             start_pen_scan(s);
         }
     }
@@ -1581,7 +1601,10 @@ static void on_app_tick(a7_app_t *app, uint64_t now_ms, void *ud) {
     }
 
     /* Multi-line 10s countdown auto-finalize */
-    if (!s->scan_recording && !s->ocr_busy && s->scan_sess &&
+    pthread_mutex_lock(&s->mu);
+    bool ocr_busy_now = s->ocr_busy;
+    pthread_mutex_unlock(&s->mu);
+    if (!s->scan_recording && !ocr_busy_now && s->scan_sess &&
         a7_scan_session_is_pending(s->scan_sess)) {
         if (a7_scan_session_should_finalize(s->scan_sess, now_ms)) {
             launch_finalize(s);

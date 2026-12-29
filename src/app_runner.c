@@ -162,7 +162,11 @@ size_t app_runner_scan(const char *apps_dir, a7_app_manifest_t *out, size_t max_
     }
 
     size_t count = 0;
-    char json_buf[A7_MANIFEST_MAX_BYTES + 1];
+    char *json_buf = (char *)malloc(A7_MANIFEST_MAX_BYTES + 1);
+    if (!json_buf) {
+        closedir(dir);
+        return 0;
+    }
     struct dirent *ent = NULL;
 
     while ((ent = readdir(dir)) != NULL && count < max_apps) {
@@ -206,6 +210,7 @@ size_t app_runner_scan(const char *apps_dir, a7_app_manifest_t *out, size_t max_
         out[count++] = m;
     }
 
+    free(json_buf);
     closedir(dir);
 
     if (count > 1) {
@@ -220,8 +225,13 @@ size_t app_runner_scan_all(a7_app_manifest_t *out, size_t max_apps) {
         return 0;
     }
 
-    a7_app_manifest_t sys_apps[A7_MAX_EXTERNAL_APPS];
-    a7_app_manifest_t usr_apps[A7_MAX_EXTERNAL_APPS];
+    a7_app_manifest_t *sys_apps = (a7_app_manifest_t *)calloc(A7_MAX_EXTERNAL_APPS, sizeof(*sys_apps));
+    a7_app_manifest_t *usr_apps = (a7_app_manifest_t *)calloc(A7_MAX_EXTERNAL_APPS, sizeof(*usr_apps));
+    if (!sys_apps || !usr_apps) {
+        free(sys_apps);
+        free(usr_apps);
+        return 0;
+    }
     size_t n_sys = app_runner_scan(A7_APPS_SYSTEM_DIR, sys_apps, A7_MAX_EXTERNAL_APPS);
     size_t n_usr = app_runner_scan(A7_APPS_DEFAULT_DIR, usr_apps, A7_MAX_EXTERNAL_APPS);
 
@@ -244,6 +254,8 @@ size_t app_runner_scan_all(a7_app_manifest_t *out, size_t max_apps) {
         }
     }
 
+    free(sys_apps);
+    free(usr_apps);
     if (count > 1) {
         qsort(out, count, sizeof(out[0]), compare_manifests_by_id);
     }
@@ -254,15 +266,21 @@ bool app_runner_find_by_id(const char *id, a7_app_manifest_t *out) {
     if (!id || id[0] == '\0' || !out) {
         return false;
     }
-    a7_app_manifest_t list[A7_MAX_EXTERNAL_APPS];
+    a7_app_manifest_t *list = (a7_app_manifest_t *)calloc(A7_MAX_EXTERNAL_APPS, sizeof(*list));
+    if (!list) {
+        return false;
+    }
     size_t n = app_runner_scan_all(list, A7_MAX_EXTERNAL_APPS);
+    bool found = false;
     for (size_t i = 0; i < n; i++) {
         if (strcmp(list[i].id, id) == 0) {
             *out = list[i];
-            return true;
+            found = true;
+            break;
         }
     }
-    return false;
+    free(list);
+    return found;
 }
 
 int app_runner_launch(const a7_app_manifest_t *app, a7_display_t *disp, a7_input_t *in) {

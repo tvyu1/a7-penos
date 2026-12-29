@@ -14,6 +14,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -117,22 +118,24 @@ typedef int (*zlib_compress2_fn)(unsigned char *dest, unsigned long *destLen,
 typedef int (*zlib_uncompress_fn)(unsigned char *dest, unsigned long *destLen,
                                   const unsigned char *source, unsigned long sourceLen);
 
-static bool load_zlib_syms(zlib_compress2_fn *out_comp, zlib_uncompress_fn *out_uncomp) {
-    static bool tried = false;
-    static zlib_compress2_fn s_comp = NULL;
-    static zlib_uncompress_fn s_uncomp = NULL;
-    if (!tried) {
-        tried = true;
-        void *h = dlopen("libz.so.1", RTLD_LAZY);
-        if (!h) h = dlopen("/usr/lib/libz.so.1", RTLD_LAZY);
-        if (h) {
-            s_comp = (zlib_compress2_fn)dlsym(h, "compress2");
-            s_uncomp = (zlib_uncompress_fn)dlsym(h, "uncompress");
-        }
+static pthread_once_t g_ai_zlib_once = PTHREAD_ONCE_INIT;
+static zlib_compress2_fn g_ai_z_comp = NULL;
+static zlib_uncompress_fn g_ai_z_uncomp = NULL;
+
+static void init_ai_zlib_syms(void) {
+    void *h = dlopen("libz.so.1", RTLD_LAZY);
+    if (!h) h = dlopen("/usr/lib/libz.so.1", RTLD_LAZY);
+    if (h) {
+        g_ai_z_comp = (zlib_compress2_fn)dlsym(h, "compress2");
+        g_ai_z_uncomp = (zlib_uncompress_fn)dlsym(h, "uncompress");
     }
-    if (out_comp) *out_comp = s_comp;
-    if (out_uncomp) *out_uncomp = s_uncomp;
-    return s_comp != NULL && s_uncomp != NULL;
+}
+
+static bool load_zlib_syms(zlib_compress2_fn *out_comp, zlib_uncompress_fn *out_uncomp) {
+    (void)pthread_once(&g_ai_zlib_once, init_ai_zlib_syms);
+    if (out_comp) *out_comp = g_ai_z_comp;
+    if (out_uncomp) *out_uncomp = g_ai_z_uncomp;
+    return g_ai_z_comp != NULL && g_ai_z_uncomp != NULL;
 }
 
 static uint32_t read_be32(const uint8_t *p) {
@@ -539,9 +542,12 @@ static bool write_curl_cfg_file(char *path_buf, size_t path_sz,
                                 const char *body_file,
                                 const char *out_file,
                                 bool is_stream) {
-    snprintf(path_buf, path_sz, "/tmp/.a7ai_cfg_%d_%lu", (int)getpid(), (unsigned long)ai_now_ms());
-    int fd = open(path_buf, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    const char *tmpl = "/tmp/.a7ai_cfg_XXXXXX";
+    if (!path_buf || strlen(tmpl) + 1u > path_sz) return false;
+    strcpy(path_buf, tmpl);
+    int fd = mkstemp(path_buf);
     if (fd < 0) return false;
+    (void)fchmod(fd, 0600);
     FILE *fp = fdopen(fd, "wb");
     if (!fp) { close(fd); unlink(path_buf); return false; }
 
@@ -602,9 +608,12 @@ static bool write_curl_cfg_file(char *path_buf, size_t path_sz,
 }
 
 static bool write_temp_body(char *path_buf, size_t path_sz, const char *body, size_t len) {
-    snprintf(path_buf, path_sz, "/tmp/.a7ai_req_%d_%lu", (int)getpid(), (unsigned long)ai_now_ms());
-    int fd = open(path_buf, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    const char *tmpl = "/tmp/.a7ai_req_XXXXXX";
+    if (!path_buf || strlen(tmpl) + 1u > path_sz) return false;
+    strcpy(path_buf, tmpl);
+    int fd = mkstemp(path_buf);
     if (fd < 0) return false;
+    (void)fchmod(fd, 0600);
     size_t written = 0;
     while (written < len) {
         ssize_t n = write(fd, body + written, len - written);
@@ -1348,8 +1357,10 @@ static void chat_push_history(a7_ai_chat_t *chat, a7_ai_role_t role, const char 
         chat->count -= 2u;
     }
     if (chat->count < A7_AI_MAX_MESSAGES) {
+        char *dup = strdup(text ? text : "");
+        if (!dup) return;
         chat->history[chat->count].role = role;
-        chat->history[chat->count].content = strdup(text ? text : "");
+        chat->history[chat->count].content = dup;
         chat->count++;
     }
 }

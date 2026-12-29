@@ -248,12 +248,12 @@ preview: $(HOST_DIR)/preview_shell $(HOST_DIR)/preview_study $(HOST_DIR)/preview
 
 test:
 	@mkdir -p $(HOST_DIR)
-	$(HOST_CC) $(CFLAGS_COMMON) -g -O1 -D_GNU_SOURCE $(TEST_SRCS) -o $(HOST_DIR)/test_core -lm -ldl
+	$(HOST_CC) $(CFLAGS_COMMON) -g -O1 -D_GNU_SOURCE $(TEST_SRCS) -o $(HOST_DIR)/test_core -lpthread -lm -ldl
 	$(HOST_DIR)/test_core
 
 asan-test:
 	@mkdir -p $(HOST_DIR)
-	$(HOST_CC) $(CFLAGS_COMMON) -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer -D_GNU_SOURCE $(TEST_SRCS) -o $(HOST_DIR)/test_core_asan -lm -ldl
+	$(HOST_CC) $(CFLAGS_COMMON) -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer -D_GNU_SOURCE $(TEST_SRCS) -o $(HOST_DIR)/test_core_asan -lpthread -lm -ldl
 	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 $(HOST_DIR)/test_core_asan
 
 clean:

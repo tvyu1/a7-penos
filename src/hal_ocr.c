@@ -199,8 +199,13 @@ bool a7_ocr_config_save(const char *path, const a7_ocr_config_t *cfg) {
     if (!cfg) return false;
     const char *p = (path && path[0]) ? path : A7OS_OCR_CONF_PATH;
     (void)mkdir("/userdata/a7os", 0755);
-    FILE *fp = fopen(p, "wb");
-    if (!fp) return false;
+    int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) return false;
+    FILE *fp = fdopen(fd, "wb");
+    if (!fp) {
+        close(fd);
+        return false;
+    }
     fprintf(fp,
             "# A7-PenOS OCR & Multi-Line / Math Scan Configuration\n"
             "# provider: npu_local (default offline RV1106 NPU) | http_api | hook\n"
@@ -585,6 +590,16 @@ int a7_ocr_scan_push_y8(a7_ocr_t *ocr, const uint8_t *y8, uint32_t stride) {
     return 0;
 }
 
+static void write_ocr_curl_escaped(FILE *fp, const char *s) {
+    fputc('"', fp);
+    for (const char *p = s; p && *p; p++) {
+        if (*p == '\r' || *p == '\n') continue;
+        if (*p == '\\' || *p == '"') fputc('\\', fp);
+        fputc(*p, fp);
+    }
+    fputc('"', fp);
+}
+
 static bool recognize_file_external(a7_ocr_t *ocr, const char *pgm_path,
                                     a7_ocr_result_t *out) {
     char resp[4096];
@@ -619,41 +634,61 @@ static bool recognize_file_external(a7_ocr_t *ocr, const char *pgm_path,
             return false;
         }
 
-        char file_arg[300];
-        char auth_hdr[220];
-        char model_arg[96];
-        char to_arg[16];
-        snprintf(file_arg, sizeof(file_arg), "file=@%s", pgm_path);
-        snprintf(to_arg, sizeof(to_arg), "%d", ocr->cfg.timeout_sec > 0 ? ocr->cfg.timeout_sec : 15);
+        char cfg_path[] = "/tmp/.a7ocr_cfg_XXXXXX";
+        int cfd = mkstemp(cfg_path);
+        if (cfd < 0) {
+            snprintf(out->error, sizeof(out->error), "curl config temp file failed");
+            return false;
+        }
+        (void)fchmod(cfd, 0600);
+        FILE *cfp = fdopen(cfd, "wb");
+        if (!cfp) {
+            close(cfd);
+            (void)unlink(cfg_path);
+            snprintf(out->error, sizeof(out->error), "curl config fdopen failed");
+            return false;
+        }
 
-        char *argv[24];
-        int ac = 0;
-        argv[ac++] = (char *)"/usr/bin/curl";
-        argv[ac++] = (char *)"-sS";
-        argv[ac++] = (char *)"--max-time";
-        argv[ac++] = to_arg;
+        fprintf(cfp, "silent\nshow-error\nmax-time = %d\n",
+                ocr->cfg.timeout_sec > 0 ? ocr->cfg.timeout_sec : 15);
         if (ocr->cfg.insecure_tls) {
-            argv[ac++] = (char *)"-k";
-        } else if (access(A7_CA_CERT_PATH, R_OK) == 0) {
-            argv[ac++] = (char *)"--cacert";
-            argv[ac++] = (char *)A7_CA_CERT_PATH;
+            fprintf(cfp, "insecure\n");
+        } else if (strncmp(ocr->cfg.url, "https://", 8) == 0 &&
+                   access(A7_CA_CERT_PATH, R_OK) == 0) {
+            fprintf(cfp, "cacert = \"%s\"\n", A7_CA_CERT_PATH);
         }
         if (ocr->cfg.api_key[0] != '\0') {
+            char auth_hdr[220];
             snprintf(auth_hdr, sizeof(auth_hdr), "Authorization: Bearer %s", ocr->cfg.api_key);
-            argv[ac++] = (char *)"-H";
-            argv[ac++] = auth_hdr;
+            fprintf(cfp, "header = ");
+            write_ocr_curl_escaped(cfp, auth_hdr);
+            fputc('\n', cfp);
         }
-        argv[ac++] = (char *)"-F";
-        argv[ac++] = file_arg;
+        char file_arg[300];
+        snprintf(file_arg, sizeof(file_arg), "file=@%s", pgm_path);
+        fprintf(cfp, "form = ");
+        write_ocr_curl_escaped(cfp, file_arg);
+        fputc('\n', cfp);
         if (ocr->cfg.model[0] != '\0') {
+            char model_arg[96];
             snprintf(model_arg, sizeof(model_arg), "model=%s", ocr->cfg.model);
-            argv[ac++] = (char *)"-F";
-            argv[ac++] = model_arg;
+            fprintf(cfp, "form = ");
+            write_ocr_curl_escaped(cfp, model_arg);
+            fputc('\n', cfp);
         }
-        argv[ac++] = ocr->cfg.url;
-        argv[ac] = NULL;
+        fprintf(cfp, "url = ");
+        write_ocr_curl_escaped(cfp, ocr->cfg.url);
+        fputc('\n', cfp);
+        if (fclose(cfp) != 0) {
+            (void)unlink(cfg_path);
+            snprintf(out->error, sizeof(out->error), "curl config write failed");
+            return false;
+        }
 
-        if (!run_cmd_capture(argv, resp, sizeof(resp), &exit_code)) {
+        char *argv[] = { (char *)"/usr/bin/curl", (char *)"-K", cfg_path, NULL };
+        bool ran = run_cmd_capture(argv, resp, sizeof(resp), &exit_code);
+        (void)unlink(cfg_path);
+        if (!ran) {
             snprintf(out->error, sizeof(out->error), "curl failed rc=%d", exit_code);
             return false;
         }

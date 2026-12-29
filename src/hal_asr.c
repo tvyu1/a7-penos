@@ -96,8 +96,13 @@ bool a7_asr_config_ensure_template(const char *path) {
         return true;
     }
     (void)mkdir("/userdata/a7os", 0755);
-    FILE *fp = fopen(p, "wb");
-    if (!fp) return false;
+    int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) return false;
+    FILE *fp = fdopen(fd, "wb");
+    if (!fp) {
+        close(fd);
+        return false;
+    }
     fprintf(fp,
             "# A7-PenOS ASR (Speech-to-Text) Configuration\n"
             "# provider: youdao_ws (default native Slot-A cloud ASR) | openai_compat | hook | local_only\n"
@@ -115,6 +120,76 @@ bool a7_asr_config_ensure_template(const char *path) {
             "# Custom hook script receiving <wav_path> and printing UTF-8 text\n"
             "hook_cmd=/userdisk/a7os/bin/asr_hook.sh\n");
     return fclose(fp) == 0;
+}
+
+static void write_asr_curl_escaped(FILE *fp, const char *s) {
+    fputc('"', fp);
+    for (const char *p = s; p && *p; p++) {
+        if (*p == '\r' || *p == '\n') continue;
+        if (*p == '\\' || *p == '"') fputc('\\', fp);
+        fputc(*p, fp);
+    }
+    fputc('"', fp);
+}
+
+static bool write_asr_curl_cfg(char *path_buf, size_t path_sz,
+                               const a7_asr_config_t *local,
+                               const char *wav_path) {
+    const char *tmpl = "/tmp/.a7asr_cfg_XXXXXX";
+    if (strlen(tmpl) + 1u > path_sz) return false;
+    strcpy(path_buf, tmpl);
+    int fd = mkstemp(path_buf);
+    if (fd < 0) return false;
+    (void)fchmod(fd, 0600);
+    FILE *fp = fdopen(fd, "wb");
+    if (!fp) {
+        close(fd);
+        (void)unlink(path_buf);
+        return false;
+    }
+
+    fprintf(fp, "silent\nshow-error\nmax-time = %d\n",
+            local->timeout_sec > 0 ? local->timeout_sec : 15);
+    if (local->insecure_tls) {
+        fprintf(fp, "insecure\n");
+    } else if (strncmp(local->url, "https://", 8) == 0 &&
+               access(A7_CA_CERT_PATH, R_OK) == 0) {
+        fprintf(fp, "cacert = \"%s\"\n", A7_CA_CERT_PATH);
+    }
+    if (local->api_key[0] != '\0') {
+        char auth_hdr[220];
+        snprintf(auth_hdr, sizeof(auth_hdr), "Authorization: Bearer %s", local->api_key);
+        fprintf(fp, "header = ");
+        write_asr_curl_escaped(fp, auth_hdr);
+        fputc('\n', fp);
+    }
+    char file_arg[300];
+    snprintf(file_arg, sizeof(file_arg), "file=@%s", wav_path);
+    fprintf(fp, "form = ");
+    write_asr_curl_escaped(fp, file_arg);
+    fputc('\n', fp);
+    if (local->model[0] != '\0') {
+        char model_arg[120];
+        snprintf(model_arg, sizeof(model_arg), "model=%s", local->model);
+        fprintf(fp, "form = ");
+        write_asr_curl_escaped(fp, model_arg);
+        fputc('\n', fp);
+    }
+    if (local->language[0] != '\0' && strcmp(local->language, "auto") != 0) {
+        char lang_arg[32];
+        snprintf(lang_arg, sizeof(lang_arg), "language=%s", local->language);
+        fprintf(fp, "form = ");
+        write_asr_curl_escaped(fp, lang_arg);
+        fputc('\n', fp);
+    }
+    fprintf(fp, "url = ");
+    write_asr_curl_escaped(fp, local->url);
+    fputc('\n', fp);
+    if (fclose(fp) != 0) {
+        (void)unlink(path_buf);
+        return false;
+    }
+    return true;
 }
 
 bool a7_asr_recognize_wav(const a7_asr_config_t *cfg,
@@ -189,48 +264,15 @@ bool a7_asr_recognize_wav(const a7_asr_config_t *cfg,
         return false;
     }
 
-    char file_arg[300];
-    char model_arg[120];
-    char lang_arg[32];
-    char auth_hdr[220];
-    char to_arg[16];
-    snprintf(file_arg, sizeof(file_arg), "file=@%s", wav_path);
-    snprintf(to_arg, sizeof(to_arg), "%d", local.timeout_sec > 0 ? local.timeout_sec : 15);
+    char cfg_path[64] = {0};
+    if (!write_asr_curl_cfg(cfg_path, sizeof(cfg_path), &local, wav_path)) {
+        snprintf(out->error, sizeof(out->error), "写入 curl 配置文件失败");
+        return false;
+    }
 
-    char *argv[28];
-    int ac = 0;
-    argv[ac++] = (char *)"/usr/bin/curl";
-    argv[ac++] = (char *)"-sS";
-    argv[ac++] = (char *)"--max-time";
-    argv[ac++] = to_arg;
-    if (local.insecure_tls) {
-        argv[ac++] = (char *)"-k";
-    } else if (strncmp(local.url, "https://", 8) == 0 &&
-               access(A7_CA_CERT_PATH, R_OK) == 0) {
-        argv[ac++] = (char *)"--cacert";
-        argv[ac++] = (char *)A7_CA_CERT_PATH;
-    }
-    if (local.api_key[0] != '\0') {
-        snprintf(auth_hdr, sizeof(auth_hdr), "Authorization: Bearer %s", local.api_key);
-        argv[ac++] = (char *)"-H";
-        argv[ac++] = auth_hdr;
-    }
-    argv[ac++] = (char *)"-F";
-    argv[ac++] = file_arg;
-    if (local.model[0] != '\0') {
-        snprintf(model_arg, sizeof(model_arg), "model=%s", local.model);
-        argv[ac++] = (char *)"-F";
-        argv[ac++] = model_arg;
-    }
-    if (local.language[0] != '\0' && strcmp(local.language, "auto") != 0) {
-        snprintf(lang_arg, sizeof(lang_arg), "language=%s", local.language);
-        argv[ac++] = (char *)"-F";
-        argv[ac++] = lang_arg;
-    }
-    argv[ac++] = local.url;
-    argv[ac] = NULL;
-
+    char *argv[] = { (char *)"/usr/bin/curl", (char *)"-K", cfg_path, NULL };
     bool ran = run_cmd_capture(argv, resp, sizeof(resp), &exit_code);
+    (void)unlink(cfg_path);
     out->elapsed_ms = (uint32_t)(asr_now_ms() - t0);
     if (!ran) {
         snprintf(out->error, sizeof(out->error), "网络请求失败 (curl=%d)", exit_code);

@@ -76,11 +76,11 @@
   - [x] `a7_study` 语音追问采帧（`a7_audio_rec_step`）、LED 亮度 255、线程退出 `_exit` 防护
   - [x] `a7-pkg` 严格 `app_id` 正则、拒绝 tar 符号链接/设备文件、限制 `chmod` 仅在 `$dst/*`
   - [x] `main.c` & `ui_settings.c` 双 fork 防僵尸进程 & `kv_set_val` CR/LF 清洗 + `0600` 创建
-- [ ] **Window 2（17:52 重置后）待续修复的剩余审计加固项**：
-  - [ ] 消除大栈帧（`scan_session.c` `doc_lines[64]`/`esc_*[8192]`、`a7_recorder` `all[256]`、`app_runner.c` `apps[24]`、`sys_files.c` `buf[16384]` 全部改为堆分配）
-  - [ ] 补齐 `apps/a7_notes/main.c` PNG 解码前 IHDR 尺寸熔断、`tools/a7_ocr_cli.c` + `demo_scan_voice` / `a7_notes` / `a7_reader` / `a7_calc` / `a7_clock` / `a7_recorder` 退出安全 `_exit` 与跨线程 busy 标志加锁
-  - [ ] `asr_youdao_ws.c` TLS 主机名校验 (`SSL_set1_host`) + 禁静默降级 `SSL_VERIFY_NONE`；`hal_audio.c` / `asr_youdao_ws.c` WAV chunk 32 位 `fseek` 溢出防护
-  - [ ] `hal_ocr.c` & `hal_asr.c` 云端 `curl` API Key 改为 `0600` 临时 `-K` 文件（同 `hal_ai.c`）；`scan_math.c` 递归深度上限；`hal_ai.c` `mkstemp` + `strdup` 判空；`sys_wifi.c` SSID/PSK 引号转义；`pthread_once` 保护 `libz` 懒加载；`a7-timesync.sh` 优先 HTTPS 校时
+- [x] **Window 2 审计加固项已全部修复**：
+  - [x] 消除大栈帧（`scan_session.c` `doc_lines[64]`/`esc_*[8192]`、`a7_recorder` `all[256]`、`app_runner.c` `sys_apps/usr_apps/list/json_buf`、`sys_files.c` `buf[16384]` 全部改为堆分配）
+  - [x] 补齐 `apps/a7_notes/main.c` PNG 解码前 IHDR 尺寸熔断、`tools/a7_ocr_cli.c` + `demo_scan_voice` / `a7_notes` / `a7_reader` / `a7_calc` / `a7_clock` / `a7_recorder` 退出安全 `_exit` 与跨线程 busy 标志加锁
+  - [x] `asr_youdao_ws.c` TLS 主机名校验 (`SSL_set1_host`) + 禁静默降级 `SSL_VERIFY_NONE`；`hal_audio.c` / `asr_youdao_ws.c` WAV chunk 32 位 `fseek` 溢出防护
+  - [x] `hal_ocr.c` & `hal_asr.c` 云端 `curl` API Key 改为 `0600` 临时 `-K` 文件（同 `hal_ai.c`）；`scan_math.c` 递归深度上限；`hal_ai.c` `mkstemp` + `strdup` 判空；`sys_wifi.c` SSID/PSK 引号转义；`pthread_once` 保护 `libz` 懒加载；`a7-timesync.sh` 优先 HTTPS 校时
 
 ### Phase 12：Window 2 终极抛光、字体全字库重生成、`rootfs_b.ext4` 终版构建与交付
 - [ ] 更新 `scripts/gen_fonts.py` 补充 v2.1 新增 UI 汉字与 IPA 音标并重生成 `font_cn_14.c`/`font_cn_18.c`，消除所有静态字库缺字与大小混排

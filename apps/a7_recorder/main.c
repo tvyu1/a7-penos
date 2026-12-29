@@ -352,7 +352,12 @@ static void scan_recordings(rec_ctx_t *r, const char *prefer_name) {
     }
 
     /* Gather all matching .wav entries (sort full set, then keep top REC_MAX_FILES) */
-    rec_entry_t all[256];
+    rec_entry_t *all = (rec_entry_t *)calloc(256u, sizeof(*all));
+    if (!all) {
+        closedir(dp);
+        r->sel_idx = -1;
+        return;
+    }
     size_t total = 0u;
 
     struct dirent *de = NULL;
@@ -390,6 +395,7 @@ static void scan_recordings(rec_ctx_t *r, const char *prefer_name) {
     for (size_t i = 0u; i < keep; i++) {
         r->files[i] = all[i];
     }
+    free(all);
     r->file_count = keep;
 
     if (r->file_count == 0u) {
@@ -1785,8 +1791,8 @@ int main(int argc, char **argv) {
 
     a7_app_deinit(g_rec.app);
 
-    if (is_asr_busy(&g_rec)) {
-        /* Detached ASR thread still running; avoid destroying active mutex */
+    if (is_play_busy(&g_rec) || is_asr_busy(&g_rec)) {
+        /* Detached playback/ASR thread still running; avoid destroying active mutex */
         fflush(NULL);
         _exit(rc);
     }

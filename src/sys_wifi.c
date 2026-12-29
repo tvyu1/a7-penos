@@ -321,19 +321,24 @@ static bool format_wpa_quoted(const char *in, char *out, size_t out_sz) {
     if (!in || !out || out_sz < 3) {
         return false;
     }
-    size_t len = strlen(in);
-    if (len + 2 >= out_sz) {
-        return false;
-    }
-    for (size_t i = 0; i < len; i++) {
-        if (in[i] == '\r' || in[i] == '\n') {
+    size_t pos = 0;
+    out[pos++] = '"';
+    for (const char *p = in; *p != '\0'; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c < 0x20u || c == 0x7Fu) {
             return false;
         }
+        if (c == '\\' || c == '"') {
+            if (pos + 3u >= out_sz) return false;
+            out[pos++] = '\\';
+            out[pos++] = (char)c;
+        } else {
+            if (pos + 2u >= out_sz) return false;
+            out[pos++] = (char)c;
+        }
     }
-    out[0] = '"';
-    memcpy(out + 1, in, len);
-    out[len + 1] = '"';
-    out[len + 2] = '\0';
+    out[pos++] = '"';
+    out[pos] = '\0';
     return true;
 }
 

@@ -24,6 +24,7 @@
 
 #include <dlfcn.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1306,16 +1307,18 @@ static bool png_write_chunk(FILE *fp, const char type[4], const uint8_t *data, u
 typedef int (*scan_zlib_compress2_fn)(unsigned char *dest, unsigned long *destLen,
                                       const unsigned char *source, unsigned long sourceLen, int level);
 
+static pthread_once_t g_scan_zlib_once = PTHREAD_ONCE_INIT;
+static scan_zlib_compress2_fn g_scan_zlib_fn = NULL;
+
+static void init_scan_zlib_compress2(void) {
+    void *h = dlopen("libz.so.1", RTLD_LAZY);
+    if (!h) h = dlopen("/usr/lib/libz.so.1", RTLD_LAZY);
+    if (h) g_scan_zlib_fn = (scan_zlib_compress2_fn)dlsym(h, "compress2");
+}
+
 static scan_zlib_compress2_fn load_scan_zlib_compress2(void) {
-    static bool tried = false;
-    static scan_zlib_compress2_fn fn = NULL;
-    if (!tried) {
-        tried = true;
-        void *h = dlopen("libz.so.1", RTLD_LAZY);
-        if (!h) h = dlopen("/usr/lib/libz.so.1", RTLD_LAZY);
-        if (h) fn = (scan_zlib_compress2_fn)dlsym(h, "compress2");
-    }
-    return fn;
+    (void)pthread_once(&g_scan_zlib_once, init_scan_zlib_compress2);
+    return g_scan_zlib_fn;
 }
 
 bool a7_scan_save_png_y8(const char *path, const uint8_t *y8, uint32_t w, uint32_t h) {

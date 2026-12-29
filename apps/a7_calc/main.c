@@ -1002,7 +1002,13 @@ int main(int argc, char **argv) {
     bool ocr_still_busy = g_calc.ocr_busy;
     pthread_mutex_unlock(&g_calc.mu);
 
-    if (g_calc.ocr && !ocr_still_busy) {
+    if (ocr_still_busy) {
+        /* Detached OCR worker still active; avoid UAF / destroying locked mutex */
+        fflush(NULL);
+        _exit(rc);
+    }
+
+    if (g_calc.ocr) {
         a7_ocr_deinit(g_calc.ocr);
         g_calc.ocr = NULL;
     }

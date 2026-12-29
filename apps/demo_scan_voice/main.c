@@ -206,9 +206,23 @@ static void sync_scan_controls(demo_ctx_t *d) {
     }
 }
 
+static bool d_is_ocr_busy(demo_ctx_t *d) {
+    pthread_mutex_lock(&d->mu);
+    bool b = d->ocr_busy;
+    pthread_mutex_unlock(&d->mu);
+    return b;
+}
+
+static bool d_is_asr_busy(demo_ctx_t *d) {
+    pthread_mutex_lock(&d->mu);
+    bool b = d->asr_busy;
+    pthread_mutex_unlock(&d->mu);
+    return b;
+}
+
 static void update_status_badge(demo_ctx_t *d) {
     if (d->mode == MODE_SCAN) {
-        if (d->ocr_busy) {
+        if (d_is_ocr_busy(d)) {
             a7_app_set_status(d->app, "识别中", UI_COL_BLUE);
         } else if (d->scan_recording) {
             a7_app_set_status(d->app, "扫词中", UI_COL_GREEN);
@@ -224,7 +238,7 @@ static void update_status_badge(demo_ctx_t *d) {
             a7_app_set_status(d->app, "云端OCR", UI_COL_BLUE);
         }
     } else {
-        if (d->asr_busy) {
+        if (d_is_asr_busy(d)) {
             a7_app_set_status(d->app, "转写中", UI_COL_BLUE);
         } else if (d->voice_recording) {
             a7_app_set_status(d->app, "录音中", UI_COL_RED);
@@ -257,7 +271,7 @@ static void sync_voice_btn(demo_ctx_t *d) {
     if (d->voice_recording) {
         lv_obj_set_style_bg_color(d->voice_btn, UI_COLOR(UI_COL_RED), 0);
         lv_label_set_text(d->voice_btn_lbl, "停止并识别");
-    } else if (d->asr_busy) {
+    } else if (d_is_asr_busy(d)) {
         lv_obj_set_style_bg_color(d->voice_btn, UI_COLOR(UI_COL_INDIGO), 0);
         lv_label_set_text(d->voice_btn_lbl, "正在识别...");
     } else {
@@ -278,7 +292,10 @@ static void *scanner_capture_thread(void *arg) {
 
         bool is_rec = false;
         pthread_mutex_lock(&d->scan_mu);
-        is_rec = d->scan_recording && !d->ocr_busy;
+        pthread_mutex_lock(&d->mu);
+        bool busy = d->ocr_busy;
+        pthread_mutex_unlock(&d->mu);
+        is_rec = d->scan_recording && !busy;
 
         if (is_rec && d->scan_frames < DEMO_MAX_SCAN_FRM) {
             (void)a7_scan_session_push_y8(d->scan_sess, f.data, f.stride);
@@ -474,10 +491,15 @@ static void *play_worker(void *arg) {
 /* ---------------- Scan Actions ---------------- */
 
 static void trigger_session_finalize(demo_ctx_t *d) {
-    if (d->ocr_busy || d->scan_recording || !a7_scan_session_is_pending(d->scan_sess)) return;
     pthread_mutex_lock(&d->mu);
-    d->ocr_busy = true;
+    bool busy = d->ocr_busy;
+    if (!busy && !d->scan_recording && a7_scan_session_is_pending(d->scan_sess)) {
+        d->ocr_busy = true;
+    } else {
+        busy = true;
+    }
     pthread_mutex_unlock(&d->mu);
+    if (busy) return;
     set_scan_pill(d, "合成拼图...", UI_COL_BLUE);
     update_status_badge(d);
 
@@ -625,7 +647,7 @@ static void on_primary_scan_clicked(lv_event_t *e) {
 
 static void on_multi_toggle_clicked(lv_event_t *e) {
     demo_ctx_t *d = (demo_ctx_t *)lv_event_get_user_data(e);
-    if (d->scan_recording || d->ocr_busy) return;
+    if (d->scan_recording || d_is_ocr_busy(d)) return;
     d->scan_opt.multi_line = !d->scan_opt.multi_line;
     persist_scan_options(d);
     sync_scan_controls(d);
@@ -641,7 +663,7 @@ static void on_multi_toggle_clicked(lv_event_t *e) {
 
 static void on_tenline_toggle_clicked(lv_event_t *e) {
     demo_ctx_t *d = (demo_ctx_t *)lv_event_get_user_data(e);
-    if (d->scan_recording || d->ocr_busy) return;
+    if (d->scan_recording || d_is_ocr_busy(d)) return;
     d->scan_opt.ten_line_mode = !d->scan_opt.ten_line_mode;
     persist_scan_options(d);
     sync_scan_controls(d);
@@ -657,7 +679,7 @@ static void on_tenline_toggle_clicked(lv_event_t *e) {
 
 static void on_math_toggle_clicked(lv_event_t *e) {
     demo_ctx_t *d = (demo_ctx_t *)lv_event_get_user_data(e);
-    if (d->scan_recording || d->ocr_busy) return;
+    if (d->scan_recording || d_is_ocr_busy(d)) return;
     /* Cycle: Off -> Plain Math -> LaTeX -> Markdown -> Off */
     if (!d->scan_opt.math_mode) {
         d->scan_opt.math_mode = true;
@@ -679,7 +701,7 @@ static void on_math_toggle_clicked(lv_event_t *e) {
 
 static void on_fig_mark_clicked(lv_event_t *e) {
     demo_ctx_t *d = (demo_ctx_t *)lv_event_get_user_data(e);
-    if (d->scan_recording || d->ocr_busy) return;
+    if (d->scan_recording || d_is_ocr_busy(d)) return;
     bool cur = (a7_scan_session_get_next_kind(d->scan_sess) == A7_STRIP_KIND_FIGURE);
     if (!cur && !d->scan_opt.multi_line) {
         d->scan_opt.multi_line = true;
@@ -700,7 +722,7 @@ static void on_led_clicked(lv_event_t *e) {
 
 static void on_scan_clear_clicked(lv_event_t *e) {
     demo_ctx_t *d = (demo_ctx_t *)lv_event_get_user_data(e);
-    if (d->ocr_busy || d->scan_recording) return;
+    if (d_is_ocr_busy(d) || d->scan_recording) return;
     a7_scan_session_reset(d->scan_sess);
     d->showing_stitched_thumb = false;
     sync_scan_controls(d);
@@ -1494,13 +1516,21 @@ int main(int argc, char **argv) {
     }
     stop_scanner(&g_demo);
     (void)a7_scanner_set_led(0);
+    pthread_mutex_lock(&g_demo.mu);
+    bool workers_busy = g_demo.ocr_busy || g_demo.asr_busy || g_demo.play_busy;
+    pthread_mutex_unlock(&g_demo.mu);
+    a7_app_deinit(g_demo.app);
+    if (workers_busy) {
+        /* Detached OCR/ASR/playback worker still alive; skip destroying shared state */
+        fflush(NULL);
+        _exit(rc);
+    }
     a7_study_payload_free(&g_demo.last_payload);
     a7_study_payload_free(&g_demo.pending_payload);
     a7_scan_session_destroy(g_demo.scan_sess);
     free(g_demo.modal_buf);
     free(g_demo.last_y8);
     a7_ocr_deinit(g_demo.ocr);
-    a7_app_deinit(g_demo.app);
     pthread_mutex_destroy(&g_demo.scan_mu);
     pthread_mutex_destroy(&g_demo.mu);
     /* Bypass uClibc __cxa_atexit destructors of dlopen'd proprietary C++ NPU libs */

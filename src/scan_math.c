@@ -401,8 +401,14 @@ static const char *unicode_to_latex_cmd(uint32_t cp) {
     }
 }
 
+#define A7_MATH_MAX_DEPTH 16
+
 /* Convert a pure-math segment (no CJK prose) into clean LaTeX body (no $ wrappers). */
-static void convert_math_span_to_latex(const char *span, size_t span_len, strbuf_t *out) {
+static void convert_math_span_to_latex(const char *span, size_t span_len, strbuf_t *out, int rec_depth) {
+    if (rec_depth > A7_MATH_MAX_DEPTH) {
+        sb_putn(out, span, span_len);
+        return;
+    }
     /* First copy span into a small local buffer for easy lookahead */
     char tmp[1024];
     if (span_len >= sizeof(tmp)) span_len = sizeof(tmp) - 1;
@@ -429,7 +435,7 @@ static void convert_math_span_to_latex(const char *span, size_t span_len, strbuf
                     else if (*p == ')') depth--;
                     if (depth > 0) p++;
                 }
-                convert_math_span_to_latex(inner, (size_t)(p - inner), out);
+                convert_math_span_to_latex(inner, (size_t)(p - inner), out, rec_depth + 1);
                 if (*p == ')') p++;
             } else {
                 const char *inner = p;
@@ -479,9 +485,9 @@ static void convert_math_span_to_latex(const char *span, size_t span_len, strbuf
                     }
                     if (den_end > den_start) {
                         sb_puts(out, "\\frac{");
-                        convert_math_span_to_latex(p + 1, (size_t)((q - 1) - (p + 1)), out);
+                        convert_math_span_to_latex(p + 1, (size_t)((q - 1) - (p + 1)), out, rec_depth + 1);
                         sb_puts(out, "}{");
-                        convert_math_span_to_latex(den_start, (size_t)(den_end - den_start), out);
+                        convert_math_span_to_latex(den_start, (size_t)(den_end - den_start), out, rec_depth + 1);
                         sb_putc(out, '}');
                         p = den_paren ? (den_end + 1) : den_end;
                         continue;
@@ -521,7 +527,7 @@ static void convert_math_span_to_latex(const char *span, size_t span_len, strbuf
                     sb_puts(out, "\\frac{");
                     sb_putn(out, num_start, (size_t)(q - num_start));
                     sb_puts(out, "}{");
-                    convert_math_span_to_latex(den_start, (size_t)(den_end - den_start), out);
+                    convert_math_span_to_latex(den_start, (size_t)(den_end - den_start), out, rec_depth + 1);
                     sb_putc(out, '}');
                     p = den_paren ? (den_end + 1) : den_end;
                     continue;
@@ -545,7 +551,7 @@ static void convert_math_span_to_latex(const char *span, size_t span_len, strbuf
                     if (depth > 0) p++;
                 }
                 sb_putc(out, '{');
-                convert_math_span_to_latex(inner, (size_t)(p - inner), out);
+                convert_math_span_to_latex(inner, (size_t)(p - inner), out, rec_depth + 1);
                 sb_putc(out, '}');
                 if (*p == ')') p++;
             } else if (*p != '\0') {
@@ -632,7 +638,7 @@ bool a7_scan_math_to_latex(const char *src, char *dst, size_t dst_sz, bool wrap_
             return true;
         }
         if (wrap_delimiters) sb_putc(&sb, '$');
-        convert_math_span_to_latex(norm, strlen(norm), &sb);
+        convert_math_span_to_latex(norm, strlen(norm), &sb, 0);
         if (wrap_delimiters) sb_putc(&sb, '$');
         return true;
     }
@@ -682,7 +688,7 @@ bool a7_scan_math_to_latex(const char *src, char *dst, size_t dst_sz, bool wrap_
 
             if (seg_math) {
                 if (wrap_delimiters) sb_putc(&sb, '$');
-                convert_math_span_to_latex(sub, slen, &sb);
+                convert_math_span_to_latex(sub, slen, &sb, 0);
                 if (wrap_delimiters) sb_putc(&sb, '$');
             } else {
                 sb_putn(&sb, t0, slen);

@@ -36,8 +36,27 @@ sync_via_ntp() {
 
 sync_via_http() {
     [ -x /usr/bin/curl ] || return 1
-    for url in "http://connect.rom.miui.com/generate_204" "http://www.baidu.com" "http://captive.apple.com"; do
-        hdr=$(/usr/bin/curl -sI --connect-timeout 4 --max-time 6 "$url" 2>/dev/null | grep -i '^Date:' | head -n 1 | sed 's/^[Dd][Aa][Tt][Ee]:[[:space:]]*//; s/\r$//')
+    ca_arg=""
+    if [ -r /etc/ssl/certs/ca-certificates.crt ]; then
+        ca_arg="--cacert /etc/ssl/certs/ca-certificates.crt"
+    fi
+    # Prefer HTTPS first; fall back to HTTP Date only if HTTPS fails (e.g. cold boot clock at 1970 breaks cert time checks).
+    for url in \
+        "https://connect.rom.miui.com/generate_204" \
+        "https://www.baidu.com" \
+        "https://captive.apple.com" \
+        "http://connect.rom.miui.com/generate_204" \
+        "http://www.baidu.com" \
+        "http://captive.apple.com"; do
+        case "$url" in
+            https://*)
+                # shellcheck disable=SC2086
+                hdr=$(/usr/bin/curl -sI $ca_arg --connect-timeout 4 --max-time 6 "$url" 2>/dev/null | grep -i '^Date:' | head -n 1 | sed 's/^[Dd][Aa][Tt][Ee]:[[:space:]]*//; s/\r$//')
+                ;;
+            *)
+                hdr=$(/usr/bin/curl -sI --connect-timeout 4 --max-time 6 "$url" 2>/dev/null | grep -i '^Date:' | head -n 1 | sed 's/^[Dd][Aa][Tt][Ee]:[[:space:]]*//; s/\r$//')
+                ;;
+        esac
         [ -n "$hdr" ] || continue
         # Parse RFC 2822: "Mon, 29 Dec 2026 04:50:12 GMT" -> "2026-12-29 04:50:12"
         parsed=$(echo "$hdr" | awk '

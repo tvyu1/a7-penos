@@ -268,10 +268,16 @@ static int run_stream_scan(const a7_ocr_config_t *cfg,
     }
 
     print_payload_json(&pl, a7_ocr_provider_name(cfg->provider));
+    bool used_npu = a7_ocr_is_npu_ready(ocr);
     a7_study_payload_free(&pl);
     a7_scan_session_destroy(sess);
     a7_ocr_deinit(ocr);
-    return ok ? 0 : 1;
+    int rc = ok ? 0 : 1;
+    if (used_npu) {
+        fflush(NULL);
+        _exit(rc);
+    }
+    return rc;
 }
 
 int main(int argc, char **argv) {
@@ -356,7 +362,12 @@ int main(int argc, char **argv) {
                cfg.model_dir,
                cfg.lib_dir,
                esc_err);
+        bool used_npu = ocr && a7_ocr_is_npu_ready(ocr);
         a7_ocr_deinit(ocr);
+        if (used_npu) {
+            fflush(NULL);
+            _exit(0);
+        }
         return 0;
     }
 
@@ -379,8 +390,14 @@ int main(int argc, char **argv) {
             }
         }
         print_result_json(&res);
+        bool used_npu = a7_ocr_is_npu_ready(ocr);
         a7_ocr_deinit(ocr);
-        return ok ? 0 : 1;
+        int rc = ok ? 0 : 1;
+        if (used_npu) {
+            fflush(NULL);
+            _exit(rc);
+        }
+        return rc;
     }
 
     if (strcmp(cmd, "--capture") == 0) {
@@ -408,8 +425,14 @@ int main(int argc, char **argv) {
             }
         }
         print_result_json(&res);
+        bool used_npu = a7_ocr_is_npu_ready(ocr);
         a7_ocr_deinit(ocr);
-        return ok ? 0 : 1;
+        int rc = ok ? 0 : 1;
+        if (used_npu) {
+            fflush(NULL);
+            _exit(rc);
+        }
+        return rc;
     }
 
     if (strcmp(cmd, "--stream") == 0) {

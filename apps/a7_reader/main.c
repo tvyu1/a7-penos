@@ -953,7 +953,10 @@ static void *scanner_capture_thread(void *arg) {
         pthread_mutex_lock(&r->scan_mu);
         r->last_w = f.width;
         r->last_h = f.height;
-        is_rec = r->scan_recording && !r->ocr_busy;
+        pthread_mutex_lock(&r->mu);
+        bool busy = r->ocr_busy;
+        pthread_mutex_unlock(&r->mu);
+        is_rec = r->scan_recording && !busy;
         if (is_rec && r->scan_frames < READER_SCAN_MAX_FRM) {
             (void)a7_scan_session_push_y8(r->scan_sess, f.data, f.stride);
             r->scan_frames++;
@@ -1047,7 +1050,10 @@ static void *scan_finish_worker(void *arg) {
 }
 
 static void start_pen_scan(reader_ctx_t *r) {
-    if (r->scan_recording || r->ocr_busy) return;
+    pthread_mutex_lock(&r->mu);
+    bool busy = r->ocr_busy;
+    pthread_mutex_unlock(&r->mu);
+    if (r->scan_recording || busy) return;
     (void)a7_scanner_set_led(255);
 
     if (!ensure_ocr_and_scanner(r)) {
@@ -1685,6 +1691,17 @@ int main(int argc, char **argv) {
     }
 
     stop_scanner(&g_reader);
+    pthread_mutex_lock(&g_reader.mu);
+    bool ocr_still_busy = g_reader.ocr_busy;
+    pthread_mutex_unlock(&g_reader.mu);
+    a7_app_deinit(g_reader.app);
+
+    if (ocr_still_busy) {
+        /* Detached OCR worker still active; avoid UAF / destroying locked mutex */
+        fflush(NULL);
+        _exit(rc);
+    }
+
     if (g_reader.scan_sess) {
         a7_scan_session_destroy(g_reader.scan_sess);
         g_reader.scan_sess = NULL;
@@ -1695,7 +1712,6 @@ int main(int argc, char **argv) {
     }
     a7_dict_unload_custom();
     free(g_reader.page_offsets);
-    a7_app_deinit(g_reader.app);
     pthread_mutex_destroy(&g_reader.scan_mu);
     pthread_mutex_destroy(&g_reader.mu);
 

@@ -1320,6 +1320,14 @@ int main(int argc, char **argv) {
     /* Ensure backlight is never left dimmed on exit */
     wake_if_dimmed(&g_clk);
     a7_app_deinit(g_clk.app);
+    pthread_mutex_lock(&g_clk.mu);
+    bool workers_busy = g_clk.sync_busy || g_clk.chime_busy;
+    pthread_mutex_unlock(&g_clk.mu);
+    if (workers_busy) {
+        /* Detached timesync/chime worker still running; skip destroying active mutex */
+        fflush(NULL);
+        _exit(rc);
+    }
     pthread_mutex_destroy(&g_clk.mu);
     return rc;
 }

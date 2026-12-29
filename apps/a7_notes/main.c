@@ -170,12 +170,26 @@ static const a7_note_t *selected_note(const notes_ctx_t *c) {
     return &c->notes[c->sel_idx];
 }
 
+static bool is_ocr_busy(notes_ctx_t *c) {
+    pthread_mutex_lock(&c->mu);
+    bool b = c->ocr_busy;
+    pthread_mutex_unlock(&c->mu);
+    return b;
+}
+
+static bool is_asr_busy(notes_ctx_t *c) {
+    pthread_mutex_lock(&c->mu);
+    bool b = c->asr_busy;
+    pthread_mutex_unlock(&c->mu);
+    return b;
+}
+
 static void update_status_badge(notes_ctx_t *c) {
-    if (c->ocr_busy) {
+    if (is_ocr_busy(c)) {
         a7_app_set_status(c->app, "识别中", UI_COL_BLUE);
     } else if (c->scan_recording) {
         a7_app_set_status(c->app, "扫录中", UI_COL_GREEN);
-    } else if (c->asr_busy) {
+    } else if (is_asr_busy(c)) {
         a7_app_set_status(c->app, "转写中", UI_COL_BLUE);
     } else if (c->voice_recording) {
         a7_app_set_status(c->app, "录音中", UI_COL_RED);
@@ -210,7 +224,7 @@ static void sync_voice_btn(notes_ctx_t *c) {
     if (c->voice_recording) {
         lv_obj_set_style_bg_color(c->btn_voice, UI_COLOR(UI_COL_RED), 0);
         lv_label_set_text(c->lbl_voice, "停止录");
-    } else if (c->asr_busy) {
+    } else if (is_asr_busy(c)) {
         lv_obj_set_style_bg_color(c->btn_voice, UI_COLOR(UI_COL_INDIGO), 0);
         lv_label_set_text(c->lbl_voice, "转写中");
     } else {
@@ -293,32 +307,42 @@ static bool load_image_file_to_rgb565(const char *path,
     bool ok = false;
 
     if (got >= 8u && memcmp(raw, k_png_sig, 8u) == 0) {
-        lv_draw_buf_t *dbuf = NULL;
-        unsigned pw = 0, ph = 0;
-        unsigned err = lodepng_decode32((unsigned char **)&dbuf, &pw, &ph, raw, got);
-        if (err == 0 && dbuf && pw > 0 && ph > 0 && pw <= 4800u && ph <= 4096u) {
-            size_t npx = (size_t)pw * (size_t)ph;
-            uint8_t *gray = (uint8_t *)malloc(npx);
-            if (gray) {
-                uint32_t stride = dbuf->header.stride ? dbuf->header.stride : (pw * 4u);
-                for (unsigned y = 0; y < ph; y++) {
-                    const uint8_t *row = dbuf->data + (size_t)y * stride;
-                    uint8_t *grow = gray + (size_t)y * pw;
-                    for (unsigned x = 0; x < pw; x++) {
-                        uint32_t r = row[x * 4u + 0u];
-                        uint32_t g = row[x * 4u + 1u];
-                        uint32_t b = row[x * 4u + 2u];
-                        grow[x] = (uint8_t)((77u * r + 150u * g + 29u * b) >> 8);
+        /* Guard 90 MiB RAM: validate PNG IHDR dimensions before full RGBA decode */
+        if (got >= 24u && memcmp(raw + 12u, "IHDR", 4u) == 0) {
+            uint32_t ihdr_w = ((uint32_t)raw[16] << 24) | ((uint32_t)raw[17] << 16) |
+                              ((uint32_t)raw[18] << 8)  | (uint32_t)raw[19];
+            uint32_t ihdr_h = ((uint32_t)raw[20] << 24) | ((uint32_t)raw[21] << 16) |
+                              ((uint32_t)raw[22] << 8)  | (uint32_t)raw[23];
+            if (ihdr_w > 0u && ihdr_h > 0u && ihdr_w <= 4800u && ihdr_h <= 4096u &&
+                (uint64_t)ihdr_w * (uint64_t)ihdr_h <= 4000000ULL) {
+                lv_draw_buf_t *dbuf = NULL;
+                unsigned pw = 0, ph = 0;
+                unsigned err = lodepng_decode32((unsigned char **)&dbuf, &pw, &ph, raw, got);
+                if (err == 0 && dbuf && pw > 0 && ph > 0 && pw <= 4800u && ph <= 4096u) {
+                    size_t npx = (size_t)pw * (size_t)ph;
+                    uint8_t *gray = (uint8_t *)malloc(npx);
+                    if (gray) {
+                        uint32_t stride = dbuf->header.stride ? dbuf->header.stride : (pw * 4u);
+                        for (unsigned y = 0; y < ph; y++) {
+                            const uint8_t *row = dbuf->data + (size_t)y * stride;
+                            uint8_t *grow = gray + (size_t)y * pw;
+                            for (unsigned x = 0; x < pw; x++) {
+                                uint32_t r = row[x * 4u + 0u];
+                                uint32_t g = row[x * 4u + 1u];
+                                uint32_t b = row[x * 4u + 2u];
+                                grow[x] = (uint8_t)((77u * r + 150u * g + 29u * b) >> 8);
+                            }
+                        }
+                        a7_scan_gray_to_rgb565_fit(gray, pw, ph, dst, dst_w, dst_h, 0x10A2u);
+                        free(gray);
+                        if (out_w) *out_w = pw;
+                        if (out_h) *out_h = ph;
+                        ok = true;
                     }
                 }
-                a7_scan_gray_to_rgb565_fit(gray, pw, ph, dst, dst_w, dst_h, 0x10A2u);
-                free(gray);
-                if (out_w) *out_w = pw;
-                if (out_h) *out_h = ph;
-                ok = true;
+                if (dbuf) lv_draw_buf_destroy(dbuf);
             }
         }
-        if (dbuf) lv_draw_buf_destroy(dbuf);
     } else {
         uint8_t *gray = NULL;
         uint32_t gw = 0, gh = 0;
@@ -599,7 +623,10 @@ static void *scanner_capture_thread(void *arg) {
         pthread_mutex_lock(&c->scan_mu);
         c->last_w = f.width;
         c->last_h = f.height;
-        is_rec = c->scan_recording && !c->ocr_busy;
+        pthread_mutex_lock(&c->mu);
+        bool busy = c->ocr_busy;
+        pthread_mutex_unlock(&c->mu);
+        is_rec = c->scan_recording && !busy;
         if (is_rec && c->scan_frames < NOTES_MAX_SCAN_FRM) {
             (void)a7_scan_session_push_y8(c->scan_sess, f.data, f.stride);
             c->scan_frames++;
@@ -679,7 +706,7 @@ static void *scan_finish_worker(void *arg) {
 }
 
 static void start_pen_scan(notes_ctx_t *c) {
-    if (c->scan_recording || c->ocr_busy) return;
+    if (c->scan_recording || is_ocr_busy(c)) return;
     (void)a7_scanner_set_led(255);
 
     if (!ensure_ocr_and_scanner(c)) {
@@ -751,7 +778,7 @@ static void *asr_worker(void *arg) {
 }
 
 static void start_voice_dictation(notes_ctx_t *c) {
-    if (c->voice_recording || c->asr_busy) return;
+    if (c->voice_recording || is_asr_busy(c)) return;
     c->rec = a7_audio_rec_start(NOTES_WAV_PATH, 16000);
     if (!c->rec) {
         a7_app_toast(c->app, "麦克风打开失败", 1500);
@@ -859,7 +886,7 @@ static void on_img_modal_close(lv_event_t *e) {
 static void on_voice_btn_clicked(lv_event_t *e) {
     (void)e;
     notes_ctx_t *c = &g_notes;
-    if (c->asr_busy) return;
+    if (is_asr_busy(c)) return;
     if (c->voice_recording) {
         stop_voice_dictation(c);
     } else {
@@ -1443,6 +1470,15 @@ int main(int argc, char **argv) {
         g_notes.rec = NULL;
     }
     stop_scanner(&g_notes);
+    bool workers_busy = is_ocr_busy(&g_notes) || is_asr_busy(&g_notes);
+    a7_app_deinit(g_notes.app);
+
+    if (workers_busy) {
+        /* Detached OCR/ASR worker still active; avoid UAF / destroying locked mutex */
+        fflush(NULL);
+        _exit(rc);
+    }
+
     a7_study_payload_free(&g_notes.pending_payload);
     if (g_notes.scan_sess) {
         a7_scan_session_destroy(g_notes.scan_sess);
@@ -1453,7 +1489,6 @@ int main(int argc, char **argv) {
         g_notes.ocr = NULL;
     }
     free(g_notes.modal_buf);
-    a7_app_deinit(g_notes.app);
     pthread_mutex_destroy(&g_notes.scan_mu);
     pthread_mutex_destroy(&g_notes.mu);
 
