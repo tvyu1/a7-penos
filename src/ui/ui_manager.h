@@ -12,6 +12,7 @@
 
 typedef enum {
     UI_PAGE_HOME = 0,
+    UI_PAGE_SETTINGS,
     UI_PAGE_SYSMON,
     UI_PAGE_WIFI,
     UI_PAGE_FILES,
@@ -79,6 +80,10 @@ void ui_manager_toast(const char *text, uint32_t duration_ms);
 lv_obj_t *ui_home_create(lv_obj_t *parent, a7_ui_ctx_t *ctx);
 void      ui_home_update(const a7_hw_state_t *hw, const a7_wifi_snapshot_t *wifi);
 size_t    ui_home_reload_apps(void);
+
+lv_obj_t *ui_settings_create(lv_obj_t *parent, a7_ui_ctx_t *ctx);
+void      ui_settings_on_show(void);
+void      ui_settings_update(const a7_hw_state_t *hw, const a7_wifi_snapshot_t *wifi);
 
 lv_obj_t *ui_sysmon_create(lv_obj_t *parent, a7_ui_ctx_t *ctx);
 void      ui_sysmon_update(const a7_hw_state_t *hw, const a7_wifi_snapshot_t *wifi);

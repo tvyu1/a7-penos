@@ -46,6 +46,9 @@ static void update_page_active(const a7_hw_state_t *hw,
     case UI_PAGE_HOME:
         ui_home_update(hw, wifi);
         break;
+    case UI_PAGE_SETTINGS:
+        ui_settings_update(hw, wifi);
+        break;
     case UI_PAGE_SYSMON:
         ui_sysmon_update(hw, wifi);
         break;
@@ -406,6 +409,7 @@ void ui_manager_init(a7_ui_ctx_t *ctx,
     lv_obj_set_style_bg_opa(s_content, LV_OPA_COVER, 0);
 
     s_pages[UI_PAGE_HOME] = ui_home_create(s_content, ctx);
+    s_pages[UI_PAGE_SETTINGS] = ui_settings_create(s_content, ctx);
     s_pages[UI_PAGE_SYSMON] = ui_sysmon_create(s_content, ctx);
     s_pages[UI_PAGE_WIFI] = ui_wifi_create(s_content, ctx);
     s_pages[UI_PAGE_FILES] = ui_files_create(s_content, ctx);
@@ -475,20 +479,22 @@ a7_ui_ctx_t *ui_manager_ctx(void) {
 
 const char *ui_manager_page_name(ui_page_id_t page) {
     switch (page) {
-    case UI_PAGE_HOME:   return "home";
-    case UI_PAGE_SYSMON: return "sysmon";
-    case UI_PAGE_WIFI:   return "wifi";
-    case UI_PAGE_FILES:  return "files";
-    case UI_PAGE_LAB:    return "lab";
-    case UI_PAGE_SYSTEM: return "system";
-    default:             return "unknown";
+    case UI_PAGE_HOME:     return "home";
+    case UI_PAGE_SETTINGS: return "settings";
+    case UI_PAGE_SYSMON:   return "sysmon";
+    case UI_PAGE_WIFI:     return "wifi";
+    case UI_PAGE_FILES:    return "files";
+    case UI_PAGE_LAB:      return "lab";
+    case UI_PAGE_SYSTEM:   return "system";
+    default:               return "unknown";
     }
 }
 
 bool ui_manager_show_page_by_name(const char *name) {
     if (!name) return false;
-    if (strcmp(name, "home") == 0)   { ui_manager_show_page(UI_PAGE_HOME);   return true; }
-    if (strcmp(name, "sysmon") == 0) { ui_manager_show_page(UI_PAGE_SYSMON); return true; }
+    if (strcmp(name, "home") == 0)     { ui_manager_show_page(UI_PAGE_HOME);     return true; }
+    if (strcmp(name, "settings") == 0) { ui_manager_show_page(UI_PAGE_SETTINGS); return true; }
+    if (strcmp(name, "sysmon") == 0)   { ui_manager_show_page(UI_PAGE_SYSMON);   return true; }
     if (strcmp(name, "wifi") == 0)   { ui_manager_show_page(UI_PAGE_WIFI);   return true; }
     if (strcmp(name, "files") == 0)  { ui_manager_show_page(UI_PAGE_FILES);  return true; }
     if (strcmp(name, "lab") == 0 || strcmp(name, "scanner") == 0) {
@@ -546,7 +552,9 @@ void ui_manager_show_page(ui_page_id_t page) {
         hal_input_set_back_enabled(s_ctx->input, page != UI_PAGE_HOME);
     }
 
-    if (page == UI_PAGE_WIFI) {
+    if (page == UI_PAGE_SETTINGS) {
+        ui_settings_on_show();
+    } else if (page == UI_PAGE_WIFI) {
         ui_wifi_on_show();
     } else if (page == UI_PAGE_FILES) {
         ui_files_on_show();

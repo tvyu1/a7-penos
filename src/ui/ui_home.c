@@ -19,7 +19,12 @@ static size_t s_ext_app_count = 0;
 static const char *resolve_app_icon(const char *icon) {
     if (!icon || icon[0] == '\0') return LV_SYMBOL_PLAY;
     if (strcmp(icon, "scan") == 0) return LV_SYMBOL_IMAGE;
-    if (strcmp(icon, "mic") == 0 || strcmp(icon, "voice") == 0) return LV_SYMBOL_AUDIO;
+    if (strcmp(icon, "ai") == 0 || strcmp(icon, "study") == 0) return LV_SYMBOL_CHARGE;
+    if (strcmp(icon, "note") == 0 || strcmp(icon, "book") == 0) return LV_SYMBOL_EDIT;
+    if (strcmp(icon, "calc") == 0) return LV_SYMBOL_LIST;
+    if (strcmp(icon, "clock") == 0) return LV_SYMBOL_BELL;
+    if (strcmp(icon, "music") == 0 || strcmp(icon, "mic") == 0 || strcmp(icon, "voice") == 0) return LV_SYMBOL_AUDIO;
+    if (strcmp(icon, "video") == 0) return LV_SYMBOL_VIDEO;
     if (strcmp(icon, "file") == 0) return LV_SYMBOL_DIRECTORY;
     if (strcmp(icon, "lab") == 0 || strcmp(icon, "gear") == 0) return LV_SYMBOL_SETTINGS;
     if (strcmp(icon, "star") == 0) return LV_SYMBOL_OK;
@@ -124,6 +129,12 @@ lv_obj_t *ui_home_create(lv_obj_t *parent, a7_ui_ctx_t *ctx) {
     lv_obj_set_flex_flow(page, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(page, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER,
                           LV_FLEX_ALIGN_CENTER);
+
+    /* 0. System Settings Center */
+    lv_obj_t *c_settings = create_home_card(page, UI_COL_BLUE, LV_SYMBOL_SETTINGS,
+                                            "系统设置", "显示 · AI · 应用", NULL);
+    lv_obj_add_event_cb(c_settings, on_builtin_card_clicked, LV_EVENT_CLICKED,
+                        (void *)(uintptr_t)UI_PAGE_SETTINGS);
 
     /* 1. System Monitor */
     lv_obj_t *c_sysmon = create_home_card(page, UI_COL_BLUE, LV_SYMBOL_EYE_OPEN,

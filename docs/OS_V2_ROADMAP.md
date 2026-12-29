@@ -13,16 +13,16 @@
 - [x] `rootfs-overlay/usr/bin/a7-pkg`（`.a7pkg` 应用包管理：list/install/remove/pack，路径穿越防护与系统应用保护）
 - [x] `src/scan_stitch.c`：`a7_scan_save_png_y8()` 接入 `libz.so.1` Sub-Filter + Deflate 压缩（自动降级存储块）
 - [x] `tools/a7_ctl.c`：新增 `storage`、`time-sync`、`page settings`
-- [ ] `src/main.c`：补齐 `sys.storage`、`sys.timesync`、`sys.version` IPC 命令；`Makefile` 更新 `test` 链接 `-ldl` 与新模块
+- [x] `src/main.c`：补齐 `sys.storage`、`sys.timesync`、`sys.version` IPC 命令；`Makefile` 更新 `test` 链接 `-ldl` 与新模块
 
 ### Phase 2：系统设置中心（`ui_settings.c`）与桌面壳升级（`a7-shell`）
-- [ ] `src/ui/ui_settings.c`：MIUIX 风格 `640×172` 分类设置中心
-  - [ ] 显示与省电（息屏超时 30s/60s/180s/永不、动画开关、亮度预设、全局性能悬浮窗开关）
-  - [ ] 扫描与 AI（多行/十行/数学格式切换、ASR 引擎切换、读取 `/userdata/a7os/ai.conf` 脱敏展示）
-  - [ ] 应用管理（展示内置+第三方 App、刷新、安全卸载 `/userdisk/a7os/apps/*` 第三方 App）
-  - [ ] 时间与存储（一键联网校时、`/userdata` & `/userdisk` 容量条、一键清理缓存）
-  - [ ] 关于本机（A7-PenOS v2.0.0、内核、槽位、SN、硬件能力）
-- [ ] `src/ui/ui_home.c` & `src/ui/ui_manager.{h,c}`：接入 `UI_PAGE_SETTINGS`、扩展 App 图标映射（`ai`/`book`/`calc`/`clock`/`note`/`music`/`video`）、优化卡片排序
+- [x] `src/ui/ui_settings.c`：MIUIX 风格 `640×172` 分类设置中心
+  - [x] 显示与省电（息屏超时 30s/60s/180s/永不、动画开关、亮度预设、全局性能悬浮窗开关）
+  - [x] 扫描与 AI（多行/十行/数学格式切换、ASR 引擎切换、读取 `/userdata/a7os/ai.conf` 脱敏展示）
+  - [x] 应用管理（展示内置+第三方 App、刷新、安全卸载 `/userdisk/a7os/apps/*` 第三方 App）
+  - [x] 时间与存储（一键联网校时、`/userdata` & `/userdisk` 容量条、一键清理缓存）
+  - [x] 关于本机（A7-PenOS v2.0.0、内核、槽位、SN、硬件能力）
+- [x] `src/ui/ui_home.c` & `src/ui/ui_manager.{h,c}`：接入 `UI_PAGE_SETTINGS`、扩展 App 图标映射（`ai`/`book`/`calc`/`clock`/`note`/`music`/`video`）、优化卡片排序
 
 ### Phase 3：纯 C 核心算法库（宿主机 100% 单元测试）
 - [ ] `include/a7os/calc_eval.h` + `src/calc_eval.c`：科学表达式求值引擎（四则/幂/括号/隐式乘法/三角函数/对数/角度弧度制/OCR 公式清洗）
