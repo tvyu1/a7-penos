@@ -705,61 +705,71 @@ static void *ai_stream_worker(void *arg) {
     ai_job_t *job = (ai_job_t *)arg;
     study_ctx_t *s = job->s;
 
-    a7_ai_result_t res;
-    memset(&res, 0, sizeof(res));
+    a7_ai_result_t *res = (a7_ai_result_t *)calloc(1, sizeof(*res));
     bool ok = false;
 
-    if (job->kind == AI_TASK_FOLLOWUP && s->ai_chat) {
-        ok = a7_ai_chat_send(s->ai_chat, job->prompt, NULL, on_ai_sse_delta, s, &res);
-    } else {
-        if (s->ai_chat) a7_ai_chat_clear(s->ai_chat);
-        if (job->use_bundle && job->bundle_path[0]) {
-            ok = a7_ai_ask_study_bundle(&s->ai_cfg, job->bundle_path,
-                                        job->prompt[0] ? job->prompt : NULL,
-                                        true, on_ai_sse_delta, s, &res);
-            /* Seed follow-up session with context */
-            if (ok && s->ai_chat && res.content) {
-                char sys_ctx[512];
-                snprintf(sys_ctx, sizeof(sys_ctx),
-                         "你是严谨耐心的学科辅导老师，请针对刚才讲解的题目继续简明回答学生追问。原题：%.240s",
-                         s->current_text);
-                a7_ai_chat_set_system(s->ai_chat, sys_ctx);
-            }
-        } else if (s->ai_chat) {
-            const char *img = (job->kind == AI_TASK_SOLVE && job->image_path[0])
-                                  ? job->image_path : NULL;
-            ok = a7_ai_chat_send(s->ai_chat, job->prompt, img, on_ai_sse_delta, s, &res);
+    if (res) {
+        if (job->kind == AI_TASK_FOLLOWUP && s->ai_chat) {
+            ok = a7_ai_chat_send(s->ai_chat, job->prompt, NULL, on_ai_sse_delta, s, res);
         } else {
-            ok = a7_ai_ask(&s->ai_cfg, s->ai_cfg.system_prompt, job->prompt,
-                           job->image_path[0] ? job->image_path : NULL,
-                           on_ai_sse_delta, s, &res);
+            if (s->ai_chat) a7_ai_chat_clear(s->ai_chat);
+            if (job->use_bundle && job->bundle_path[0]) {
+                ok = a7_ai_ask_study_bundle(&s->ai_cfg, job->bundle_path,
+                                            job->prompt[0] ? job->prompt : NULL,
+                                            true, on_ai_sse_delta, s, res);
+                /* Seed follow-up session with context */
+                if (ok && s->ai_chat && res->content) {
+                    char sys_ctx[512];
+                    snprintf(sys_ctx, sizeof(sys_ctx),
+                             "你是严谨耐心的学科辅导老师，请针对刚才讲解的题目继续简明回答学生追问。原题：%.240s",
+                             s->current_text);
+                    a7_ai_chat_set_system(s->ai_chat, sys_ctx);
+                }
+            } else if (s->ai_chat) {
+                const char *img = (job->kind == AI_TASK_SOLVE && job->image_path[0])
+                                      ? job->image_path : NULL;
+                ok = a7_ai_chat_send(s->ai_chat, job->prompt, img, on_ai_sse_delta, s, res);
+            } else {
+                ok = a7_ai_ask(&s->ai_cfg, s->ai_cfg.system_prompt, job->prompt,
+                               job->image_path[0] ? job->image_path : NULL,
+                               on_ai_sse_delta, s, res);
+            }
         }
     }
 
     pthread_mutex_lock(&s->mu);
-    if (res.content && res.content[0] && s->ai_stream_len == 0) {
-        append_buf(s->ai_stream_buf, STUDY_STREAM_CAP, &s->ai_stream_len, res.content);
+    if (res) {
+        if (res->content && res->content[0] && s->ai_stream_len == 0) {
+            append_buf(s->ai_stream_buf, STUDY_STREAM_CAP, &s->ai_stream_len, res->content);
+        }
+        if (res->reasoning_content && res->reasoning_content[0] && s->ai_reason_len == 0) {
+            append_buf(s->ai_reason_buf, STUDY_STREAM_CAP, &s->ai_reason_len, res->reasoning_content);
+        }
+        if (s->ai_stream_len > 0) {
+            copy_str(s->last_ai_answer, sizeof(s->last_ai_answer), s->ai_stream_buf);
+        }
+        s->ai_ok = ok;
+        s->ai_cancelled = res->cancelled || s->ai_cancel_req;
+        s->ai_elapsed_ms = res->elapsed_ms;
+        s->ai_first_ms = res->first_token_ms;
+        s->ai_total_tokens = res->total_tokens;
+        copy_str(s->ai_model_used, sizeof(s->ai_model_used),
+                 res->model_used[0] ? res->model_used : s->ai_cfg.model);
+        copy_str(s->ai_err, sizeof(s->ai_err), res->error);
+    } else {
+        s->ai_ok = false;
+        s->ai_cancelled = s->ai_cancel_req;
+        copy_str(s->ai_err, sizeof(s->ai_err), "内存不足");
     }
-    if (res.reasoning_content && res.reasoning_content[0] && s->ai_reason_len == 0) {
-        append_buf(s->ai_reason_buf, STUDY_STREAM_CAP, &s->ai_reason_len, res.reasoning_content);
-    }
-    if (s->ai_stream_len > 0) {
-        copy_str(s->last_ai_answer, sizeof(s->last_ai_answer), s->ai_stream_buf);
-    }
-    s->ai_ok = ok;
-    s->ai_cancelled = res.cancelled || s->ai_cancel_req;
-    s->ai_elapsed_ms = res.elapsed_ms;
-    s->ai_first_ms = res.first_token_ms;
-    s->ai_total_tokens = res.total_tokens;
-    copy_str(s->ai_model_used, sizeof(s->ai_model_used),
-             res.model_used[0] ? res.model_used : s->ai_cfg.model);
-    copy_str(s->ai_err, sizeof(s->ai_err), res.error);
     s->ai_done = true;
     s->ai_dirty = true;
     s->ai_busy = false;
     pthread_mutex_unlock(&s->mu);
 
-    a7_ai_result_free(&res);
+    if (res) {
+        a7_ai_result_free(res);
+        free(res);
+    }
     free(job);
     return NULL;
 }

@@ -78,13 +78,15 @@ a7_ai_scene_t a7_ai_scene_from_key(const char *key);
 const char   *a7_ai_scene_prompt(a7_ai_scene_t scene);
 
 typedef struct {
-    a7_ai_role_t role;
-    char        *content;        /* Heap-allocated UTF-8 text (<= 64 KiB) */
-    char        *reasoning;      /* Heap-allocated reasoning/think trace (may be NULL) */
-    char         image_path[256];
-    uint64_t     timestamp_ms;
-    uint32_t     think_ms;
-    int          tokens;
+    a7_ai_role_t    role;
+    char           *content;        /* Heap-allocated UTF-8 text (<= 64 KiB) */
+    char           *reasoning;      /* Heap-allocated reasoning/think trace (may be NULL) */
+    char            image_path[256];
+    uint64_t        timestamp_ms;
+    uint32_t        think_ms;
+    int             tokens;
+    a7_ai_source_t *sources;        /* Optional heap-allocated web search sources */
+    size_t          source_count;
 } a7_ai_chat_msg_t;
 
 typedef struct {
@@ -130,6 +132,15 @@ bool   a7_ai_session_append_msg(a7_ai_session_t *sess,
                                 const char *image_path,
                                 uint32_t think_ms,
                                 int tokens);
+
+/* Attach web search reference sources to a message in `sess`. */
+bool   a7_ai_session_set_msg_sources(a7_ai_session_t *sess,
+                                     size_t idx,
+                                     const a7_ai_source_t *sources,
+                                     size_t count);
+
+/* Remove the last message in `sess` (returns false if empty). */
+bool   a7_ai_session_pop_last(a7_ai_session_t *sess);
 
 /* Remove all messages in `sess` while keeping id/scene. */
 void   a7_ai_session_clear(a7_ai_session_t *sess);

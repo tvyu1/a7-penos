@@ -1160,7 +1160,19 @@ bool a7_ai_list_models(const a7_ai_config_t *cfg, a7_ai_model_list_t *out) {
     return true;
 }
 
-/* ---------------- POST /audio/speech (TTS) ---------------- */
+/* ---------------- POST /audio/speech or DeepSeek /v1/tools/tts (TTS) ---------------- */
+
+static const char *normalize_deepseek_tts_voice(const char *raw) {
+    if (!raw || raw[0] == '\0') return "stella";
+    if ((raw[0] == 't' || raw[0] == 'T') &&
+        (raw[1] == 'i' || raw[1] == 'I') &&
+        (raw[2] == 'd' || raw[2] == 'D') &&
+        (raw[3] == 'e' || raw[3] == 'E') &&
+        raw[4] == '\0') {
+        return "tide";
+    }
+    return "stella";
+}
 
 bool a7_ai_tts_to_file(const a7_ai_config_t *cfg,
                        const char *text,
@@ -1175,64 +1187,125 @@ bool a7_ai_tts_to_file(const a7_ai_config_t *cfg,
         return false;
     }
 
-    a7_ai_config_t local_cfg;
-    if (cfg) local_cfg = *cfg;
-    else (void)a7_ai_config_load(A7OS_AI_CONF_PATH, &local_cfg);
+    a7_ai_config_t *local_cfg = (a7_ai_config_t *)malloc(sizeof(*local_cfg));
+    if (!local_cfg) {
+        if (out_err) snprintf(out_err, err_sz, "内存不足");
+        return false;
+    }
+    if (cfg) *local_cfg = *cfg;
+    else (void)a7_ai_config_load(A7OS_AI_CONF_PATH, local_cfg);
 
-    if (!a7_ai_config_is_ready(&local_cfg)) {
+    if (!a7_ai_config_is_ready(local_cfg)) {
+        free(local_cfg);
         if (out_err) snprintf(out_err, err_sz, "AI 未配置");
         return false;
     }
+    if (access("/usr/bin/curl", X_OK) != 0) {
+        free(local_cfg);
+        if (out_err) snprintf(out_err, err_sz, "系统缺少 /usr/bin/curl");
+        return false;
+    }
 
+    bool is_deepseek = a7_ai_is_deepseek_url(local_cfg->base_url);
     char url[320];
-    if (!a7_ai_build_endpoint_url(local_cfg.base_url, "audio/speech", url, sizeof(url))) {
+    bool url_ok = is_deepseek
+                      ? a7_ai_build_origin_url(local_cfg->base_url, "/v1/tools/tts", url, sizeof(url))
+                      : a7_ai_build_endpoint_url(local_cfg->base_url, "audio/speech", url, sizeof(url));
+    if (!url_ok) {
+        free(local_cfg);
         if (out_err) snprintf(out_err, err_sz, "无效的 base_url");
         return false;
     }
 
-    const char *model = local_cfg.tts_model[0] ? local_cfg.tts_model : "tts-1";
-    const char *voice = (voice_override && voice_override[0]) ? voice_override
-                        : (local_cfg.tts_voice[0] ? local_cfg.tts_voice : "alloy");
-    const char *fmt = (response_format && response_format[0]) ? response_format : "wav";
-
-    /* Build JSON body safely with strict bounds clamping & escaping */
-    char esc_m[160], esc_v[160], esc_f[64];
-    a7_json_escape(model, esc_m, sizeof(esc_m));
-    a7_json_escape(voice, esc_v, sizeof(esc_v));
-    a7_json_escape(fmt, esc_f, sizeof(esc_f));
     size_t tlen = strlen(text);
-    size_t bcap = tlen * 6u + sizeof(esc_m) + sizeof(esc_v) + sizeof(esc_f) + 128u;
+    size_t bcap = tlen * 6u + 512u;
     char *body = (char *)malloc(bcap);
-    if (!body) return false;
-    int hdr_n = snprintf(body, bcap, "{\"model\":\"%s\",\"voice\":\"%s\",\"response_format\":\"%s\",\"input\":\"",
-                         esc_m, esc_v, esc_f);
-    if (hdr_n < 0 || (size_t)hdr_n + 8u >= bcap) {
-        free(body);
+    if (!body) {
+        free(local_cfg);
+        if (out_err) snprintf(out_err, err_sz, "内存不足");
         return false;
     }
-    size_t pos = (size_t)hdr_n;
-    for (const unsigned char *p = (const unsigned char *)text; *p && pos + 8u < bcap; p++) {
-        if (*p == '"' || *p == '\\') { body[pos++] = '\\'; body[pos++] = (char)*p; }
-        else if (*p == '\n') { body[pos++] = '\\'; body[pos++] = 'n'; }
-        else if (*p == '\r') { body[pos++] = '\\'; body[pos++] = 'r'; }
-        else if (*p == '\t') { body[pos++] = '\\'; body[pos++] = 't'; }
-        else if (*p >= 0x20u && *p != 0x7Fu) { body[pos++] = (char)*p; }
-    }
-    if (pos + 3u <= bcap) {
-        body[pos++] = '"';
-        body[pos++] = '}';
-        body[pos] = '\0';
+
+    size_t pos = 0;
+    if (is_deepseek) {
+        const char *cand = (voice_override && voice_override[0]) ? voice_override : local_cfg->tts_voice;
+        const char *ds_voice = normalize_deepseek_tts_voice(cand);
+        int hdr_n = snprintf(body, bcap, "{\"text\":\"");
+        if (hdr_n < 0 || (size_t)hdr_n + 128u >= bcap) {
+            free(body);
+            free(local_cfg);
+            return false;
+        }
+        pos = (size_t)hdr_n;
+        for (const unsigned char *p = (const unsigned char *)text; *p && pos + 128u < bcap; p++) {
+            unsigned char c = *p;
+            if (c == '"' || c == '\\') { body[pos++] = '\\'; body[pos++] = (char)c; }
+            else if (c == '\b') { body[pos++] = '\\'; body[pos++] = 'b'; }
+            else if (c == '\f') { body[pos++] = '\\'; body[pos++] = 'f'; }
+            else if (c == '\n') { body[pos++] = '\\'; body[pos++] = 'n'; }
+            else if (c == '\r') { body[pos++] = '\\'; body[pos++] = 'r'; }
+            else if (c == '\t') { body[pos++] = '\\'; body[pos++] = 't'; }
+            else if (c < 0x20u) {
+                int en = snprintf(body + pos, bcap - pos, "\\u%04x", (unsigned)c);
+                if (en > 0) pos += (size_t)en;
+            } else if (c != 0x7Fu) {
+                body[pos++] = (char)c;
+            }
+        }
+        int tail_n = snprintf(body + pos, bcap - pos,
+                              "\",\"voice_id\":\"%s\",\"format\":\"wav\",\"filter_markdown\":true}",
+                              ds_voice);
+        if (tail_n < 0 || pos + (size_t)tail_n >= bcap) {
+            free(body);
+            free(local_cfg);
+            return false;
+        }
+        pos += (size_t)tail_n;
+    } else {
+        const char *model = local_cfg->tts_model[0] ? local_cfg->tts_model : "tts-1";
+        const char *voice = (voice_override && voice_override[0]) ? voice_override
+                            : (local_cfg->tts_voice[0] ? local_cfg->tts_voice : "alloy");
+        const char *fmt = (response_format && response_format[0]) ? response_format : "wav";
+
+        char esc_m[160], esc_v[160], esc_f[64];
+        a7_json_escape(model, esc_m, sizeof(esc_m));
+        a7_json_escape(voice, esc_v, sizeof(esc_v));
+        a7_json_escape(fmt, esc_f, sizeof(esc_f));
+
+        int hdr_n = snprintf(body, bcap, "{\"model\":\"%s\",\"voice\":\"%s\",\"response_format\":\"%s\",\"input\":\"",
+                             esc_m, esc_v, esc_f);
+        if (hdr_n < 0 || (size_t)hdr_n + 8u >= bcap) {
+            free(body);
+            free(local_cfg);
+            return false;
+        }
+        pos = (size_t)hdr_n;
+        for (const unsigned char *p = (const unsigned char *)text; *p && pos + 8u < bcap; p++) {
+            if (*p == '"' || *p == '\\') { body[pos++] = '\\'; body[pos++] = (char)*p; }
+            else if (*p == '\n') { body[pos++] = '\\'; body[pos++] = 'n'; }
+            else if (*p == '\r') { body[pos++] = '\\'; body[pos++] = 'r'; }
+            else if (*p == '\t') { body[pos++] = '\\'; body[pos++] = 't'; }
+            else if (*p >= 0x20u && *p != 0x7Fu) { body[pos++] = (char)*p; }
+        }
+        if (pos + 3u <= bcap) {
+            body[pos++] = '"';
+            body[pos++] = '}';
+            body[pos] = '\0';
+        }
     }
 
     char req_path[96] = {0}, cfg_path[96] = {0};
-    if (!write_temp_body(req_path, sizeof(req_path), body, (size_t)pos)) {
+    if (!write_temp_body(req_path, sizeof(req_path), body, pos)) {
         free(body);
+        free(local_cfg);
         return false;
     }
     free(body);
 
-    if (!write_curl_cfg_file(cfg_path, sizeof(cfg_path), &local_cfg, url, "POST",
-                             req_path, out_path, false)) {
+    bool cfg_ok = write_curl_cfg_file(cfg_path, sizeof(cfg_path), local_cfg, url, "POST",
+                                      req_path, out_path, false);
+    free(local_cfg);
+    if (!cfg_ok) {
         unlink(req_path);
         return false;
     }
@@ -1268,7 +1341,8 @@ bool a7_ai_tts_to_file(const a7_ai_config_t *cfg,
     char *mk = strstr(mbuf, A7_HTTP_MARKER);
     if (mk) http_code = (int)strtol(mk + strlen(A7_HTTP_MARKER), NULL, 10);
 
-    if (http_code < 200 || http_code >= 300) {
+    bool status_ok = is_deepseek ? (http_code == 200) : (http_code >= 200 && http_code < 300);
+    if (!status_ok) {
         /* If API returned JSON error into out_path, extract error and remove bad audio file */
         uint8_t *eb = NULL;
         size_t el = 0;
@@ -1286,6 +1360,35 @@ bool a7_ai_tts_to_file(const a7_ai_config_t *cfg,
         unlink(out_path);
         if (out_err) format_http_error(http_code, api_err, out_err, err_sz);
         return false;
+    }
+
+    if (is_deepseek) {
+        /* Validate RIFF WAV header for DeepSeek /v1/tools/tts */
+        FILE *wfp = fopen(out_path, "rb");
+        uint8_t hdr[12] = {0};
+        size_t rn = wfp ? fread(hdr, 1, sizeof(hdr), wfp) : 0u;
+        if (wfp) fclose(wfp);
+        if (rn < 12u || memcmp(hdr, "RIFF", 4u) != 0) {
+            uint8_t *eb = NULL;
+            size_t el = 0;
+            char api_err[256] = {0};
+            if (read_file_bytes(out_path, 8192u, &eb, &el)) {
+                char *tmp = (char *)malloc(el + 1u);
+                if (tmp) {
+                    memcpy(tmp, eb, el);
+                    tmp[el] = '\0';
+                    (void)a7_ai_parse_error_json(tmp, api_err, sizeof(api_err));
+                    free(tmp);
+                }
+                free(eb);
+            }
+            unlink(out_path);
+            if (out_err) {
+                if (api_err[0]) snprintf(out_err, err_sz, "TTS 错误: %s", api_err);
+                else snprintf(out_err, err_sz, "TTS 返回无效 WAV 音频");
+            }
+            return false;
+        }
     }
     return true;
 }

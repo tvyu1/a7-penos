@@ -475,9 +475,10 @@ static const char *skip_json_val(const char *p, int depth) {
 
 static a7_ai_role_t role_from_str(const char *s) {
     if (!s) return A7_AI_ROLE_USER;
-    if (strcmp(s, "system") == 0)    return A7_AI_ROLE_SYSTEM;
-    if (strcmp(s, "assistant") == 0) return A7_AI_ROLE_ASSISTANT;
-    if (strcmp(s, "tool") == 0)      return A7_AI_ROLE_TOOL;
+    if (strcmp(s, "system") == 0)          return A7_AI_ROLE_SYSTEM;
+    if (strcmp(s, "assistant") == 0)       return A7_AI_ROLE_ASSISTANT;
+    if (strcmp(s, "tool") == 0)            return A7_AI_ROLE_TOOL;
+    if (strcmp(s, "latest_reminder") == 0) return A7_AI_ROLE_LATEST_REMINDER;
     return A7_AI_ROLE_USER;
 }
 
@@ -487,8 +488,11 @@ static void free_msg_fields(a7_ai_chat_msg_t *m) {
     if (!m) return;
     free(m->content);
     free(m->reasoning);
+    free(m->sources);
     m->content = NULL;
     m->reasoning = NULL;
+    m->sources = NULL;
+    m->source_count = 0;
 }
 
 void a7_ai_session_clear(a7_ai_session_t *sess) {
@@ -579,6 +583,32 @@ bool a7_ai_session_append_msg(a7_ai_session_t *sess,
                             now_wall_ms(), think_ms, tokens, true);
 }
 
+bool a7_ai_session_set_msg_sources(a7_ai_session_t *sess,
+                                   size_t idx,
+                                   const a7_ai_source_t *sources,
+                                   size_t count) {
+    if (!sess || idx >= sess->msg_count) return false;
+    a7_ai_chat_msg_t *m = &sess->msgs[idx];
+    free(m->sources);
+    m->sources = NULL;
+    m->source_count = 0;
+    if (!sources || count == 0) return true;
+    if (count > A7_AI_MAX_SOURCES) count = A7_AI_MAX_SOURCES;
+    m->sources = (a7_ai_source_t *)calloc(count, sizeof(a7_ai_source_t));
+    if (!m->sources) return false;
+    memcpy(m->sources, sources, count * sizeof(a7_ai_source_t));
+    m->source_count = count;
+    return true;
+}
+
+bool a7_ai_session_pop_last(a7_ai_session_t *sess) {
+    if (!sess || sess->msg_count == 0) return false;
+    free_msg_fields(&sess->msgs[sess->msg_count - 1u]);
+    sess->msg_count--;
+    sess->updated_ms = now_wall_ms();
+    return true;
+}
+
 /* ---------------- JSON Session Serialization & Deserialization ---------------- */
 
 static char *read_file_text(const char *path) {
@@ -597,6 +627,68 @@ static char *read_file_text(const char *path) {
     return buf;
 }
 
+static const char *parse_sources_array(const char *p, a7_ai_source_t **out_arr, size_t *out_cnt) {
+    p = skip_ws(p);
+    if (!p || *p != '[') return NULL;
+    p = skip_ws(p + 1);
+
+    a7_ai_source_t *arr = NULL;
+    size_t cnt = 0;
+    if (out_arr && out_cnt) {
+        arr = (a7_ai_source_t *)calloc(A7_AI_MAX_SOURCES, sizeof(a7_ai_source_t));
+    }
+
+    while (*p && *p != ']') {
+        if (*p == '{') {
+            p = skip_ws(p + 1);
+            a7_ai_source_t *slot = (arr && cnt < A7_AI_MAX_SOURCES) ? &arr[cnt] : NULL;
+            if (slot) memset(slot, 0, sizeof(*slot));
+            while (*p && *p != '}') {
+                char sk[24] = {0};
+                p = parse_json_str_buf(p, sk, sizeof(sk));
+                if (!p) { free(arr); return NULL; }
+                p = skip_ws(p);
+                if (*p != ':') { free(arr); return NULL; }
+                p = skip_ws(p + 1);
+                if (slot && strcmp(sk, "title") == 0 && *p == '"') {
+                    p = parse_json_str_buf(p, slot->title, sizeof(slot->title));
+                } else if (slot && strcmp(sk, "site_name") == 0 && *p == '"') {
+                    p = parse_json_str_buf(p, slot->site_name, sizeof(slot->site_name));
+                } else if (slot && strcmp(sk, "url") == 0 && *p == '"') {
+                    p = parse_json_str_buf(p, slot->url, sizeof(slot->url));
+                } else {
+                    p = skip_json_val(p, 2);
+                }
+                if (!p) { free(arr); return NULL; }
+                p = skip_ws(p);
+                if (*p == ',') p = skip_ws(p + 1);
+            }
+            if (*p != '}') { free(arr); return NULL; }
+            p++;
+            if (slot && (slot->url[0] || slot->title[0])) cnt++;
+        } else {
+            p = skip_json_val(p, 2);
+            if (!p) { free(arr); return NULL; }
+        }
+        p = skip_ws(p);
+        if (*p == ',') p = skip_ws(p + 1);
+    }
+    if (*p != ']') { free(arr); return NULL; }
+    p++;
+
+    if (out_arr && out_cnt) {
+        if (cnt > 0 && arr) {
+            *out_arr = arr;
+            *out_cnt = cnt;
+        } else {
+            free(arr);
+            *out_arr = NULL;
+            *out_cnt = 0;
+        }
+    }
+    return p;
+}
+
 static const char *parse_msg_object(const char *p, a7_ai_session_t *sess, size_t *count_only) {
     p = skip_ws(p);
     if (!p || *p != '{') return NULL;
@@ -610,6 +702,8 @@ static const char *parse_msg_object(const char *p, a7_ai_session_t *sess, size_t
     uint64_t ts_ms = 0;
     uint32_t think_ms = 0;
     int tokens = 0;
+    a7_ai_source_t *srcs = NULL;
+    size_t src_cnt = 0;
 
     while (*p && *p != '}') {
         char key[32] = {0};
@@ -648,6 +742,12 @@ static const char *parse_msg_object(const char *p, a7_ai_session_t *sess, size_t
         } else if (strcmp(key, "tokens") == 0) {
             p = parse_json_i32(p, &tokens);
             if (!p) goto fail;
+        } else if (strcmp(key, "sources") == 0 && *p == '[') {
+            free(srcs);
+            srcs = NULL;
+            src_cnt = 0;
+            p = parse_sources_array(p, sess ? &srcs : NULL, sess ? &src_cnt : NULL);
+            if (!p) goto fail;
         } else {
             p = skip_json_val(p, 1);
             if (!p) goto fail;
@@ -661,17 +761,22 @@ static const char *parse_msg_object(const char *p, a7_ai_session_t *sess, size_t
 
     if (count_only) (*count_only)++;
     if (sess) {
-        (void)session_push_raw(sess, role,
-                               content_jb.data ? content_jb.data : "",
-                               (reason_jb.len > 0) ? reason_jb.data : NULL,
-                               image_path, ts_ms, think_ms, tokens, false);
+        if (session_push_raw(sess, role,
+                             content_jb.data ? content_jb.data : "",
+                             (reason_jb.len > 0) ? reason_jb.data : NULL,
+                             image_path, ts_ms, think_ms, tokens, false) &&
+            srcs && src_cnt > 0 && sess->msg_count > 0) {
+            (void)a7_ai_session_set_msg_sources(sess, sess->msg_count - 1u, srcs, src_cnt);
+        }
     }
 
+    free(srcs);
     jb_free(&content_jb);
     jb_free(&reason_jb);
     return p;
 
 fail:
+    free(srcs);
     jb_free(&content_jb);
     jb_free(&reason_jb);
     return NULL;
@@ -808,10 +913,25 @@ bool a7_ai_store_save(const char *dir, const a7_ai_session_t *sess) {
             ok = ok && (fputs(", \"image_path\": ", fp) != EOF);
             ok = ok && write_json_str(fp, m->image_path);
         }
-        ok = ok && (fprintf(fp, ", \"timestamp_ms\": %llu, \"think_ms\": %u, \"tokens\": %d}",
+        ok = ok && (fprintf(fp, ", \"timestamp_ms\": %llu, \"think_ms\": %u, \"tokens\": %d",
                             (unsigned long long)m->timestamp_ms,
                             (unsigned)m->think_ms,
                             m->tokens) > 0);
+        if (m->sources && m->source_count > 0 && ok) {
+            ok = ok && (fputs(", \"sources\": [", fp) != EOF);
+            for (size_t s = 0; s < m->source_count && ok; s++) {
+                if (s > 0) ok = ok && (fputc(',', fp) != EOF);
+                ok = ok && (fputs("{\"title\": ", fp) != EOF);
+                ok = ok && write_json_str(fp, m->sources[s].title);
+                ok = ok && (fputs(", \"site_name\": ", fp) != EOF);
+                ok = ok && write_json_str(fp, m->sources[s].site_name);
+                ok = ok && (fputs(", \"url\": ", fp) != EOF);
+                ok = ok && write_json_str(fp, m->sources[s].url);
+                ok = ok && (fputc('}', fp) != EOF);
+            }
+            ok = ok && (fputc(']', fp) != EOF);
+        }
+        ok = ok && (fputc('}', fp) != EOF);
     }
 
     ok = ok && (fputs("\n  ]\n}\n", fp) != EOF);

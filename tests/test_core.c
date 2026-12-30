@@ -1134,6 +1134,7 @@ typedef struct {
     char r_acc[256];
     int  tool_events;
     char tool_log[256];
+    char title_acc[128];
 } ut_sse_ctx_t;
 
 static bool ut_sse_cb(const a7_ai_delta_t *d, void *ud) {
@@ -1149,6 +1150,9 @@ static bool ut_sse_cb(const a7_ai_delta_t *d, void *ud) {
             strncat(c->tool_log, "|", sizeof(c->tool_log) - strlen(c->tool_log) - 1u);
         }
         strncat(c->tool_log, d->tool_event, sizeof(c->tool_log) - strlen(c->tool_log) - 1u);
+    }
+    if (d->title && d->title[0]) {
+        strncat(c->title_acc, d->title, sizeof(c->title_acc) - strlen(c->title_acc) - 1u);
     }
     if (d->content && d->content[0]) {
         strncat(c->acc, d->content, sizeof(c->acc) - strlen(c->acc) - 1u);
@@ -2730,6 +2734,184 @@ static void test_v12_deepseek_protocol_tools_and_pricing(void) {
     assert(!pi.is_peak);
 }
 
+static void test_v13_deepseek_chatbot_features(void) {
+    /* 1. Conversation title: request serialization + delta.title & message.title parsing */
+    a7_ai_config_t ds_cfg, oai_cfg;
+    assert(a7_ai_config_parse(
+        "base_url=https://api.deepseek.com/v1\n"
+        "api_key=sk-dummy-unit-test-only\n"
+        "model=deepseek-flash\n"
+        "web_search=0\nweb_fetch=0\n", &ds_cfg));
+    assert(a7_ai_config_parse(
+        "base_url=https://api.openai.com/v1\n"
+        "api_key=sk-dummy-unit-test-only\n"
+        "model=gpt-4o-mini\n", &oai_cfg));
+
+    a7_ai_message_t msgs[3];
+    memset(msgs, 0, sizeof(msgs));
+    msgs[0].role = A7_AI_ROLE_SYSTEM;
+    msgs[0].content = "你是学习助手";
+    msgs[1].role = A7_AI_ROLE_LATEST_REMINDER;
+    msgs[1].content = "2026-12-30,星期三,,App,中文";
+    msgs[2].role = A7_AI_ROLE_USER;
+    msgs[2].content = "解释牛顿第二定律";
+
+    a7_ai_request_t req;
+    a7_ai_request_init(&req);
+    req.messages = msgs;
+    req.message_count = 3;
+    req.enable_title = true;
+
+    char *j_ds = a7_ai_build_chat_json(&ds_cfg, &req);
+    assert(j_ds != NULL);
+    assert(strstr(j_ds, "\"title\":{\"enabled\":true}") != NULL);
+    assert(strstr(j_ds, "\"role\":\"latest_reminder\",\"content\":\"2026-12-30,星期三,,App,中文\"") != NULL);
+    free(j_ds);
+
+    /* Non-DeepSeek endpoint must NOT emit DeepSeek-only title object */
+    char *j_oai = a7_ai_build_chat_json(&oai_cfg, &req);
+    assert(j_oai != NULL);
+    assert(strstr(j_oai, "\"title\"") == NULL);
+    free(j_oai);
+
+    /* DeepSeek with enable_title=false must NOT emit title object */
+    req.enable_title = false;
+    char *j_ds_notitle = a7_ai_build_chat_json(&ds_cfg, &req);
+    assert(j_ds_notitle != NULL);
+    assert(strstr(j_ds_notitle, "\"title\"") == NULL);
+    free(j_ds_notitle);
+
+    /* Non-streaming message.title parsing */
+    a7_ai_result_t *res = (a7_ai_result_t *)calloc(1, sizeof(*res));
+    assert(res != NULL);
+    const char *sync_title_json =
+        "{\"id\":\"chat-t1\",\"model\":\"deepseek-flash\","
+        "\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\","
+        "\"title\":\"牛顿第二定律解析\",\"content\":\"F = ma\"},\"finish_reason\":\"stop\"}]}";
+    assert(a7_ai_parse_chat_json(sync_title_json, res));
+    assert(strcmp(res->title, "牛顿第二定律解析") == 0);
+    assert(res->content && strcmp(res->content, "F = ma") == 0);
+    a7_ai_result_free(res);
+
+    /* Streaming delta.title parsing (multi-chunk) */
+    ut_sse_ctx_t sctx;
+    memset(&sctx, 0, sizeof(sctx));
+    a7_ai_sse_t *sse = a7_ai_sse_create(ut_sse_cb, &sctx);
+    assert(sse != NULL);
+    const char *sse_title =
+        "data: {\"model\":\"deepseek-flash\",\"choices\":[{\"delta\":{\"title\":\"牛顿第二\"}}]}\n\n"
+        "data: {\"choices\":[{\"delta\":{\"title\":\"定律讲解\"}}]}\n\n"
+        "data: {\"choices\":[{\"delta\":{\"content\":\"加速度与合力成正比\"},\"finish_reason\":\"stop\"}]}\n\n"
+        "data: [DONE]\n\n";
+    assert(a7_ai_sse_feed(sse, sse_title, strlen(sse_title)));
+    memset(res, 0, sizeof(*res));
+    assert(a7_ai_sse_finish(sse, res));
+    assert(strcmp(sctx.title_acc, "牛顿第二定律讲解") == 0);
+    assert(strcmp(res->title, "牛顿第二定律讲解") == 0);
+    assert(res->content && strcmp(res->content, "加速度与合力成正比") == 0);
+    a7_ai_result_free(res);
+    a7_ai_sse_destroy(sse);
+
+    /* 2. latest_reminder role name & Beijing time (UTC+8) formatter */
+    assert(strcmp(a7_ai_role_name(A7_AI_ROLE_LATEST_REMINDER), "latest_reminder") == 0);
+
+    char rem[96] = {0};
+    /* 2026-12-30 09:00 BJ (Wednesday) */
+    a7_ai_format_latest_reminder(make_bj_unix_utc(2026, 12, 30, 9, 0), "", rem, sizeof(rem));
+    assert(strcmp(rem, "2026-12-30,星期三,,App,中文") == 0);
+
+    /* Explicit location + UTC->UTC+8 day rollover (2026-12-30 01:30 BJ = 2026-12-29 17:30 UTC) */
+    a7_ai_format_latest_reminder(make_bj_unix_utc(2026, 12, 30, 1, 30), "北京", rem, sizeof(rem));
+    assert(strcmp(rem, "2026-12-30,星期三,北京,App,中文") == 0);
+
+    /* Verify all 7 Chinese weekdays (2026-06-07 is Sunday .. 2026-06-13 is Saturday) */
+    static const char *const k_exp_days[7] = {
+        "2026-06-07,星期日,,App,中文",
+        "2026-06-08,星期一,,App,中文",
+        "2026-06-09,星期二,,App,中文",
+        "2026-06-10,星期三,,App,中文",
+        "2026-06-11,星期四,,App,中文",
+        "2026-06-12,星期五,,App,中文",
+        "2026-06-13,星期六,,App,中文",
+    };
+    for (int d = 0; d < 7; d++) {
+        a7_ai_format_latest_reminder(make_bj_unix_utc(2026, 6, 7 + d, 12, 0), NULL, rem, sizeof(rem));
+        assert(strcmp(rem, k_exp_days[d]) == 0);
+    }
+
+    /* 3. server_tool_event sources extraction, URL deduplication & 8-item cap */
+    const char *sse_sources =
+        "data: {\"model\":\"deepseek-flash\",\"choices\":[{\"delta\":{\"server_tool_event\":"
+        "{\"type\":\"call_completed\",\"tool\":\"deepseek_web_search\",\"sources\":["
+        "{\"title\":\"勾股定理详解\",\"site_name\":\"维基百科\",\"url\":\"https://zh.wikipedia.org/wiki/pythagoras\"},"
+        "{\"title\":\"重复链接应跳过\",\"site_name\":\"重复站\",\"url\":\"https://zh.wikipedia.org/wiki/pythagoras\"},"
+        "{\"title\":\"初中几何公式大全\",\"site_name\":\"学科网\",\"url\":\"https://xkw.com/geo\"},"
+        "{\"title\":\"无URL条目应忽略\",\"site_name\":\"忽略\",\"url\":\"\"}"
+        "]}}}]}\n\n"
+        "data: {\"server_tool_event\":{\"type\":\"call_completed\",\"result\":{\"sources\":["
+        "{\"title\":\"数学竞赛题库\",\"site_name\":\"奥数网\",\"url\":\"https://aoshu.com/1\"},"
+        "{\"title\":\"来源4\",\"site_name\":\"站4\",\"url\":\"https://s4.example/4\"},"
+        "{\"title\":\"来源5\",\"site_name\":\"站5\",\"url\":\"https://s5.example/5\"},"
+        "{\"title\":\"来源6\",\"site_name\":\"站6\",\"url\":\"https://s6.example/6\"},"
+        "{\"title\":\"来源7\",\"site_name\":\"站7\",\"url\":\"https://s7.example/7\"},"
+        "{\"title\":\"来源8\",\"site_name\":\"站8\",\"url\":\"https://s8.example/8\"},"
+        "{\"title\":\"超出上限9\",\"site_name\":\"站9\",\"url\":\"https://s9.example/9\"}"
+        "]}}}\n\n"
+        "data: {\"choices\":[{\"delta\":{\"content\":\"根据检索结果回答\"},\"finish_reason\":\"stop\"}]}\n\n"
+        "data: [DONE]\n\n";
+
+    memset(&sctx, 0, sizeof(sctx));
+    sse = a7_ai_sse_create(ut_sse_cb, &sctx);
+    assert(sse != NULL);
+    assert(a7_ai_sse_feed(sse, sse_sources, strlen(sse_sources)));
+    memset(res, 0, sizeof(*res));
+    assert(a7_ai_sse_finish(sse, res));
+    assert(res->source_count == A7_AI_MAX_SOURCES);
+    assert(strcmp(res->sources[0].site_name, "维基百科") == 0);
+    assert(strcmp(res->sources[0].title, "勾股定理详解") == 0);
+    assert(strcmp(res->sources[0].url, "https://zh.wikipedia.org/wiki/pythagoras") == 0);
+    assert(strcmp(res->sources[1].site_name, "学科网") == 0);
+    assert(strcmp(res->sources[1].url, "https://xkw.com/geo") == 0);
+    assert(strcmp(res->sources[2].site_name, "奥数网") == 0);
+    assert(strcmp(res->sources[7].url, "https://s8.example/8") == 0);
+    a7_ai_sse_destroy(sse);
+
+    /* Session store roundtrip for message sources & pop_last */
+    const char *sdir = "/tmp/a7_ut_ai_sessions_v13";
+    a7_ai_session_t sess, loaded;
+    assert(a7_ai_store_create(sdir, A7_AI_SCENE_FREE, "来源测试", &sess));
+    assert(a7_ai_session_append_msg(&sess, A7_AI_ROLE_USER, "查勾股定理", NULL, NULL, 0, 0));
+    assert(a7_ai_session_append_msg(&sess, A7_AI_ROLE_ASSISTANT, "回答正文", NULL, NULL, 0, 32));
+    assert(a7_ai_session_set_msg_sources(&sess, 1u, res->sources, 2u));
+    assert(a7_ai_store_save(sdir, &sess));
+    assert(a7_ai_store_load(sdir, sess.id, &loaded));
+    assert(loaded.msg_count == 2u);
+    assert(loaded.msgs[1].source_count == 2u);
+    assert(strcmp(loaded.msgs[1].sources[0].site_name, "维基百科") == 0);
+    assert(strcmp(loaded.msgs[1].sources[1].title, "初中几何公式大全") == 0);
+    assert(a7_ai_session_pop_last(&loaded));
+    assert(loaded.msg_count == 1u && loaded.msgs[0].role == A7_AI_ROLE_USER);
+    a7_ai_session_free(&loaded);
+    assert(a7_ai_store_delete(sdir, sess.id));
+    (void)rmdir(sdir);
+    a7_ai_session_free(&sess);
+    a7_ai_result_free(res);
+
+    /* 4. Content filter finish_reason propagation even when content is empty */
+    memset(&sctx, 0, sizeof(sctx));
+    sse = a7_ai_sse_create(ut_sse_cb, &sctx);
+    const char *sse_filter =
+        "data: {\"choices\":[{\"delta\":{\"content\":\"\"},\"finish_reason\":\"content_filter\"}]}\n\n"
+        "data: [DONE]\n\n";
+    assert(a7_ai_sse_feed(sse, sse_filter, strlen(sse_filter)));
+    memset(res, 0, sizeof(*res));
+    (void)a7_ai_sse_finish(sse, res);
+    assert(strcmp(res->finish_reason, "content_filter") == 0);
+    a7_ai_result_free(res);
+    a7_ai_sse_destroy(sse);
+    free(res);
+}
+
 int main(void) {
     test_hal_rotate_corners_and_pitch();
     test_proc_stat_and_cpu_percent();
@@ -2757,6 +2939,7 @@ int main(void) {
     test_v7_pinyin_clipboard_notify_and_cn_dict();
     test_v11_ai_client_core();
     test_v12_deepseek_protocol_tools_and_pricing();
+    test_v13_deepseek_chatbot_features();
     printf("ALL CORE UNIT TESTS PASSED\n");
     return 0;
 }

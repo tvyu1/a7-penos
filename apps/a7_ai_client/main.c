@@ -50,11 +50,13 @@
 
 #define AI_STREAM_THROTTLE_MS  85u
 #define AI_MAX_SCAN_FRAMES     420u
-#define AI_MAX_CONTEXT_MSGS    12u
+#define AI_MAX_CONTEXT_MSGS    40u
 #define AI_MODAL_IMG_W         600
 #define AI_MODAL_IMG_H         124
 #define AI_MAX_IMG_FILE_BYTES  (8u * 1024u * 1024u)
 #define AI_WAV_PATH            "/tmp/a7_ai_client_voice.wav"
+#define AI_TTS_WAV_PATH        "/tmp/a7_ai_tts.wav"
+#define AI_TTS_MAX_BYTES       8192u
 #define AI_MAX_REC_MS          15000u
 #define AI_PTT_HOLD_MS         300u
 #define AI_MAX_RECENT_SCANS    24u
@@ -97,6 +99,20 @@ typedef struct {
     bool      expanded;
     bool      is_live;
 } think_fold_t;
+
+typedef struct {
+    lv_obj_t *hdr_btn;
+    lv_obj_t *hdr_lbl;
+    lv_obj_t *body_box;
+    size_t    count;
+    bool      expanded;
+} source_fold_t;
+
+typedef struct {
+    size_t    msg_idx;
+    lv_obj_t *btn;
+    lv_obj_t *lbl;
+} tts_btn_ctx_t;
 
 typedef struct {
     char     filename[96];
@@ -214,7 +230,14 @@ typedef struct ai_client {
     uint32_t      stream_elapsed_ms;
     uint32_t      stream_first_ms;
     int           stream_tokens;
+    int           stream_prompt_tokens;
+    int           stream_cache_hit;
+    int           stream_cache_miss;
     char          stream_model_used[96];
+    char          stream_finish_reason[32];
+    char          stream_title[128];
+    size_t        stream_source_count;
+    a7_ai_source_t stream_sources[A7_AI_MAX_SOURCES];
     char          stream_err[256];
     char         *stream_content;
     size_t        stream_content_len;
@@ -223,6 +246,16 @@ typedef struct ai_client {
     char          stream_tool_event[64];
     bool          stream_tool_dirty;
     uint64_t      last_stream_render_ms;
+
+    /* Async TTS speech playback state */
+    bool           tts_busy;
+    volatile bool  tts_cancel;
+    bool           tts_done;
+    bool           tts_ok;
+    bool           tts_was_cancelled;
+    char           tts_err[160];
+    tts_btn_ctx_t *tts_active_ctx;
+    lv_obj_t      *last_regen_btn;
 
     /* Async DeepSeek Cloud OCR state */
     bool                cloud_ocr_busy;
@@ -341,6 +374,8 @@ typedef struct ai_client {
     lv_obj_t *cfg_tog_cocr_lbl;
     lv_obj_t *cfg_tog_casr_btn;
     lv_obj_t *cfg_tog_casr_lbl;
+    lv_obj_t *cfg_voice_stella_btn;
+    lv_obj_t *cfg_voice_tide_btn;
     lv_obj_t *cfg_tog_img_btn;
     lv_obj_t *cfg_tog_img_lbl;
     lv_obj_t *cfg_tog_multi_btn;
@@ -518,6 +553,8 @@ static void sync_attach_bar_ui(ai_client_t *c);
 static void sync_scan_banner_ui(ai_client_t *c, uint64_t now_ms);
 static void rebuild_chat_list(ai_client_t *c);
 static void send_user_message(ai_client_t *c, const char *override_text);
+static void regenerate_last_reply(ai_client_t *c);
+static void stop_tts_playback(ai_client_t *c, bool show_toast);
 static void launch_balance_fetch(ai_client_t *c, bool use_edit_cfg, bool silent);
 static void launch_cloud_ocr(ai_client_t *c, const char *img_path, bool silent);
 static void open_settings_modal(ai_client_t *c);
@@ -603,7 +640,7 @@ static lv_obj_t *make_btn(lv_obj_t *parent, int32_t w, int32_t h,
 static void sync_scene_pill_ui(ai_client_t *c) {
     if (!c || !c->btn_scene || !c->lbl_scene) return;
     char txt[32];
-    snprintf(txt, sizeof(txt), "%s ▾", scene_short_name(c->sess.scene));
+    snprintf(txt, sizeof(txt), "%s▾", scene_short_name(c->sess.scene));
     lv_label_set_text(c->lbl_scene, txt);
     lv_obj_set_style_bg_color(c->btn_scene, UI_COLOR(scene_badge_color(c->sess.scene)), 0);
 }
@@ -619,12 +656,13 @@ static void sync_deepseek_topbar_ui(ai_client_t *c) {
     a7_ai_pricing_info_t pi;
     a7_ai_deepseek_pricing_now(c->ai_cfg.model, (int64_t)time(NULL), &pi);
 
-    char txt[64];
+    char txt[48];
+    const char *short_p = pi.is_peak ? "峰" : "谷";
     if (c->bal_has_data && c->bal_info.total_balance[0] != '\0') {
         const char *sym = (strcmp(c->bal_info.currency, "USD") == 0) ? "$" : "¥";
-        snprintf(txt, sizeof(txt), "%s · %s%s", pi.short_badge, sym, c->bal_info.total_balance);
+        snprintf(txt, sizeof(txt), "%s·%s%s", short_p, sym, c->bal_info.total_balance);
     } else {
-        snprintf(txt, sizeof(txt), "%s", pi.short_badge);
+        snprintf(txt, sizeof(txt), "%s", pi.is_peak ? "高峰" : "谷5折");
     }
     lv_obj_set_style_bg_color(c->pill_ds_info,
                               UI_COLOR(pi.is_peak ? UI_COL_TINT_ORANGE : UI_COL_TINT_GREEN), 0);
@@ -1377,6 +1415,296 @@ static void on_ptr_free_delete(lv_event_t *e) {
     free(p);
 }
 
+/* ---------------- Reference Sources Fold & TTS / Regenerate Action Bar ---------------- */
+
+static void on_source_hdr_click(lv_event_t *e) {
+    source_fold_t *sf = (source_fold_t *)lv_event_get_user_data(e);
+    if (!sf || !sf->body_box || !sf->hdr_lbl) return;
+    sf->expanded = !sf->expanded;
+    if (sf->expanded) {
+        lv_obj_remove_flag(sf->body_box, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_add_flag(sf->body_box, LV_OBJ_FLAG_HIDDEN);
+    }
+    char hdr[48];
+    snprintf(hdr, sizeof(hdr), "%s 参考来源 (%u)",
+             sf->expanded ? "▼" : "▶", (unsigned)sf->count);
+    lv_label_set_text(sf->hdr_lbl, hdr);
+}
+
+static void on_source_hdr_delete(lv_event_t *e) {
+    source_fold_t *sf = (source_fold_t *)lv_event_get_user_data(e);
+    free(sf);
+}
+
+static void add_assistant_sources_card(lv_obj_t *card,
+                                       const a7_ai_source_t *sources,
+                                       size_t count) {
+    if (!card || !sources || count == 0) return;
+    if (count > A7_AI_MAX_SOURCES) count = A7_AI_MAX_SOURCES;
+
+    source_fold_t *sf = (source_fold_t *)calloc(1, sizeof(*sf));
+    if (!sf) return;
+    sf->count = count;
+    sf->expanded = false;
+
+    sf->hdr_btn = lv_button_create(card);
+    lv_obj_set_width(sf->hdr_btn, LV_PCT(100));
+    lv_obj_set_height(sf->hdr_btn, 22);
+    ui_style_button(sf->hdr_btn, COL_THINK_BG, COL_THINK_TEXT, 6);
+    lv_obj_set_style_pad_hor(sf->hdr_btn, 7, 0);
+    lv_obj_add_event_cb(sf->hdr_btn, on_source_hdr_click, LV_EVENT_CLICKED, sf);
+    lv_obj_add_event_cb(sf->hdr_btn, on_source_hdr_delete, LV_EVENT_DELETE, sf);
+
+    sf->hdr_lbl = lv_label_create(sf->hdr_btn);
+    lv_obj_set_width(sf->hdr_lbl, 580);
+    lv_label_set_long_mode(sf->hdr_lbl, LV_LABEL_LONG_DOT);
+    lv_obj_set_style_text_font(sf->hdr_lbl, UI_FONT_14, 0);
+    lv_obj_set_style_text_color(sf->hdr_lbl, UI_COLOR(COL_THINK_TEXT), 0);
+    lv_obj_align(sf->hdr_lbl, LV_ALIGN_LEFT_MID, 0, 0);
+    lv_label_set_text_fmt(sf->hdr_lbl, "▶ 参考来源 (%u)", (unsigned)count);
+
+    sf->body_box = lv_obj_create(card);
+    lv_obj_set_width(sf->body_box, LV_PCT(100));
+    lv_obj_set_height(sf->body_box, LV_SIZE_CONTENT);
+    lv_obj_remove_flag(sf->body_box, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_flex_flow(sf->body_box, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(sf->body_box, 2, 0);
+    lv_obj_set_style_bg_color(sf->body_box, UI_COLOR(COL_THINK_BODY_BG), 0);
+    lv_obj_set_style_bg_opa(sf->body_box, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_color(sf->body_box, UI_COLOR(0xCBD5E1u), 0);
+    lv_obj_set_style_border_width(sf->body_box, 2, 0);
+    lv_obj_set_style_border_side(sf->body_box, LV_BORDER_SIDE_LEFT, 0);
+    lv_obj_set_style_radius(sf->body_box, 4, 0);
+    lv_obj_set_style_pad_hor(sf->body_box, 7, 0);
+    lv_obj_set_style_pad_ver(sf->body_box, 4, 0);
+    lv_obj_set_style_shadow_width(sf->body_box, 0, 0);
+    lv_obj_add_flag(sf->body_box, LV_OBJ_FLAG_HIDDEN);
+
+    for (size_t i = 0; i < count; i++) {
+        const a7_ai_source_t *s = &sources[i];
+        char line[224];
+        if (s->site_name[0] && s->title[0]) {
+            snprintf(line, sizeof(line), "%u. %s · %s",
+                     (unsigned)(i + 1u), s->site_name, s->title);
+        } else if (s->title[0]) {
+            snprintf(line, sizeof(line), "%u. %s", (unsigned)(i + 1u), s->title);
+        } else if (s->site_name[0]) {
+            snprintf(line, sizeof(line), "%u. %s · %s",
+                     (unsigned)(i + 1u), s->site_name, s->url);
+        } else {
+            snprintf(line, sizeof(line), "%u. %s", (unsigned)(i + 1u), s->url);
+        }
+        lv_obj_t *lbl = lv_label_create(sf->body_box);
+        lv_obj_set_width(lbl, LV_PCT(100));
+        lv_label_set_long_mode(lbl, LV_LABEL_LONG_WRAP);
+        lv_obj_set_style_text_font(lbl, UI_FONT_14, 0);
+        lv_obj_set_style_text_color(lbl, UI_COLOR(COL_THINK_TEXT), 0);
+        lv_obj_set_style_text_line_space(lbl, 1, 0);
+        lv_label_set_text(lbl, line);
+    }
+}
+
+typedef struct {
+    ai_client_t   *c;
+    a7_ai_config_t cfg;
+    char          *text;
+} tts_job_t;
+
+static void set_tts_btn_visual(tts_btn_ctx_t *ctx, bool playing) {
+    if (!ctx || !ctx->btn || !ctx->lbl) return;
+    if (playing) {
+        lv_obj_set_style_bg_color(ctx->btn, UI_COLOR(UI_COL_RED), 0);
+        lv_obj_set_style_text_color(ctx->lbl, UI_COLOR(UI_COL_TEXT), 0);
+        lv_label_set_text(ctx->lbl, "停读");
+    } else {
+        lv_obj_set_style_bg_color(ctx->btn, UI_COLOR(0xE2E8F0u), 0);
+        lv_obj_set_style_text_color(ctx->lbl, UI_COLOR(0x1E293Bu), 0);
+        lv_label_set_text(ctx->lbl, "朗读");
+    }
+}
+
+static void stop_tts_playback(ai_client_t *c, bool show_toast) {
+    if (!c) return;
+    pthread_mutex_lock(&c->mu);
+    bool was_busy = c->tts_busy;
+    pthread_mutex_unlock(&c->mu);
+    c->tts_cancel = true;
+    if (c->tts_active_ctx) {
+        set_tts_btn_visual(c->tts_active_ctx, false);
+        c->tts_active_ctx = NULL;
+    }
+    if (was_busy && show_toast) {
+        a7_app_toast(c->app, "已停止朗读", 900);
+    }
+}
+
+static void *tts_worker(void *arg) {
+    tts_job_t *job = (tts_job_t *)arg;
+    ai_client_t *c = job->c;
+
+    char err[160] = {0};
+    bool ok = a7_ai_tts_to_file(&job->cfg, job->text, NULL, "wav",
+                                AI_TTS_WAV_PATH, err, sizeof(err));
+    bool cancelled = c->tts_cancel;
+    if (ok && !cancelled) {
+        bool play_ok = a7_audio_play_wav_ex(AI_TTS_WAV_PATH, &c->tts_cancel);
+        cancelled = c->tts_cancel;
+        if (!play_ok && !cancelled) {
+            ok = false;
+            snprintf(err, sizeof(err), "音频播放失败");
+        }
+    }
+
+    free(job->text);
+    free(job);
+
+    pthread_mutex_lock(&c->mu);
+    c->tts_ok = ok;
+    c->tts_was_cancelled = cancelled;
+    copy_str(c->tts_err, sizeof(c->tts_err), err);
+    c->tts_done = true;
+    c->tts_busy = false;
+    pthread_mutex_unlock(&c->mu);
+    return NULL;
+}
+
+static void on_tts_btn_click(lv_event_t *e) {
+    ai_client_t *c = g_ai;
+    tts_btn_ctx_t *ctx = (tts_btn_ctx_t *)lv_event_get_user_data(e);
+    if (!c || !ctx) return;
+
+    pthread_mutex_lock(&c->mu);
+    bool busy = c->tts_busy;
+    pthread_mutex_unlock(&c->mu);
+
+    if (busy) {
+        bool same = (c->tts_active_ctx == ctx);
+        stop_tts_playback(c, same);
+        if (!same) {
+            a7_app_toast(c->app, "已停止上一条朗读，请再点一次朗读", 1100);
+        }
+        return;
+    }
+
+    if (ctx->msg_idx >= c->sess.msg_count) return;
+    const char *src = c->sess.msgs[ctx->msg_idx].content;
+    if (!src || src[0] == '\0') {
+        a7_app_toast(c->app, "当前回复无可朗读文本", 1100);
+        return;
+    }
+
+    (void)a7_ai_config_load(A7OS_AI_CONF_PATH, &c->ai_cfg);
+    if (!a7_ai_config_is_ready(&c->ai_cfg)) {
+        a7_app_toast(c->app, "请先配置 AI 接口与 API Key", 1500);
+        return;
+    }
+
+    size_t slen = strlen(src);
+    if (slen > AI_TTS_MAX_BYTES) {
+        slen = AI_TTS_MAX_BYTES;
+        while (slen > 0 && ((unsigned char)src[slen] & 0xC0u) == 0x80u) slen--;
+    }
+    char *tdup = (char *)malloc(slen + 1u);
+    tts_job_t *job = (tts_job_t *)calloc(1, sizeof(*job));
+    if (!tdup || !job) {
+        free(tdup);
+        free(job);
+        a7_app_toast(c->app, "内存不足", 1100);
+        return;
+    }
+    memcpy(tdup, src, slen);
+    tdup[slen] = '\0';
+    job->c = c;
+    job->cfg = c->ai_cfg;
+    job->text = tdup;
+
+    pthread_mutex_lock(&c->mu);
+    c->tts_busy = true;
+    c->tts_cancel = false;
+    c->tts_done = false;
+    c->tts_ok = false;
+    c->tts_was_cancelled = false;
+    c->tts_err[0] = '\0';
+    pthread_mutex_unlock(&c->mu);
+
+    c->tts_active_ctx = ctx;
+    set_tts_btn_visual(ctx, true);
+
+    pthread_t th;
+    if (pthread_create(&th, NULL, tts_worker, job) == 0) {
+        pthread_detach(th);
+    } else {
+        free(job->text);
+        free(job);
+        pthread_mutex_lock(&c->mu);
+        c->tts_busy = false;
+        pthread_mutex_unlock(&c->mu);
+        c->tts_active_ctx = NULL;
+        set_tts_btn_visual(ctx, false);
+        a7_app_toast(c->app, "启动朗读线程失败", 1200);
+    }
+}
+
+static void on_tts_btn_delete(lv_event_t *e) {
+    tts_btn_ctx_t *ctx = (tts_btn_ctx_t *)lv_event_get_user_data(e);
+    if (!ctx) return;
+    if (g_ai && g_ai->tts_active_ctx == ctx) {
+        g_ai->tts_active_ctx = NULL;
+    }
+    free(ctx);
+}
+
+static void on_regen_btn_click(lv_event_t *e) {
+    ai_client_t *c = (ai_client_t *)lv_event_get_user_data(e);
+    regenerate_last_reply(c);
+}
+
+static void on_regen_btn_delete(lv_event_t *e) {
+    lv_obj_t *btn = lv_event_get_target(e);
+    if (g_ai && g_ai->last_regen_btn == btn) {
+        g_ai->last_regen_btn = NULL;
+    }
+}
+
+static void add_assistant_action_bar(ai_client_t *c, lv_obj_t *card,
+                                     size_t msg_idx, bool show_regen) {
+    if (!c || !card) return;
+    bool show_tts = (msg_idx < c->sess.msg_count &&
+                     c->sess.msgs[msg_idx].content &&
+                     c->sess.msgs[msg_idx].content[0] != '\0');
+    if (!show_tts && !show_regen) return;
+
+    lv_obj_t *bar = lv_obj_create(card);
+    ui_style_clear_container(bar);
+    lv_obj_set_width(bar, LV_PCT(100));
+    lv_obj_set_height(bar, 22);
+    lv_obj_set_flex_flow(bar, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(bar, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(bar, 6, 0);
+
+    if (show_tts) {
+        tts_btn_ctx_t *ctx = (tts_btn_ctx_t *)calloc(1, sizeof(*ctx));
+        if (ctx) {
+            ctx->msg_idx = msg_idx;
+            ctx->btn = make_btn(bar, 54, 20, "朗读", 0xE2E8F0u, 0x1E293Bu, 6,
+                                on_tts_btn_click, ctx, &ctx->lbl);
+            lv_obj_add_event_cb(ctx->btn, on_tts_btn_delete, LV_EVENT_DELETE, ctx);
+        }
+    }
+
+    if (show_regen) {
+        if (c->last_regen_btn) {
+            lv_obj_add_flag(c->last_regen_btn, LV_OBJ_FLAG_HIDDEN);
+            c->last_regen_btn = NULL;
+        }
+        lv_obj_t *rbtn = make_btn(bar, 54, 20, "重答", 0xE2E8F0u, 0x1E293Bu, 6,
+                                  on_regen_btn_click, c, NULL);
+        lv_obj_add_event_cb(rbtn, on_regen_btn_delete, LV_EVENT_DELETE, NULL);
+        c->last_regen_btn = rbtn;
+    }
+}
+
 static void add_user_bubble(ai_client_t *c, const char *text, const char *image_path) {
     if (!c || !c->chat_list) return;
 
@@ -1436,8 +1764,12 @@ static void add_user_bubble(ai_client_t *c, const char *text, const char *image_
 static think_fold_t *create_assistant_bubble(ai_client_t *c,
                                              const char *content,
                                              const char *reasoning,
+                                             const a7_ai_source_t *sources,
+                                             size_t source_count,
                                              uint32_t think_ms,
                                              int tokens,
+                                             size_t msg_idx,
+                                             bool show_regen,
                                              bool is_live,
                                              lv_obj_t **out_card,
                                              lv_obj_t **out_body,
@@ -1528,6 +1860,10 @@ static think_fold_t *create_assistant_bubble(ai_client_t *c,
         lv_label_set_text(wait_lbl, "正在连接模型...");
     }
 
+    if (!is_live && sources && source_count > 0) {
+        add_assistant_sources_card(card, sources, source_count);
+    }
+
     lv_obj_t *meta = NULL;
     if (is_live || tokens > 0) {
         meta = lv_label_create(card);
@@ -1540,6 +1876,10 @@ static think_fold_t *create_assistant_bubble(ai_client_t *c,
         } else {
             lv_obj_add_flag(meta, LV_OBJ_FLAG_HIDDEN);
         }
+    }
+
+    if (!is_live) {
+        add_assistant_action_bar(c, card, msg_idx, show_regen);
     }
 
     if (out_card) *out_card = card;
@@ -1655,6 +1995,8 @@ static void rebuild_chat_list(ai_client_t *c) {
     c->live_think_fold = NULL;
     c->live_body_cont = NULL;
     c->live_meta_lbl = NULL;
+    c->tts_active_ctx = NULL;
+    c->last_regen_btn = NULL;
     lv_obj_clean(c->chat_list);
 
     if (c->sess.msg_count == 0) {
@@ -1664,13 +2006,23 @@ static void rebuild_chat_list(ai_client_t *c) {
         return;
     }
 
+    size_t last_assistant_idx = SIZE_MAX;
+    for (size_t i = c->sess.msg_count; i > 0; i--) {
+        if (c->sess.msgs[i - 1u].role == A7_AI_ROLE_ASSISTANT) {
+            last_assistant_idx = i - 1u;
+            break;
+        }
+    }
+
     for (size_t i = 0; i < c->sess.msg_count; i++) {
         const a7_ai_chat_msg_t *m = &c->sess.msgs[i];
         if (m->role == A7_AI_ROLE_USER) {
             add_user_bubble(c, m->content, m->image_path);
         } else if (m->role == A7_AI_ROLE_ASSISTANT) {
             (void)create_assistant_bubble(c, m->content, m->reasoning,
-                                          m->think_ms, m->tokens, false,
+                                          m->sources, m->source_count,
+                                          m->think_ms, m->tokens,
+                                          i, (i == last_assistant_idx), false,
                                           NULL, NULL, NULL);
         }
     }
@@ -1685,10 +2037,11 @@ typedef struct {
     ai_client_t    *c;
     uint32_t        gen;
     a7_ai_config_t  cfg;
-    a7_ai_message_t msgs[AI_MAX_CONTEXT_MSGS + 1u];
-    char           *owned_texts[AI_MAX_CONTEXT_MSGS + 1u];
+    a7_ai_message_t msgs[A7_AI_MAX_MESSAGES];
+    char           *owned_texts[A7_AI_MAX_MESSAGES];
     char           *owned_img;
     size_t          msg_count;
+    bool            enable_title;
 } ai_stream_job_t;
 
 typedef struct {
@@ -1720,6 +2073,10 @@ static bool on_ai_stream_delta(const a7_ai_delta_t *delta, void *ud) {
         copy_str(c->stream_tool_event, sizeof(c->stream_tool_event), delta->tool_event);
         c->stream_dirty = true;
         c->stream_tool_dirty = true;
+    }
+    if (delta->title && delta->title[0]) {
+        size_t tlen = strlen(c->stream_title);
+        append_str_cap(c->stream_title, sizeof(c->stream_title), &tlen, delta->title);
     }
     if (delta->reasoning_content && delta->reasoning_content[0]) {
         if (c->think_start_ms == 0) c->think_start_ms = now;
@@ -1757,6 +2114,7 @@ static void *ai_stream_worker(void *arg) {
     req.reasoning_effort = job->cfg.reasoning_effort;
     req.enable_web_search = job->cfg.web_search ? 1 : 0;
     req.enable_web_fetch = job->cfg.web_fetch ? 1 : 0;
+    req.enable_title = job->enable_title;
 
     a7_ai_result_t *res = (a7_ai_result_t *)calloc(1, sizeof(*res));
     ai_delta_ud_t du;
@@ -1786,12 +2144,28 @@ static void *ai_stream_worker(void *arg) {
             c->stream_elapsed_ms = res->elapsed_ms;
             c->stream_first_ms = res->first_token_ms;
             c->stream_tokens = res->total_tokens;
+            c->stream_prompt_tokens = res->prompt_tokens;
+            c->stream_cache_hit = res->prompt_cache_hit_tokens;
+            c->stream_cache_miss = res->prompt_cache_miss_tokens;
             copy_str(c->stream_model_used, sizeof(c->stream_model_used),
                      res->model_used[0] ? res->model_used : job->cfg.model);
+            copy_str(c->stream_finish_reason, sizeof(c->stream_finish_reason), res->finish_reason);
+            if (res->title[0] != '\0') {
+                copy_str(c->stream_title, sizeof(c->stream_title), res->title);
+            }
+            c->stream_source_count = (res->source_count <= A7_AI_MAX_SOURCES)
+                                         ? res->source_count
+                                         : A7_AI_MAX_SOURCES;
+            if (c->stream_source_count > 0) {
+                memcpy(c->stream_sources, res->sources,
+                       c->stream_source_count * sizeof(a7_ai_source_t));
+            }
             copy_str(c->stream_err, sizeof(c->stream_err), res->error);
         } else {
             c->stream_ok = false;
             c->stream_cancelled = c->cancel_req;
+            c->stream_finish_reason[0] = '\0';
+            c->stream_source_count = 0;
             copy_str(c->stream_err, sizeof(c->stream_err), "内存不足");
         }
         c->stream_dirty = true;
@@ -1812,6 +2186,7 @@ static void cancel_active_stream(ai_client_t *c, bool bump_gen) {
     if (!c) return;
     c->cancel_req = true;
     if (bump_gen) {
+        stop_tts_playback(c, false);
         pthread_mutex_lock(&c->mu);
         c->req_gen++;
         c->ai_busy = false;
@@ -1824,6 +2199,173 @@ static void cancel_active_stream(ai_client_t *c, bool bump_gen) {
     }
 }
 
+static void launch_stream_for_session(ai_client_t *c, const char *img_path) {
+    if (!c || c->sess.msg_count == 0) return;
+
+    c->live_think_fold = create_assistant_bubble(c, "", "", NULL, 0, 0, 0,
+                                                 SIZE_MAX, false, true,
+                                                 &c->live_card, &c->live_body_cont, &c->live_meta_lbl);
+
+    /* Prepare multi-turn request job on heap (system + up to 12 turns + DeepSeek latest_reminder) */
+    ai_stream_job_t *job = (ai_stream_job_t *)calloc(1, sizeof(*job));
+    if (!job) {
+        a7_app_toast(c->app, "内存不足，无法发起请求", 1600);
+        return;
+    }
+    job->c = c;
+    job->cfg = c->ai_cfg;
+    bool is_deepseek = a7_ai_is_deepseek_url(job->cfg.base_url);
+    /* Enable DeepSeek auto conversation title on the first turn */
+    job->enable_title = (c->sess.msg_count == 1u);
+
+    /* System prompt from active scene */
+    const char *sys_p = a7_ai_scene_prompt(c->sess.scene);
+    job->owned_texts[0] = strdup(sys_p ? sys_p : "");
+    job->msgs[0].role = A7_AI_ROLE_SYSTEM;
+    job->msgs[0].content = job->owned_texts[0];
+    job->msg_count = 1u;
+
+    /* KV Cache friendly append-only window: never slide prefix on every turn.
+     * Only drop in coarse 10-message chunks aligned to a user turn when > 40 msgs. */
+    size_t start_idx = 0u;
+    if (c->sess.msg_count > AI_MAX_CONTEXT_MSGS) {
+        size_t over = c->sess.msg_count - AI_MAX_CONTEXT_MSGS;
+        size_t drop = ((over + 9u) / 10u) * 10u;
+        if (drop < c->sess.msg_count) start_idx = drop;
+        while (start_idx < c->sess.msg_count && c->sess.msgs[start_idx].role != A7_AI_ROLE_USER) {
+            start_idx++;
+        }
+    }
+    size_t last_user_idx = SIZE_MAX;
+    for (size_t i = c->sess.msg_count; i > start_idx; i--) {
+        if (c->sess.msgs[i - 1u].role == A7_AI_ROLE_USER) {
+            last_user_idx = i - 1u;
+            break;
+        }
+    }
+
+    const size_t max_slots = A7_AI_MAX_MESSAGES;
+    for (size_t i = start_idx; i < c->sess.msg_count && job->msg_count < max_slots; i++) {
+        const a7_ai_chat_msg_t *m = &c->sess.msgs[i];
+        if (m->role != A7_AI_ROLE_USER && m->role != A7_AI_ROLE_ASSISTANT) continue;
+
+        /* DeepSeek official KV Cache rule (latest_reminder.md):
+         * Replay deterministic per-turn latest_reminder immediately before EVERY user message
+         * using that message's immutable timestamp_ms so multi-turn prefix stays 100% cache-hit! */
+        if (is_deepseek && m->role == A7_AI_ROLE_USER && job->msg_count + 1u < max_slots) {
+            char rem[96];
+            int64_t ts_sec = (m->timestamp_ms > 0) ? (int64_t)(m->timestamp_ms / 1000ULL)
+                                                   : (int64_t)time(NULL);
+            a7_ai_format_latest_reminder(ts_sec, "", rem, sizeof(rem));
+            char *rdup = strdup(rem);
+            if (rdup) {
+                size_t rslot = job->msg_count++;
+                job->owned_texts[rslot] = rdup;
+                job->msgs[rslot].role = A7_AI_ROLE_LATEST_REMINDER;
+                job->msgs[rslot].content = rdup;
+            }
+        }
+
+        char *dup = strdup(m->content ? m->content : "");
+        if (!dup) continue;
+        size_t slot = job->msg_count++;
+        job->owned_texts[slot] = dup;
+        job->msgs[slot].role = m->role;
+        job->msgs[slot].content = dup;
+        /* Attach Vision image only on the latest user turn to save RV1106G RAM & bandwidth */
+        if (i == last_user_idx && img_path && img_path[0] != '\0' && access(img_path, R_OK) == 0) {
+            job->owned_img = strdup(img_path);
+            job->msgs[slot].image_path = job->owned_img;
+            job->msgs[slot].image_detail = "auto";
+        }
+    }
+
+    uint64_t now = a7_app_now_ms();
+    pthread_mutex_lock(&c->mu);
+    c->req_gen++;
+    job->gen = c->req_gen;
+    c->ai_busy = true;
+    c->cancel_req = false;
+    c->stream_dirty = false;
+    c->stream_content_dirty = false;
+    c->stream_reason_dirty = false;
+    c->stream_tool_dirty = false;
+    c->stream_tool_event[0] = '\0';
+    c->stream_done = false;
+    c->stream_tokens = 0;
+    c->stream_prompt_tokens = 0;
+    c->stream_cache_hit = 0;
+    c->stream_cache_miss = 0;
+    c->stream_ok = false;
+    c->stream_cancelled = false;
+    c->stream_content_len = 0;
+    c->stream_reasoning_len = 0;
+    if (c->stream_content) c->stream_content[0] = '\0';
+    if (c->stream_reasoning) c->stream_reasoning[0] = '\0';
+    c->stream_err[0] = '\0';
+    c->stream_model_used[0] = '\0';
+    c->stream_finish_reason[0] = '\0';
+    c->stream_title[0] = '\0';
+    c->stream_source_count = 0;
+    c->req_start_ms = now;
+    c->think_start_ms = now;
+    c->think_end_ms = 0;
+    c->last_stream_render_ms = 0;
+    pthread_mutex_unlock(&c->mu);
+
+    c->state = AI_ST_THINKING;
+    c->auto_scroll = true;
+    sync_input_bar_ui(c);
+    update_state_ui(c, now);
+    scroll_chat_to_bottom(c);
+
+    pthread_t th;
+    if (pthread_create(&th, NULL, ai_stream_worker, job) == 0) {
+        pthread_detach(th);
+    } else {
+        free_stream_job(job);
+        pthread_mutex_lock(&c->mu);
+        c->ai_busy = false;
+        pthread_mutex_unlock(&c->mu);
+        c->state = AI_ST_ERROR;
+        sync_input_bar_ui(c);
+        update_state_ui(c, a7_app_now_ms());
+    }
+}
+
+static void regenerate_last_reply(ai_client_t *c) {
+    if (!c) return;
+    if (c->state == AI_ST_THINKING || c->state == AI_ST_STREAMING) {
+        a7_app_toast(c->app, "正在生成中，请先停止", 1100);
+        return;
+    }
+    stop_tts_playback(c, false);
+
+    (void)a7_ai_config_load(A7OS_AI_CONF_PATH, &c->ai_cfg);
+    if (!a7_ai_config_is_ready(&c->ai_cfg)) {
+        a7_app_toast(c->app, "请先配置 AI 接口地址与 API Key", 1800);
+        open_settings_modal(c);
+        return;
+    }
+
+    if (c->sess.msg_count == 0) return;
+    if (c->sess.msgs[c->sess.msg_count - 1u].role == A7_AI_ROLE_ASSISTANT) {
+        (void)a7_ai_session_pop_last(&c->sess);
+    }
+    if (c->sess.msg_count == 0 ||
+        c->sess.msgs[c->sess.msg_count - 1u].role != A7_AI_ROLE_USER) {
+        a7_app_toast(c->app, "未找到上一条用户提问", 1200);
+        return;
+    }
+
+    char img_path[256];
+    copy_str(img_path, sizeof(img_path),
+             c->sess.msgs[c->sess.msg_count - 1u].image_path);
+    (void)a7_ai_store_save(NULL, &c->sess);
+    rebuild_chat_list(c);
+    launch_stream_for_session(c, img_path);
+}
+
 static void send_user_message(ai_client_t *c, const char *override_text) {
     if (!c) return;
     close_transient_menus(c);
@@ -1833,6 +2375,7 @@ static void send_user_message(ai_client_t *c, const char *override_text) {
         a7_app_toast(c->app, "正在中断生成...", 1000);
         return;
     }
+    stop_tts_playback(c, false);
 
     (void)a7_ai_config_load(A7OS_AI_CONF_PATH, &c->ai_cfg);
     if (!a7_ai_config_is_ready(&c->ai_cfg)) {
@@ -1893,91 +2436,9 @@ static void send_user_message(ai_client_t *c, const char *override_text) {
     pthread_mutex_unlock(&c->mu);
     sync_attach_bar_ui(c);
 
-    /* Append user bubble & live assistant bubble */
+    /* Append user bubble & start live assistant stream */
     add_user_bubble(c, final_text, img_path[0] ? img_path : NULL);
-    c->live_think_fold = create_assistant_bubble(c, "", "", 0, 0, true,
-                                                 &c->live_card, &c->live_body_cont, &c->live_meta_lbl);
-
-    /* Prepare multi-turn request job on heap (system prompt + up to 12 recent turns) */
-    ai_stream_job_t *job = (ai_stream_job_t *)calloc(1, sizeof(*job));
-    if (!job) {
-        a7_app_toast(c->app, "内存不足，无法发起请求", 1600);
-        return;
-    }
-    job->c = c;
-    job->cfg = c->ai_cfg;
-
-    /* System prompt from active scene */
-    const char *sys_p = a7_ai_scene_prompt(c->sess.scene);
-    job->owned_texts[0] = strdup(sys_p ? sys_p : "");
-    job->msgs[0].role = A7_AI_ROLE_SYSTEM;
-    job->msgs[0].content = job->owned_texts[0];
-    job->msg_count = 1u;
-
-    size_t start_idx = (c->sess.msg_count > AI_MAX_CONTEXT_MSGS)
-                           ? (c->sess.msg_count - AI_MAX_CONTEXT_MSGS)
-                           : 0u;
-    for (size_t i = start_idx; i < c->sess.msg_count && job->msg_count < AI_MAX_CONTEXT_MSGS + 1u; i++) {
-        const a7_ai_chat_msg_t *m = &c->sess.msgs[i];
-        if (m->role != A7_AI_ROLE_USER && m->role != A7_AI_ROLE_ASSISTANT) continue;
-        char *dup = strdup(m->content ? m->content : "");
-        if (!dup) continue;
-        size_t slot = job->msg_count++;
-        job->owned_texts[slot] = dup;
-        job->msgs[slot].role = m->role;
-        job->msgs[slot].content = dup;
-        /* Attach Vision image only on the latest turn to save RV1106G RAM & bandwidth */
-        if (i + 1u == c->sess.msg_count && img_path[0] != '\0') {
-            job->owned_img = strdup(img_path);
-            job->msgs[slot].image_path = job->owned_img;
-            job->msgs[slot].image_detail = "auto";
-        }
-    }
-
-    uint64_t now = a7_app_now_ms();
-    pthread_mutex_lock(&c->mu);
-    c->req_gen++;
-    job->gen = c->req_gen;
-    c->ai_busy = true;
-    c->cancel_req = false;
-    c->stream_dirty = false;
-    c->stream_content_dirty = false;
-    c->stream_reason_dirty = false;
-    c->stream_tool_dirty = false;
-    c->stream_tool_event[0] = '\0';
-    c->stream_done = false;
-    c->stream_ok = false;
-    c->stream_cancelled = false;
-    c->stream_content_len = 0;
-    c->stream_reasoning_len = 0;
-    if (c->stream_content) c->stream_content[0] = '\0';
-    if (c->stream_reasoning) c->stream_reasoning[0] = '\0';
-    c->stream_err[0] = '\0';
-    c->stream_model_used[0] = '\0';
-    c->req_start_ms = now;
-    c->think_start_ms = now;
-    c->think_end_ms = 0;
-    c->last_stream_render_ms = 0;
-    pthread_mutex_unlock(&c->mu);
-
-    c->state = AI_ST_THINKING;
-    c->auto_scroll = true;
-    sync_input_bar_ui(c);
-    update_state_ui(c, now);
-    scroll_chat_to_bottom(c);
-
-    pthread_t th;
-    if (pthread_create(&th, NULL, ai_stream_worker, job) == 0) {
-        pthread_detach(th);
-    } else {
-        free_stream_job(job);
-        pthread_mutex_lock(&c->mu);
-        c->ai_busy = false;
-        pthread_mutex_unlock(&c->mu);
-        c->state = AI_ST_ERROR;
-        sync_input_bar_ui(c);
-        update_state_ui(c, a7_app_now_ms());
-    }
+    launch_stream_for_session(c, img_path);
 }
 
 /* ---------------- Async Model List Fetch Worker ---------------- */
@@ -3431,6 +3892,16 @@ static void sync_settings_ui(ai_client_t *c) {
         lv_label_set_text(c->cfg_tog_casr_lbl, c->edit_cfg.cloud_asr ? "云ASR:开" : "云ASR:关");
     }
 
+    bool is_tide = (strcmp(c->edit_cfg.tts_voice, "tide") == 0);
+    if (c->cfg_voice_stella_btn) {
+        lv_obj_set_style_bg_color(c->cfg_voice_stella_btn,
+                                  UI_COLOR(!is_tide ? COL_ACCENT_INDIGO : UI_COL_SURFACE_HI), 0);
+    }
+    if (c->cfg_voice_tide_btn) {
+        lv_obj_set_style_bg_color(c->cfg_voice_tide_btn,
+                                  UI_COLOR(is_tide ? COL_ACCENT_INDIGO : UI_COL_SURFACE_HI), 0);
+    }
+
     if (c->cfg_tog_img_btn && c->cfg_tog_img_lbl) {
         lv_obj_set_style_bg_color(c->cfg_tog_img_btn,
                                   UI_COLOR(c->send_image_default ? UI_COL_GREEN : UI_COL_SURFACE_HI), 0);
@@ -3474,6 +3945,8 @@ static void close_settings_modal(ai_client_t *c) {
         c->cfg_tog_cocr_lbl = NULL;
         c->cfg_tog_casr_btn = NULL;
         c->cfg_tog_casr_lbl = NULL;
+        c->cfg_voice_stella_btn = NULL;
+        c->cfg_voice_tide_btn = NULL;
         c->cfg_tog_img_btn = NULL;
         c->cfg_tog_img_lbl = NULL;
         c->cfg_tog_multi_btn = NULL;
@@ -3530,6 +4003,15 @@ static void on_cfg_ds_tool_click(lv_event_t *e) {
     sync_settings_ui(c);
 }
 
+static void on_cfg_voice_click(lv_event_t *e) {
+    ai_client_t *c = g_ai;
+    int which = (int)(intptr_t)lv_event_get_user_data(e);
+    if (!c) return;
+    copy_str(c->edit_cfg.tts_voice, sizeof(c->edit_cfg.tts_voice),
+             (which == 1) ? "tide" : "stella");
+    sync_settings_ui(c);
+}
+
 static void on_cfg_preset_click(lv_event_t *e) {
     ai_client_t *c = g_ai;
     size_t idx = (size_t)(uintptr_t)lv_event_get_user_data(e);
@@ -3538,6 +4020,10 @@ static void on_cfg_preset_click(lv_event_t *e) {
     copy_str(c->edit_cfg.base_url, sizeof(c->edit_cfg.base_url), g_presets[idx].base_url);
     copy_str(c->edit_cfg.model, sizeof(c->edit_cfg.model), g_presets[idx].model);
     copy_str(c->edit_cfg.vision_model, sizeof(c->edit_cfg.vision_model), g_presets[idx].vision_model);
+    if (a7_ai_is_deepseek_url(c->edit_cfg.base_url) &&
+        (c->edit_cfg.tts_voice[0] == '\0' || strcmp(c->edit_cfg.tts_voice, "alloy") == 0)) {
+        copy_str(c->edit_cfg.tts_voice, sizeof(c->edit_cfg.tts_voice), "stella");
+    }
     sync_settings_ui(c);
 
     char tip[64];
@@ -3880,6 +4366,25 @@ static void open_settings_modal(ai_client_t *c) {
     c->cfg_tog_casr_btn   = make_btn(drow, 102, 22, "云ASR:开", COL_ACCENT_INDIGO, UI_COL_TEXT, 8,
                                      on_cfg_ds_tool_click, (void *)(intptr_t)3, &c->cfg_tog_casr_lbl);
 
+    /* 3c. DeepSeek TTS voice selector (stella / tide) */
+    lv_obj_t *vrow = lv_obj_create(body);
+    ui_style_clear_container(vrow);
+    lv_obj_set_size(vrow, LV_PCT(100), 26);
+    lv_obj_set_flex_flow(vrow, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(vrow, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(vrow, 6, 0);
+
+    lv_obj_t *vlbl = lv_label_create(vrow);
+    lv_obj_set_width(vlbl, 68);
+    lv_obj_set_style_text_font(vlbl, UI_FONT_14, 0);
+    lv_obj_set_style_text_color(vlbl, UI_COLOR(UI_COL_MUTED), 0);
+    lv_label_set_text(vlbl, "朗读音色");
+
+    c->cfg_voice_stella_btn = make_btn(vrow, 152, 22, "海星女声(stella)", COL_ACCENT_INDIGO, UI_COL_TEXT, 8,
+                                       on_cfg_voice_click, (void *)(intptr_t)0, NULL);
+    c->cfg_voice_tide_btn   = make_btn(vrow, 140, 22, "暗潮男声(tide)", UI_COL_SURFACE_HI, UI_COL_TEXT, 8,
+                                       on_cfg_voice_click, (void *)(intptr_t)1, NULL);
+
     /* 4. Scan & Multimodal toggles */
     lv_obj_t *trow = lv_obj_create(body);
     ui_style_clear_container(trow);
@@ -4077,9 +4582,15 @@ static void handle_stream_tick(ai_client_t *c, uint64_t now_ms) {
     uint32_t elapsed_ms = 0;
     int tokens = 0;
     char model_used[96];
+    char finish_reason[32];
+    char gen_title[128];
     char err_msg[256];
     char tool_ev[64];
+    a7_ai_source_t *sources_snap = NULL;
+    size_t source_count = 0;
     model_used[0] = '\0';
+    finish_reason[0] = '\0';
+    gen_title[0] = '\0';
     err_msg[0] = '\0';
     tool_ev[0] = '\0';
     uint64_t t_start = c->think_start_ms;
@@ -4118,7 +4629,20 @@ static void handle_stream_tick(ai_client_t *c, uint64_t now_ms) {
             elapsed_ms = c->stream_elapsed_ms;
             tokens = c->stream_tokens;
             copy_str(model_used, sizeof(model_used), c->stream_model_used);
+            copy_str(finish_reason, sizeof(finish_reason), c->stream_finish_reason);
+            copy_str(gen_title, sizeof(gen_title), c->stream_title);
             copy_str(err_msg, sizeof(err_msg), c->stream_err);
+            source_count = c->stream_source_count;
+            if (source_count > A7_AI_MAX_SOURCES) source_count = A7_AI_MAX_SOURCES;
+            if (source_count > 0) {
+                sources_snap = (a7_ai_source_t *)calloc(source_count, sizeof(a7_ai_source_t));
+                if (sources_snap) {
+                    memcpy(sources_snap, c->stream_sources,
+                           source_count * sizeof(a7_ai_source_t));
+                } else {
+                    source_count = 0;
+                }
+            }
         }
     }
     pthread_mutex_unlock(&c->mu);
@@ -4179,15 +4703,37 @@ static void handle_stream_tick(ai_client_t *c, uint64_t now_ms) {
     if (done) {
         c->last_elapsed_ms = elapsed_ms ? elapsed_ms
                                         : ((now_ms >= r_start) ? (uint32_t)(now_ms - r_start) : 0u);
+        bool is_filtered = (!cancelled) &&
+                           (strcmp(finish_reason, "content_filter") == 0 ||
+                            strcmp(finish_reason, "refusal") == 0);
         if (cancelled) {
             c->state = AI_ST_CANCELLED;
-        } else if (ok) {
+        } else if (ok || is_filtered) {
             c->state = AI_ST_DONE;
         } else {
             c->state = AI_ST_ERROR;
         }
 
-        if (!ok && !cancelled && content_len == 0 && c->live_body_cont) {
+        if (is_filtered) {
+            static const char *k_filter_tip = "该内容触发模型安全审核，请调整提问后重试。";
+            if (content_len > 0 && content_snap) {
+                size_t new_len = content_len + 2u + strlen(k_filter_tip);
+                char *merged = (char *)malloc(new_len + 1u);
+                if (merged) {
+                    snprintf(merged, new_len + 1u, "%s\n\n%s", content_snap, k_filter_tip);
+                    free(content_snap);
+                    content_snap = merged;
+                    content_len = strlen(content_snap);
+                }
+            } else {
+                free(content_snap);
+                content_snap = strdup(k_filter_tip);
+                content_len = content_snap ? strlen(content_snap) : 0u;
+            }
+            if (c->live_body_cont && content_snap) {
+                a7_ai_md_render_into(c->live_body_cont, content_snap, false);
+            }
+        } else if (!ok && !cancelled && content_len == 0 && c->live_body_cont) {
             char errmd[384];
             snprintf(errmd, sizeof(errmd),
                      "**请求失败**：%s\n\n请检查 Wi-Fi 连接或在右上角「设置」中确认 Base URL、API Key 与模型名称。",
@@ -4203,8 +4749,23 @@ static void handle_stream_tick(ai_client_t *c, uint64_t now_ms) {
                 snprintf(meta, sizeof(meta), "已中断 · %u.%us",
                          (unsigned)(c->last_elapsed_ms / 1000u),
                          (unsigned)((c->last_elapsed_ms % 1000u) / 100u));
+            } else if (is_filtered) {
+                snprintf(meta, sizeof(meta), "安全审核 · %u.%us",
+                         (unsigned)(c->last_elapsed_ms / 1000u),
+                         (unsigned)((c->last_elapsed_ms % 1000u) / 100u));
             } else if (ok) {
-                if (tokens > 0) {
+                int c_hit = c->stream_cache_hit;
+                int c_tot = c->stream_prompt_tokens > 0
+                                ? c->stream_prompt_tokens
+                                : (c_hit + c->stream_cache_miss);
+                int c_pct = (c_hit > 0 && c_tot > 0) ? ((c_hit * 100) / c_tot) : 0;
+                if (tokens > 0 && c_hit > 0) {
+                    snprintf(meta, sizeof(meta), "%s · %u.%us · %d tok · 缓存%d%%",
+                             model_used[0] ? model_used : c->ai_cfg.model,
+                             (unsigned)(c->last_elapsed_ms / 1000u),
+                             (unsigned)((c->last_elapsed_ms % 1000u) / 100u),
+                             tokens, c_pct);
+                } else if (tokens > 0) {
                     snprintf(meta, sizeof(meta), "%s · %u.%us · %d tok",
                              model_used[0] ? model_used : c->ai_cfg.model,
                              (unsigned)(c->last_elapsed_ms / 1000u),
@@ -4227,13 +4788,49 @@ static void handle_stream_tick(ai_client_t *c, uint64_t now_ms) {
             c->live_think_fold->is_live = false;
         }
 
-        /* Persist completed/partial assistant reply to disk */
+        /* Update session title if DeepSeek returned a generated conversation title */
+        bool title_updated = false;
+        if (gen_title[0] != '\0') {
+            size_t tlen = strlen(gen_title);
+            if (tlen >= sizeof(c->sess.title)) {
+                tlen = sizeof(c->sess.title) - 1u;
+                while (tlen > 0 && ((unsigned char)gen_title[tlen] & 0xC0u) == 0x80u) tlen--;
+            }
+            if (tlen > 0) {
+                memcpy(c->sess.title, gen_title, tlen);
+                c->sess.title[tlen] = '\0';
+                title_updated = true;
+            }
+        }
+
+        /* Persist completed/partial assistant reply & sources to disk */
+        size_t saved_idx = SIZE_MAX;
         if (content_len > 0 || reason_len > 0) {
-            (void)a7_ai_session_append_msg(&c->sess, A7_AI_ROLE_ASSISTANT,
-                                           content_snap ? content_snap : "",
-                                           reason_snap,
-                                           NULL, think_ms, tokens);
+            if (a7_ai_session_append_msg(&c->sess, A7_AI_ROLE_ASSISTANT,
+                                         content_snap ? content_snap : "",
+                                         reason_snap,
+                                         NULL, think_ms, tokens) &&
+                c->sess.msg_count > 0) {
+                saved_idx = c->sess.msg_count - 1u;
+                if (sources_snap && source_count > 0) {
+                    (void)a7_ai_session_set_msg_sources(&c->sess, saved_idx,
+                                                        sources_snap, source_count);
+                }
+            }
             (void)a7_ai_store_save(NULL, &c->sess);
+        } else if (title_updated) {
+            (void)a7_ai_store_save(NULL, &c->sess);
+        }
+
+        /* Attach collapsible reference sources card + [朗读]/[重答] action bar to completed bubble */
+        if (c->live_card) {
+            if (sources_snap && source_count > 0) {
+                add_assistant_sources_card(c->live_card, sources_snap, source_count);
+            }
+            if (c->live_meta_lbl) {
+                lv_obj_move_foreground(c->live_meta_lbl);
+            }
+            add_assistant_action_bar(c, c->live_card, saved_idx, true);
         }
 
         c->live_card = NULL;
@@ -4249,6 +4846,7 @@ static void handle_stream_tick(ai_client_t *c, uint64_t now_ms) {
         scroll_chat_to_bottom(c);
     }
 
+    free(sources_snap);
     free(content_snap);
     free(reason_snap);
 }
@@ -4332,6 +4930,18 @@ static void on_app_tick(a7_app_t *app, uint64_t now_ms, void *ud) {
         cloud_ocr_res = c->cloud_ocr_res;
         c->cloud_ocr_res = NULL;
         c->cloud_ocr_done = false;
+    }
+
+    bool tts_done = c->tts_done;
+    bool tts_ok = false;
+    bool tts_was_cancelled = false;
+    char tts_err[160];
+    tts_err[0] = '\0';
+    if (tts_done) {
+        tts_ok = c->tts_ok;
+        tts_was_cancelled = c->tts_was_cancelled;
+        copy_str(tts_err, sizeof(tts_err), c->tts_err);
+        c->tts_done = false;
     }
 
     bool ocr_busy_now = c->ocr_busy;
@@ -4540,6 +5150,20 @@ static void on_app_tick(a7_app_t *app, uint64_t now_ms, void *ud) {
         }
     }
 
+    /* 5c2. Handle async TTS speech playback completion */
+    if (tts_done) {
+        if (c->tts_active_ctx) {
+            set_tts_btn_visual(c->tts_active_ctx, false);
+            c->tts_active_ctx = NULL;
+        }
+        if (!tts_ok && !tts_was_cancelled) {
+            char msg[192];
+            snprintf(msg, sizeof(msg), "朗读失败: %.120s",
+                     tts_err[0] ? tts_err : "语音合成或播放失败");
+            a7_app_toast(c->app, msg, 1800);
+        }
+    }
+
     /* 5d. Refresh DeepSeek Beijing peak/off-peak badge every 30s */
     if (now_ms >= c->last_pricing_tick_ms + 30000u) {
         c->last_pricing_tick_ms = now_ms;
@@ -4589,21 +5213,23 @@ static void build_ui(ai_client_t *c) {
     a7_app_set_status(c->app, "控制", UI_COL_MUTED);
 
     lv_obj_t *tb = a7_app_topbar_center(c->app);
-    lv_obj_set_size(tb, 434, 24);
-    lv_obj_align(tb, LV_ALIGN_LEFT_MID, 140, 0);
+    lv_obj_set_size(tb, 444, 24);
+    lv_obj_align(tb, LV_ALIGN_LEFT_MID, 136, 0);
     lv_obj_set_flex_flow(tb, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(tb, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_style_pad_column(tb, 4, 0);
 
     lv_obj_t *tb_left = lv_obj_create(tb);
     ui_style_clear_container(tb_left);
-    lv_obj_set_size(tb_left, LV_SIZE_CONTENT, 24);
+    lv_obj_set_height(tb_left, 24);
+    lv_obj_set_flex_grow(tb_left, 1);
+    lv_obj_set_style_clip_corner(tb_left, true, 0);
     lv_obj_set_flex_flow(tb_left, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(tb_left, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_style_pad_column(tb_left, 4, 0);
 
     /* Scene capsule button */
-    c->btn_scene = make_btn(tb_left, 64, 22, "搜题 ▾", COL_ACCENT_INDIGO, UI_COL_TEXT, 11,
+    c->btn_scene = make_btn(tb_left, 56, 22, "搜题▾", COL_ACCENT_INDIGO, UI_COL_TEXT, 11,
                             on_topbar_scene_click, c, &c->lbl_scene);
 
     /* State + elapsed indicator capsule */
@@ -4650,9 +5276,9 @@ static void build_ui(ai_client_t *c) {
     lv_obj_set_flex_align(tb_right, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_style_pad_column(tb_right, 3, 0);
 
-    make_btn(tb_right, 44, 22, "会话", UI_COL_SURFACE_HI, UI_COL_TEXT, 10, on_topbar_sess_click, c, NULL);
-    make_btn(tb_right, 44, 22, "新聊", UI_COL_SURFACE_HI, UI_COL_TEXT, 10, on_topbar_new_click,  c, NULL);
-    make_btn(tb_right, 44, 22, "设置", UI_COL_SURFACE_HI, UI_COL_TEXT, 10, on_topbar_cfg_click,  c, NULL);
+    make_btn(tb_right, 42, 22, "会话", UI_COL_SURFACE_HI, UI_COL_TEXT, 10, on_topbar_sess_click, c, NULL);
+    make_btn(tb_right, 42, 22, "新聊", UI_COL_SURFACE_HI, UI_COL_TEXT, 10, on_topbar_new_click,  c, NULL);
+    make_btn(tb_right, 42, 22, "设置", UI_COL_SURFACE_HI, UI_COL_TEXT, 10, on_topbar_cfg_click,  c, NULL);
 
     /* 2. Main Content Container (640 x 144) */
     lv_obj_t *root = a7_app_content(c->app);
@@ -4878,6 +5504,7 @@ int main(void) {
 
     /* Clean shutdown */
     g_ai->cancel_req = true;
+    g_ai->tts_cancel = true;
     stop_scanner(g_ai);
     a7_scanner_set_led(0);
     if (g_ai->rec) {
@@ -4887,7 +5514,8 @@ int main(void) {
 
     pthread_mutex_lock(&g_ai->mu);
     bool workers_busy = g_ai->ocr_busy || g_ai->ai_busy || g_ai->asr_busy ||
-                        g_ai->models_busy || g_ai->bal_busy || g_ai->cloud_ocr_busy;
+                        g_ai->models_busy || g_ai->bal_busy || g_ai->cloud_ocr_busy ||
+                        g_ai->tts_busy;
     pthread_mutex_unlock(&g_ai->mu);
 
     a7_app_deinit(g_ai->app);

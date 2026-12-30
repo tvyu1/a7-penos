@@ -79,12 +79,14 @@ static void print_result_json(const a7_ai_result_t *r) {
 
     printf("{\"ok\":%s,\"http_status\":%d,\"elapsed_ms\":%u,\"first_token_ms\":%u,"
            "\"model\":\"%s\",\"finish_reason\":\"%s\","
-           "\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d},"
+           "\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d,"
+           "\"prompt_cache_hit_tokens\":%d,\"prompt_cache_miss_tokens\":%d},"
            "\"content\":\"%s\",\"reasoning_content\":\"%s\",\"error\":\"%s\"}\n",
            r->ok ? "true" : "false",
            r->http_status, r->elapsed_ms, r->first_token_ms,
            esc_m, esc_f,
            r->prompt_tokens, r->completion_tokens, r->total_tokens,
+           r->prompt_cache_hit_tokens, r->prompt_cache_miss_tokens,
            esc_c ? esc_c : "", esc_r ? esc_r : "", esc_e);
     free(esc_c);
     free(esc_r);
@@ -294,18 +296,20 @@ int main(int argc, char **argv) {
         if (model_override) snprintf(cfg.model, sizeof(cfg.model), "%s", model_override);
         if (model_override) snprintf(cfg.vision_model, sizeof(cfg.vision_model), "%s", model_override);
         cli_stream_ctx_t sctx = { show_reasoning, false, false };
-        a7_ai_result_t res;
+        a7_ai_result_t *res = (a7_ai_result_t *)calloc(1, sizeof(*res));
+        if (!res) return 1;
         bool ok = a7_ai_ask_study_bundle(&cfg, study_path, study_q, study_include_img,
                                          (!json_out && cfg.stream) ? on_cli_delta : NULL,
-                                         &sctx, &res);
+                                         &sctx, res);
         if (json_out) {
-            print_result_json(&res);
+            print_result_json(res);
         } else {
             if (sctx.printed_any) putchar('\n');
-            else if (ok && res.content) printf("%s\n", res.content);
-            else fprintf(stderr, "Error: %s\n", res.error);
+            else if (ok && res->content) printf("%s\n", res->content);
+            else fprintf(stderr, "Error: %s\n", res->error);
         }
-        a7_ai_result_free(&res);
+        a7_ai_result_free(res);
+        free(res);
         return ok ? 0 : 1;
     }
 
@@ -336,16 +340,18 @@ int main(int argc, char **argv) {
 
         bool do_live_print = (!json_out) && ((req.stream < 0) ? cfg.stream : (req.stream != 0));
         cli_stream_ctx_t sctx = { show_reasoning, false, false };
-        a7_ai_result_t res;
-        bool ok = a7_ai_chat_complete(&cfg, &req, do_live_print ? on_cli_delta : NULL, &sctx, &res);
+        a7_ai_result_t *res = (a7_ai_result_t *)calloc(1, sizeof(*res));
+        if (!res) return 1;
+        bool ok = a7_ai_chat_complete(&cfg, &req, do_live_print ? on_cli_delta : NULL, &sctx, res);
         if (json_out) {
-            print_result_json(&res);
+            print_result_json(res);
         } else {
             if (sctx.printed_any) putchar('\n');
-            else if (ok && res.content) printf("%s\n", res.content);
-            else fprintf(stderr, "Error: %s\n", res.error);
+            else if (ok && res->content) printf("%s\n", res->content);
+            else fprintf(stderr, "Error: %s\n", res->error);
         }
-        a7_ai_result_free(&res);
+        a7_ai_result_free(res);
+        free(res);
         return ok ? 0 : 1;
     }
 

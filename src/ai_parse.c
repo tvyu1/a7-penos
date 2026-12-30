@@ -397,12 +397,38 @@ bool a7_ai_build_origin_url(const char *base_url, const char *abs_path,
 
 const char *a7_ai_role_name(a7_ai_role_t role) {
     switch (role) {
-    case A7_AI_ROLE_SYSTEM:    return "system";
-    case A7_AI_ROLE_USER:      return "user";
-    case A7_AI_ROLE_ASSISTANT: return "assistant";
-    case A7_AI_ROLE_TOOL:      return "tool";
-    default:                   return "user";
+    case A7_AI_ROLE_SYSTEM:          return "system";
+    case A7_AI_ROLE_USER:            return "user";
+    case A7_AI_ROLE_ASSISTANT:       return "assistant";
+    case A7_AI_ROLE_TOOL:            return "tool";
+    case A7_AI_ROLE_LATEST_REMINDER: return "latest_reminder";
+    default:                         return "user";
     }
+}
+
+void a7_ai_format_latest_reminder(int64_t unix_sec_utc,
+                                  const char *location,
+                                  char *out,
+                                  size_t out_sz) {
+    if (!out || out_sz == 0) return;
+    if (unix_sec_utc <= 0) {
+        unix_sec_utc = (int64_t)time(NULL);
+    }
+    time_t bj_sec = (time_t)(unix_sec_utc + 8LL * 3600LL);
+    struct tm tm_bj;
+    memset(&tm_bj, 0, sizeof(tm_bj));
+    (void)gmtime_r(&bj_sec, &tm_bj);
+
+    static const char *const k_weekdays[7] = {
+        "星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"
+    };
+    int wd = (tm_bj.tm_wday >= 0 && tm_bj.tm_wday <= 6) ? tm_bj.tm_wday : 0;
+    snprintf(out, out_sz, "%04d-%02d-%02d,%s,%s,App,中文",
+             tm_bj.tm_year + 1900,
+             tm_bj.tm_mon + 1,
+             tm_bj.tm_mday,
+             k_weekdays[wd],
+             location ? location : "");
 }
 
 void a7_ai_request_init(a7_ai_request_t *req) {
@@ -562,6 +588,9 @@ char *a7_ai_build_chat_json(const a7_ai_config_t *cfg, const a7_ai_request_t *re
             if (do_search && do_fetch) sb_append_char(&sb, ',');
             if (do_fetch) sb_append_str(&sb, "{\"type\":\"deepseek_read_url\"}");
             sb_append_char(&sb, ']');
+        }
+        if (req->enable_title) {
+            sb_append_str(&sb, ",\"title\":{\"enabled\":true}");
         }
     } else {
         if (norm_effort &&
@@ -828,7 +857,8 @@ bool a7_ai_parse_error_json(const char *json, char *out_err, size_t err_sz) {
     return false;
 }
 
-static void parse_usage_obj(const char *root, int *pt, int *ct, int *tt) {
+static void parse_usage_obj(const char *root, int *pt, int *ct, int *tt,
+                            int *cache_hit, int *cache_miss) {
     const char *uv = json_obj_get(root, "usage");
     if (!uv) return;
     uv = skip_ws(uv);
@@ -837,6 +867,24 @@ static void parse_usage_obj(const char *root, int *pt, int *ct, int *tt) {
     if ((v = json_obj_get(uv, "prompt_tokens")) != NULL) (void)json_val_to_int(v, pt);
     if ((v = json_obj_get(uv, "completion_tokens")) != NULL) (void)json_val_to_int(v, ct);
     if ((v = json_obj_get(uv, "total_tokens")) != NULL) (void)json_val_to_int(v, tt);
+    if (cache_hit) {
+        if ((v = json_obj_get(uv, "prompt_cache_hit_tokens")) != NULL) {
+            (void)json_val_to_int(v, cache_hit);
+        } else {
+            const char *det = json_obj_get(uv, "prompt_tokens_details");
+            if (det && *skip_ws(det) == '{') {
+                const char *cv = json_obj_get(skip_ws(det), "cached_tokens");
+                if (cv) (void)json_val_to_int(cv, cache_hit);
+            }
+        }
+    }
+    if (cache_miss) {
+        if ((v = json_obj_get(uv, "prompt_cache_miss_tokens")) != NULL) {
+            (void)json_val_to_int(v, cache_miss);
+        } else if (cache_hit && *pt > 0 && *cache_hit >= 0 && *pt >= *cache_hit) {
+            *cache_miss = *pt - *cache_hit;
+        }
+    }
 }
 
 bool a7_ai_parse_chat_json(const char *json, a7_ai_result_t *out) {
@@ -849,7 +897,8 @@ bool a7_ai_parse_chat_json(const char *json, a7_ai_result_t *out) {
 
     const char *mv = json_obj_get(json, "model");
     if (mv) (void)json_val_to_cstr(mv, out->model_used, sizeof(out->model_used));
-    parse_usage_obj(json, &out->prompt_tokens, &out->completion_tokens, &out->total_tokens);
+    parse_usage_obj(json, &out->prompt_tokens, &out->completion_tokens, &out->total_tokens,
+                    &out->prompt_cache_hit_tokens, &out->prompt_cache_miss_tokens);
 
     const char *choices = json_obj_get(json, "choices");
     const char *c0 = choices ? json_arr_get(choices, 0) : NULL;
@@ -892,6 +941,11 @@ bool a7_ai_parse_chat_json(const char *json, a7_ai_result_t *out) {
             sb_free(&sb);
         }
     }
+
+    const char *tv = json_obj_get(msg, "title");
+    if (!tv) tv = json_obj_get(c0, "title");
+    if (!tv) tv = json_obj_get(json, "title");
+    if (tv) (void)json_val_to_cstr(tv, out->title, sizeof(out->title));
 
     out->ok = (out->content != NULL && out->content[0] != '\0') ||
               (out->reasoning_content != NULL && out->reasoning_content[0] != '\0');
@@ -985,7 +1039,7 @@ bool a7_ai_parse_deepseek_ocr_json(const char *json, a7_ai_ocr_result_t *out) {
     }
 
     int pt = 0, ct = 0, tt = 0;
-    parse_usage_obj(json, &pt, &ct, &tt);
+    parse_usage_obj(json, &pt, &ct, &tt, NULL, NULL);
     if (tt == 0) {
         const char *tv = json_obj_get(json, "total_tokens");
         if (tv) (void)json_val_to_int(tv, &tt);
@@ -1285,9 +1339,14 @@ struct a7_ai_sse {
     char            model_used[96];
     char            finish_reason[32];
     char            error[256];
+    char            title[128];
+    size_t          source_count;
+    a7_ai_source_t  sources[A7_AI_MAX_SOURCES];
     int             prompt_tokens;
     int             completion_tokens;
     int             total_tokens;
+    int             prompt_cache_hit_tokens;
+    int             prompt_cache_miss_tokens;
     bool            saw_sse;
     bool            saw_done;
     bool            cancelled;
@@ -1364,8 +1423,82 @@ a7_ai_sse_t *a7_ai_sse_create(a7_ai_stream_cb cb, void *ud) {
     return sse;
 }
 
+static void sse_append_title(a7_ai_sse_t *sse, const char *s, size_t len) {
+    if (!sse || !s || len == 0) return;
+    size_t cur = strlen(sse->title);
+    if (cur + 1u >= sizeof(sse->title)) return;
+    size_t avail = sizeof(sse->title) - 1u - cur;
+    size_t take = (len <= avail) ? len : avail;
+    if (take < len) {
+        while (take > 0 && ((unsigned char)s[take] & 0xC0u) == 0x80u) {
+            take--;
+        }
+    }
+    if (take == 0) return;
+    memcpy(sse->title + cur, s, take);
+    sse->title[cur + take] = '\0';
+}
+
+static void extract_server_tool_sources(const char *ste, a7_ai_sse_t *sse) {
+    if (!ste || !sse || sse->source_count >= A7_AI_MAX_SOURCES) return;
+    ste = skip_ws(ste);
+    if (*ste != '{') return;
+
+    const char *srcs = json_obj_get(ste, "sources");
+    if (!srcs) {
+        static const char *const k_nested[4] = { "result", "data", "output", "tool_result" };
+        for (size_t i = 0; i < 4u && !srcs; i++) {
+            const char *sub = json_obj_get(ste, k_nested[i]);
+            if (sub && *skip_ws(sub) == '{') {
+                srcs = json_obj_get(sub, "sources");
+            }
+        }
+    }
+    if (!srcs) return;
+
+    const char *p = skip_ws(srcs);
+    if (*p != '[') return;
+    p = skip_ws(p + 1);
+
+    while (*p && *p != ']' && sse->source_count < A7_AI_MAX_SOURCES) {
+        if (*p == '{') {
+            char url[256] = {0};
+            const char *uv = json_obj_get(p, "url");
+            if (!uv) uv = json_obj_get(p, "link");
+            if (uv && json_val_to_cstr(uv, url, sizeof(url)) && url[0] != '\0') {
+                bool dup = false;
+                for (size_t k = 0; k < sse->source_count; k++) {
+                    if (strcmp(sse->sources[k].url, url) == 0) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) {
+                    a7_ai_source_t *dst = &sse->sources[sse->source_count];
+                    memset(dst, 0, sizeof(*dst));
+                    snprintf(dst->url, sizeof(dst->url), "%s", url);
+                    const char *tv = json_obj_get(p, "title");
+                    if (!tv) tv = json_obj_get(p, "name");
+                    if (tv) (void)json_val_to_cstr(tv, dst->title, sizeof(dst->title));
+                    const char *sv = json_obj_get(p, "site_name");
+                    if (!sv) sv = json_obj_get(p, "site");
+                    if (!sv) sv = json_obj_get(p, "domain");
+                    if (!sv) sv = json_obj_get(p, "source");
+                    if (sv) (void)json_val_to_cstr(sv, dst->site_name, sizeof(dst->site_name));
+                    sse->source_count++;
+                }
+            }
+        }
+        p = skip_json_value(p);
+        if (!p) break;
+        p = skip_ws(p);
+        if (*p == ',') p = skip_ws(p + 1);
+    }
+}
+
 static void extract_server_tool_event(const char *root, const char *c0,
-                                      const char *delta, char *out, size_t out_sz) {
+                                      const char *delta, a7_ai_sse_t *sse,
+                                      char *out, size_t out_sz) {
     if (!out || out_sz == 0) return;
     out[0] = '\0';
 
@@ -1376,6 +1509,10 @@ static void extract_server_tool_event(const char *root, const char *c0,
 
     ste = skip_ws(ste);
     if (*ste != '{') return;
+
+    if (sse) {
+        extract_server_tool_sources(ste, sse);
+    }
 
     char ev_type[48] = {0};
     char tool_name[64] = {0};
@@ -1455,7 +1592,10 @@ static bool sse_process_line(a7_ai_sse_t *sse, const char *line, size_t len) {
             d.prompt_tokens = sse->prompt_tokens;
             d.completion_tokens = sse->completion_tokens;
             d.total_tokens = sse->total_tokens;
+            d.prompt_cache_hit_tokens = sse->prompt_cache_hit_tokens;
+            d.prompt_cache_miss_tokens = sse->prompt_cache_miss_tokens;
             d.tool_event = "";
+            d.title = "";
             if (!sse->cb(&d, sse->ud)) {
                 sse->cancelled = true;
                 keep = false;
@@ -1481,12 +1621,14 @@ static bool sse_process_line(a7_ai_sse_t *sse, const char *line, size_t len) {
     if (mv && sse->model_used[0] == '\0') {
         (void)json_val_to_cstr(mv, sse->model_used, sizeof(sse->model_used));
     }
-    parse_usage_obj(jcopy, &sse->prompt_tokens, &sse->completion_tokens, &sse->total_tokens);
+    parse_usage_obj(jcopy, &sse->prompt_tokens, &sse->completion_tokens, &sse->total_tokens,
+                    &sse->prompt_cache_hit_tokens, &sse->prompt_cache_miss_tokens);
 
-    strbuf_t raw_dc, dc, dr;
+    strbuf_t raw_dc, dc, dr, dt;
     sb_init(&raw_dc, 64u);
     sb_init(&dc, 64u);
     sb_init(&dr, 64u);
+    sb_init(&dt, 32u);
     char fr[32] = {0};
     char tool_ev[48] = {0};
 
@@ -1506,10 +1648,12 @@ static bool sse_process_line(a7_ai_sse_t *sse, const char *line, size_t len) {
             const char *rv = json_obj_get(delta, "reasoning_content");
             if (!rv) rv = json_obj_get(delta, "reasoning");
             if (rv) (void)json_val_to_strbuf(rv, &dr);
+            const char *tv = json_obj_get(delta, "title");
+            if (tv) (void)json_val_to_strbuf(tv, &dt);
         }
     }
 
-    extract_server_tool_event(jcopy, c0, delta, tool_ev, sizeof(tool_ev));
+    extract_server_tool_event(jcopy, c0, delta, sse, tool_ev, sizeof(tool_ev));
 
     if (raw_dc.len > 0) {
         sse_split_think(sse, raw_dc.data, raw_dc.len, &dc, &dr);
@@ -1517,9 +1661,10 @@ static bool sse_process_line(a7_ai_sse_t *sse, const char *line, size_t len) {
 
     if (dc.len > 0) sb_append_mem(&sse->content_acc, dc.data, dc.len);
     if (dr.len > 0) sb_append_mem(&sse->reasoning_acc, dr.data, dr.len);
+    if (dt.len > 0) sse_append_title(sse, dt.data, dt.len);
 
     bool keep_going = true;
-    if (sse->cb && (dc.len > 0 || dr.len > 0 || fr[0] != '\0' || tool_ev[0] != '\0')) {
+    if (sse->cb && (dc.len > 0 || dr.len > 0 || dt.len > 0 || fr[0] != '\0' || tool_ev[0] != '\0')) {
         a7_ai_delta_t d;
         memset(&d, 0, sizeof(d));
         d.content = dc.data ? dc.data : "";
@@ -1529,7 +1674,10 @@ static bool sse_process_line(a7_ai_sse_t *sse, const char *line, size_t len) {
         d.prompt_tokens = sse->prompt_tokens;
         d.completion_tokens = sse->completion_tokens;
         d.total_tokens = sse->total_tokens;
+        d.prompt_cache_hit_tokens = sse->prompt_cache_hit_tokens;
+        d.prompt_cache_miss_tokens = sse->prompt_cache_miss_tokens;
         d.tool_event = tool_ev;
+        d.title = dt.data ? dt.data : "";
         keep_going = sse->cb(&d, sse->ud);
         if (!keep_going) sse->cancelled = true;
     }
@@ -1537,6 +1685,7 @@ static bool sse_process_line(a7_ai_sse_t *sse, const char *line, size_t len) {
     sb_free(&raw_dc);
     sb_free(&dc);
     sb_free(&dr);
+    sb_free(&dt);
     free(jcopy);
     return keep_going;
 }
@@ -1587,9 +1736,16 @@ bool a7_ai_sse_finish(a7_ai_sse_t *sse, a7_ai_result_t *out) {
 
     snprintf(out->model_used, sizeof(out->model_used), "%s", sse->model_used);
     snprintf(out->finish_reason, sizeof(out->finish_reason), "%s", sse->finish_reason);
+    snprintf(out->title, sizeof(out->title), "%s", sse->title);
+    out->source_count = sse->source_count;
+    if (sse->source_count > 0) {
+        memcpy(out->sources, sse->sources, sse->source_count * sizeof(a7_ai_source_t));
+    }
     out->prompt_tokens = sse->prompt_tokens;
     out->completion_tokens = sse->completion_tokens;
     out->total_tokens = sse->total_tokens;
+    out->prompt_cache_hit_tokens = sse->prompt_cache_hit_tokens;
+    out->prompt_cache_miss_tokens = sse->prompt_cache_miss_tokens;
 
     if (sse->error[0] != '\0') {
         snprintf(out->error, sizeof(out->error), "%s", sse->error);

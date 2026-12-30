@@ -31,15 +31,17 @@ extern "C" {
 #endif
 
 #define A7OS_AI_CONF_PATH        "/userdata/a7os/ai.conf"
-#define A7_AI_MAX_MESSAGES       32u
+#define A7_AI_MAX_MESSAGES       64u
 #define A7_AI_MAX_MODELS         64u
 #define A7_AI_DEFAULT_MAX_IMG    1280u
+#define A7_AI_MAX_SOURCES        8u
 
 typedef enum {
-    A7_AI_ROLE_SYSTEM    = 0,
-    A7_AI_ROLE_USER      = 1,
-    A7_AI_ROLE_ASSISTANT = 2,
-    A7_AI_ROLE_TOOL      = 3,
+    A7_AI_ROLE_SYSTEM          = 0,
+    A7_AI_ROLE_USER            = 1,
+    A7_AI_ROLE_ASSISTANT       = 2,
+    A7_AI_ROLE_TOOL            = 3,
+    A7_AI_ROLE_LATEST_REMINDER = 4,
 } a7_ai_role_t;
 
 typedef enum {
@@ -93,6 +95,7 @@ typedef struct {
     const char            *reasoning_effort; /* NULL -> inherit cfg.reasoning_effort; ""/"off" omits */
     int                    enable_web_search;/* -1 -> inherit cfg.web_search, 0 -> off, 1 -> on */
     int                    enable_web_fetch; /* -1 -> inherit cfg.web_fetch, 0 -> off, 1 -> on */
+    bool                   enable_title;     /* DeepSeek first-turn auto title ("title":{"enabled":true}) */
 } a7_ai_request_t;
 
 typedef struct {
@@ -104,25 +107,39 @@ typedef struct {
     int         completion_tokens;
     int         total_tokens;
     const char *tool_event;        /* Streaming server_tool_event status hint, "" if none */
+    const char *title;             /* Incremental/complete conversation title, "" if none */
+    int         prompt_cache_hit_tokens;
+    int         prompt_cache_miss_tokens;
 } a7_ai_delta_t;
 
 /* Streaming callback invoked per SSE chunk. Return false to cancel request immediately. */
 typedef bool (*a7_ai_stream_cb)(const a7_ai_delta_t *delta, void *ud);
 
 typedef struct {
-    bool     ok;
-    bool     cancelled;
-    int      http_status;          /* HTTP status code (200, 401, 429, ...), 0 if network error */
-    uint32_t elapsed_ms;
-    uint32_t first_token_ms;       /* Time to first streaming token (0 if non-streaming) */
-    int      prompt_tokens;
-    int      completion_tokens;
-    int      total_tokens;
-    char     model_used[96];
-    char     finish_reason[32];
-    char    *content;              /* Heap-allocated full assistant reply (free via a7_ai_result_free) */
-    char    *reasoning_content;    /* Heap-allocated reasoning trace if returned by model */
-    char     error[256];
+    char title[128];
+    char site_name[48];
+    char url[256];
+} a7_ai_source_t;
+
+typedef struct {
+    bool           ok;
+    bool           cancelled;
+    int            http_status;          /* HTTP status code (200, 401, 429, ...), 0 if network error */
+    uint32_t       elapsed_ms;
+    uint32_t       first_token_ms;       /* Time to first streaming token (0 if non-streaming) */
+    int            prompt_tokens;
+    int            completion_tokens;
+    int            total_tokens;
+    int            prompt_cache_hit_tokens;
+    int            prompt_cache_miss_tokens;
+    char           model_used[96];
+    char           finish_reason[32];
+    char          *content;              /* Heap-allocated full assistant reply (free via a7_ai_result_free) */
+    char          *reasoning_content;    /* Heap-allocated reasoning trace if returned by model */
+    char           error[256];
+    char           title[128];
+    size_t         source_count;
+    a7_ai_source_t sources[A7_AI_MAX_SOURCES];
 } a7_ai_result_t;
 
 typedef struct {
@@ -258,6 +275,13 @@ bool a7_ai_deepseek_balance(const a7_ai_config_t *cfg, a7_ai_balance_t *out);
 void a7_ai_deepseek_pricing_now(const char *model,
                                 int64_t unix_sec_utc,
                                 a7_ai_pricing_info_t *out);
+
+/* Format DeepSeek latest_reminder metadata in Beijing time (UTC+8):
+ * "YYYY-MM-DD,星期X,<location>,App,中文" */
+void a7_ai_format_latest_reminder(int64_t unix_sec_utc,
+                                  const char *location,
+                                  char *out,
+                                  size_t out_sz);
 
 /* ---------------- Study Bundle (Scan -> AI Solver) Bridge ---------------- */
 
