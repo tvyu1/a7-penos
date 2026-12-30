@@ -35,6 +35,7 @@
 #include "ui/ui_theme.h"
 
 #include <dirent.h>
+#include <dlfcn.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -42,6 +43,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 /* ---------------- Constants ---------------- */
@@ -114,7 +116,7 @@ typedef struct {
 
 static const ai_preset_t g_presets[] = {
     { "OpenAI",   "https://api.openai.com/v1",                                   "gpt-4o-mini",                 "gpt-4o-mini" },
-    { "DeepSeek", "https://api.deepseek.com/v1",                                 "deepseek-chat",               "" },
+    { "DeepSeek", "https://api.deepseek.com/v1",                                 "deepseek-flash",              "deepseek-flash" },
     { "千问",     "https://dashscope.aliyuncs.com/compatible-mode/v1",           "qwen-plus",                   "qwen-vl-plus" },
     { "硅基",     "https://api.siliconflow.cn/v1",                               "Qwen/Qwen2.5-7B-Instruct",    "Qwen/Qwen2-VL-72B-Instruct" },
     { "Gemini",   "https://generativelanguage.googleapis.com/v1beta/openai",     "gemini-2.5-flash",            "gemini-2.5-flash" },
@@ -218,7 +220,26 @@ typedef struct ai_client {
     size_t        stream_content_len;
     char         *stream_reasoning;
     size_t        stream_reasoning_len;
+    char          stream_tool_event[64];
+    bool          stream_tool_dirty;
     uint64_t      last_stream_render_ms;
+
+    /* Async DeepSeek Cloud OCR state */
+    bool                cloud_ocr_busy;
+    bool                cloud_ocr_done;
+    bool                cloud_ocr_silent;
+    uint32_t            cloud_ocr_gen;
+    uint32_t            cloud_ocr_done_gen;
+    a7_ai_ocr_result_t *cloud_ocr_res;
+
+    /* Async DeepSeek Balance & Peak/Off-Peak pricing state */
+    bool                bal_busy;
+    bool                bal_done;
+    bool                bal_has_data;
+    bool                bal_silent;
+    a7_ai_balance_t     bal_info;
+    a7_ai_balance_t    *bal_res;
+    uint64_t            last_pricing_tick_ms;
 
     /* Async model fetch state */
     bool                models_busy;
@@ -237,6 +258,8 @@ typedef struct ai_client {
     lv_obj_t *pill_state;
     lv_obj_t *dot_state;
     lv_obj_t *lbl_state;
+    lv_obj_t *pill_ds_info;
+    lv_obj_t *lbl_ds_info;
 
     /* Main chat layout widgets */
     lv_obj_t *chat_list;
@@ -259,6 +282,8 @@ typedef struct ai_client {
     /* Attachment bar */
     lv_obj_t *attach_bar;
     lv_obj_t *attach_info_lbl;
+    lv_obj_t *attach_ocr_btn;
+    lv_obj_t *attach_ocr_lbl;
     lv_obj_t *attach_vision_btn;
     lv_obj_t *attach_vision_lbl;
 
@@ -293,13 +318,29 @@ typedef struct ai_client {
     char                 pending_del_id[40];
 
     lv_obj_t *cfg_modal;
+    lv_obj_t *cfg_ds_card;
+    lv_obj_t *cfg_ds_bal_lbl;
+    lv_obj_t *cfg_ds_refresh_btn;
+    lv_obj_t *cfg_ds_refresh_lbl;
+    lv_obj_t *cfg_ds_period_badge;
+    lv_obj_t *cfg_ds_period_lbl;
+    lv_obj_t *cfg_ds_hint_lbl;
+    lv_obj_t *cfg_ds_price_lbl;
     lv_obj_t *cfg_url_lbl;
     lv_obj_t *cfg_key_lbl;
     lv_obj_t *cfg_model_lbl;
     lv_obj_t *cfg_vmodel_lbl;
     lv_obj_t *cfg_fetch_btn;
     lv_obj_t *cfg_fetch_lbl;
-    lv_obj_t *cfg_effort_btns[4];
+    lv_obj_t *cfg_effort_btns[5];
+    lv_obj_t *cfg_tog_search_btn;
+    lv_obj_t *cfg_tog_search_lbl;
+    lv_obj_t *cfg_tog_fetch_btn;
+    lv_obj_t *cfg_tog_fetch_lbl;
+    lv_obj_t *cfg_tog_cocr_btn;
+    lv_obj_t *cfg_tog_cocr_lbl;
+    lv_obj_t *cfg_tog_casr_btn;
+    lv_obj_t *cfg_tog_casr_lbl;
     lv_obj_t *cfg_tog_img_btn;
     lv_obj_t *cfg_tog_img_lbl;
     lv_obj_t *cfg_tog_multi_btn;
@@ -471,11 +512,14 @@ static bool probe_png_dims(const char *path, uint32_t *out_w, uint32_t *out_h) {
 
 /* Forward declarations */
 static void update_state_ui(ai_client_t *c, uint64_t now_ms);
+static void sync_deepseek_topbar_ui(ai_client_t *c);
 static void sync_input_bar_ui(ai_client_t *c);
 static void sync_attach_bar_ui(ai_client_t *c);
 static void sync_scan_banner_ui(ai_client_t *c, uint64_t now_ms);
 static void rebuild_chat_list(ai_client_t *c);
 static void send_user_message(ai_client_t *c, const char *override_text);
+static void launch_balance_fetch(ai_client_t *c, bool use_edit_cfg, bool silent);
+static void launch_cloud_ocr(ai_client_t *c, const char *img_path, bool silent);
 static void open_settings_modal(ai_client_t *c);
 static void open_session_modal(ai_client_t *c);
 static void open_image_preview_modal(ai_client_t *c, const char *path);
@@ -564,12 +608,41 @@ static void sync_scene_pill_ui(ai_client_t *c) {
     lv_obj_set_style_bg_color(c->btn_scene, UI_COLOR(scene_badge_color(c->sess.scene)), 0);
 }
 
+static void sync_deepseek_topbar_ui(ai_client_t *c) {
+    if (!c || !c->pill_ds_info || !c->lbl_ds_info) return;
+    if (!a7_ai_is_deepseek_url(c->ai_cfg.base_url)) {
+        lv_obj_add_flag(c->pill_ds_info, LV_OBJ_FLAG_HIDDEN);
+        return;
+    }
+    lv_obj_remove_flag(c->pill_ds_info, LV_OBJ_FLAG_HIDDEN);
+
+    a7_ai_pricing_info_t pi;
+    a7_ai_deepseek_pricing_now(c->ai_cfg.model, (int64_t)time(NULL), &pi);
+
+    char txt[64];
+    if (c->bal_has_data && c->bal_info.total_balance[0] != '\0') {
+        const char *sym = (strcmp(c->bal_info.currency, "USD") == 0) ? "$" : "¥";
+        snprintf(txt, sizeof(txt), "%s · %s%s", pi.short_badge, sym, c->bal_info.total_balance);
+    } else {
+        snprintf(txt, sizeof(txt), "%s", pi.short_badge);
+    }
+    lv_obj_set_style_bg_color(c->pill_ds_info,
+                              UI_COLOR(pi.is_peak ? UI_COL_TINT_ORANGE : UI_COL_TINT_GREEN), 0);
+    lv_label_set_text(c->lbl_ds_info, txt);
+}
+
 static void update_state_ui(ai_client_t *c, uint64_t now_ms) {
     if (!c || !c->lbl_state || !c->dot_state) return;
 
     char txt[48];
     uint32_t dot_col = UI_COL_GREEN;
     uint32_t bg_col  = UI_COL_TINT_GREEN;
+
+    pthread_mutex_lock(&c->mu);
+    bool cloud_ocr_b = c->cloud_ocr_busy;
+    char tool_ev[64];
+    copy_str(tool_ev, sizeof(tool_ev), c->stream_tool_event);
+    pthread_mutex_unlock(&c->mu);
 
     if (c->voice_recording) {
         uint32_t sec10 = (uint32_t)((now_ms >= c->rec_start_ms ? now_ms - c->rec_start_ms : 0) / 100u);
@@ -578,6 +651,10 @@ static void update_state_ui(ai_client_t *c, uint64_t now_ms) {
         bg_col  = 0x331414u;
     } else if (c->asr_busy) {
         snprintf(txt, sizeof(txt), "语音转写");
+        dot_col = UI_COL_BLUE;
+        bg_col  = UI_COL_TINT_INDIGO;
+    } else if (cloud_ocr_b) {
+        snprintf(txt, sizeof(txt), "云端OCR");
         dot_col = UI_COL_BLUE;
         bg_col  = UI_COL_TINT_INDIGO;
     } else {
@@ -606,18 +683,44 @@ static void update_state_ui(ai_client_t *c, uint64_t now_ms) {
             bg_col  = UI_COL_TINT_INDIGO;
             break;
         case AI_ST_THINKING: {
-            uint64_t base = c->think_start_ms ? c->think_start_ms : c->req_start_ms;
-            uint32_t el = (now_ms >= base) ? (uint32_t)(now_ms - base) : 0u;
-            snprintf(txt, sizeof(txt), "思考 %u.%us",
-                     (unsigned)(el / 1000u), (unsigned)((el % 1000u) / 100u));
-            dot_col = COL_ACCENT_INDIGO;
-            bg_col  = UI_COL_TINT_INDIGO;
+            if (tool_ev[0] != '\0') {
+                if (strstr(tool_ev, "搜索") != NULL) {
+                    snprintf(txt, sizeof(txt), "联网搜索中");
+                    dot_col = UI_COL_BLUE;
+                    bg_col  = UI_COL_TINT_INDIGO;
+                } else if (strstr(tool_ev, "抓取") != NULL || strstr(tool_ev, "网页") != NULL) {
+                    snprintf(txt, sizeof(txt), "抓取网页中");
+                    dot_col = UI_COL_BLUE;
+                    bg_col  = UI_COL_TINT_INDIGO;
+                } else if (strstr(tool_ev, "完成") != NULL) {
+                    snprintf(txt, sizeof(txt), "检索完成");
+                    dot_col = UI_COL_GREEN;
+                    bg_col  = UI_COL_TINT_GREEN;
+                } else {
+                    snprintf(txt, sizeof(txt), "%.24s", tool_ev);
+                    dot_col = UI_COL_BLUE;
+                    bg_col  = UI_COL_TINT_INDIGO;
+                }
+            } else {
+                uint64_t base = c->think_start_ms ? c->think_start_ms : c->req_start_ms;
+                uint32_t el = (now_ms >= base) ? (uint32_t)(now_ms - base) : 0u;
+                snprintf(txt, sizeof(txt), "思考 %u.%us",
+                         (unsigned)(el / 1000u), (unsigned)((el % 1000u) / 100u));
+                dot_col = COL_ACCENT_INDIGO;
+                bg_col  = UI_COL_TINT_INDIGO;
+            }
             break;
         }
         case AI_ST_STREAMING: {
-            uint32_t el = (now_ms >= c->req_start_ms) ? (uint32_t)(now_ms - c->req_start_ms) : 0u;
-            snprintf(txt, sizeof(txt), "生成中 %u.%us",
-                     (unsigned)(el / 1000u), (unsigned)((el % 1000u) / 100u));
+            if (tool_ev[0] != '\0' && strstr(tool_ev, "完成") == NULL) {
+                if (strstr(tool_ev, "搜索") != NULL) snprintf(txt, sizeof(txt), "联网搜索中");
+                else if (strstr(tool_ev, "抓取") != NULL) snprintf(txt, sizeof(txt), "抓取网页中");
+                else snprintf(txt, sizeof(txt), "%.24s", tool_ev);
+            } else {
+                uint32_t el = (now_ms >= c->req_start_ms) ? (uint32_t)(now_ms - c->req_start_ms) : 0u;
+                snprintf(txt, sizeof(txt), "生成中 %u.%us",
+                         (unsigned)(el / 1000u), (unsigned)((el % 1000u) / 100u));
+            }
             dot_col = UI_COL_BLUE;
             bg_col  = UI_COL_TINT_INDIGO;
             break;
@@ -737,6 +840,14 @@ static void sync_attach_bar_ui(ai_client_t *c) {
         snprintf(info, sizeof(info), "📎 扫描拼接图已就绪");
     }
     lv_label_set_text(c->attach_info_lbl, info);
+    if (c->attach_ocr_btn && c->attach_ocr_lbl) {
+        pthread_mutex_lock(&c->mu);
+        bool cocr_busy = c->cloud_ocr_busy;
+        pthread_mutex_unlock(&c->mu);
+        lv_obj_set_style_bg_color(c->attach_ocr_btn,
+                                  UI_COLOR(cocr_busy ? UI_COL_ORANGE : UI_COL_GREEN), 0);
+        lv_label_set_text(c->attach_ocr_lbl, cocr_busy ? "识别中" : "云OCR");
+    }
     lv_obj_set_style_bg_color(c->attach_vision_btn,
                               UI_COLOR(c->attach_send_image ? COL_ACCENT_INDIGO : 0x94A3B8u), 0);
     lv_label_set_text(c->attach_vision_lbl, c->attach_send_image ? "原图:开" : "原图:关");
@@ -1088,14 +1199,45 @@ static void trigger_single_frame_ocr(ai_client_t *c) {
     }
 }
 
-/* ---------------- Voice ASR Workers ---------------- */
+/* ---------------- Voice ASR Workers (DeepSeek Cloud ASR -> Local/Youdao Fallback) ---------------- */
+
+typedef struct {
+    ai_client_t     *c;
+    a7_ai_config_t   ai_cfg;
+    a7_asr_config_t  asr_cfg;
+} asr_job_t;
 
 static void *asr_worker(void *arg) {
-    ai_client_t *c = (ai_client_t *)arg;
+    asr_job_t *job = (asr_job_t *)arg;
+    ai_client_t *c = job->c;
     a7_asr_result_t *res = (a7_asr_result_t *)calloc(1, sizeof(*res));
     if (res) {
-        (void)a7_asr_recognize_wav(&c->asr_cfg, AI_WAV_PATH, res);
+        bool ds_ok = false;
+        char ds_err[128] = {0};
+        if (job->ai_cfg.cloud_asr &&
+            a7_ai_is_deepseek_url(job->ai_cfg.base_url) &&
+            a7_ai_config_is_ready(&job->ai_cfg)) {
+            a7_ai_asr_result_t *ds = (a7_ai_asr_result_t *)calloc(1, sizeof(*ds));
+            if (ds) {
+                if (a7_ai_deepseek_asr(&job->ai_cfg, AI_WAV_PATH, ds) && ds->ok && ds->text[0]) {
+                    res->ok = true;
+                    res->elapsed_ms = ds->elapsed_ms;
+                    copy_str(res->text, sizeof(res->text), ds->text);
+                    ds_ok = true;
+                } else {
+                    copy_str(ds_err, sizeof(ds_err), ds->error);
+                }
+                free(ds);
+            }
+        }
+        if (!ds_ok) {
+            (void)a7_asr_recognize_wav(&job->asr_cfg, AI_WAV_PATH, res);
+            if (!res->ok && res->error[0] == '\0' && ds_err[0] != '\0') {
+                snprintf(res->error, sizeof(res->error), "云ASR失败: %.100s", ds_err);
+            }
+        }
     }
+    free(job);
     pthread_mutex_lock(&c->mu);
     free(c->asr_res);
     c->asr_res = res;
@@ -1138,6 +1280,12 @@ static void stop_voice_record(ai_client_t *c) {
         return;
     }
 
+    asr_job_t *job = (asr_job_t *)calloc(1, sizeof(*job));
+    if (!job) return;
+    job->c = c;
+    job->ai_cfg = c->ai_cfg;
+    job->asr_cfg = c->asr_cfg;
+
     pthread_mutex_lock(&c->mu);
     c->asr_busy = true;
     pthread_mutex_unlock(&c->mu);
@@ -1145,9 +1293,10 @@ static void stop_voice_record(ai_client_t *c) {
     update_state_ui(c, a7_app_now_ms());
 
     pthread_t th;
-    if (pthread_create(&th, NULL, asr_worker, c) == 0) {
+    if (pthread_create(&th, NULL, asr_worker, job) == 0) {
         pthread_detach(th);
     } else {
+        free(job);
         pthread_mutex_lock(&c->mu);
         c->asr_busy = false;
         pthread_mutex_unlock(&c->mu);
@@ -1567,8 +1716,16 @@ static bool on_ai_stream_delta(const a7_ai_delta_t *delta, void *ud) {
         pthread_mutex_unlock(&c->mu);
         return false;
     }
+    if (delta->tool_event && delta->tool_event[0]) {
+        copy_str(c->stream_tool_event, sizeof(c->stream_tool_event), delta->tool_event);
+        c->stream_dirty = true;
+        c->stream_tool_dirty = true;
+    }
     if (delta->reasoning_content && delta->reasoning_content[0]) {
         if (c->think_start_ms == 0) c->think_start_ms = now;
+        if (strstr(c->stream_tool_event, "完成") != NULL) {
+            c->stream_tool_event[0] = '\0';
+        }
         append_str_cap(c->stream_reasoning, A7_AI_MSG_MAX_BYTES,
                        &c->stream_reasoning_len, delta->reasoning_content);
         c->stream_dirty = true;
@@ -1578,6 +1735,7 @@ static bool on_ai_stream_delta(const a7_ai_delta_t *delta, void *ud) {
         if (c->stream_reasoning_len > 0 && c->think_end_ms == 0) {
             c->think_end_ms = now;
         }
+        c->stream_tool_event[0] = '\0';
         append_str_cap(c->stream_content, A7_AI_MSG_MAX_BYTES,
                        &c->stream_content_len, delta->content);
         c->stream_dirty = true;
@@ -1597,6 +1755,8 @@ static void *ai_stream_worker(void *arg) {
     req.message_count = job->msg_count;
     req.stream = 1;
     req.reasoning_effort = job->cfg.reasoning_effort;
+    req.enable_web_search = job->cfg.web_search ? 1 : 0;
+    req.enable_web_fetch = job->cfg.web_fetch ? 1 : 0;
 
     a7_ai_result_t *res = (a7_ai_result_t *)calloc(1, sizeof(*res));
     ai_delta_ud_t du;
@@ -1728,6 +1888,9 @@ static void send_user_message(ai_client_t *c, const char *override_text) {
     c->pending_img_w = 0;
     c->pending_img_h = 0;
     c->pending_ocr_chars = 0;
+    pthread_mutex_lock(&c->mu);
+    c->cloud_ocr_gen++;
+    pthread_mutex_unlock(&c->mu);
     sync_attach_bar_ui(c);
 
     /* Append user bubble & live assistant bubble */
@@ -1780,6 +1943,8 @@ static void send_user_message(ai_client_t *c, const char *override_text) {
     c->stream_dirty = false;
     c->stream_content_dirty = false;
     c->stream_reason_dirty = false;
+    c->stream_tool_dirty = false;
+    c->stream_tool_event[0] = '\0';
     c->stream_done = false;
     c->stream_ok = false;
     c->stream_cancelled = false;
@@ -1839,40 +2004,371 @@ static void *fetch_models_worker(void *arg) {
     return NULL;
 }
 
+/* ---------------- Async DeepSeek Balance & Cloud OCR Workers ---------------- */
+
+typedef struct {
+    ai_client_t   *c;
+    a7_ai_config_t cfg;
+    bool           silent;
+} balance_job_t;
+
+static void *balance_worker(void *arg) {
+    balance_job_t *job = (balance_job_t *)arg;
+    ai_client_t *c = job->c;
+    a7_ai_balance_t *bal = (a7_ai_balance_t *)calloc(1, sizeof(*bal));
+    if (bal) {
+        (void)a7_ai_deepseek_balance(&job->cfg, bal);
+    }
+    pthread_mutex_lock(&c->mu);
+    free(c->bal_res);
+    c->bal_res = bal;
+    c->bal_silent = job->silent;
+    c->bal_done = true;
+    c->bal_busy = false;
+    pthread_mutex_unlock(&c->mu);
+    free(job);
+    return NULL;
+}
+
+static void launch_balance_fetch(ai_client_t *c, bool use_edit_cfg, bool silent) {
+    if (!c) return;
+    const a7_ai_config_t *src_cfg = use_edit_cfg ? &c->edit_cfg : &c->ai_cfg;
+    if (!a7_ai_is_deepseek_url(src_cfg->base_url) || !a7_ai_config_is_ready(src_cfg)) {
+        if (!silent) {
+            a7_app_toast(c->app, "请先选择 DeepSeek 并配置 API Key", 1500);
+        }
+        return;
+    }
+
+    pthread_mutex_lock(&c->mu);
+    if (c->bal_busy) {
+        pthread_mutex_unlock(&c->mu);
+        return;
+    }
+    c->bal_busy = true;
+    pthread_mutex_unlock(&c->mu);
+
+    if (c->cfg_ds_refresh_lbl) {
+        lv_label_set_text(c->cfg_ds_refresh_lbl, "查询中");
+    }
+
+    balance_job_t *job = (balance_job_t *)calloc(1, sizeof(*job));
+    if (!job) {
+        pthread_mutex_lock(&c->mu);
+        c->bal_busy = false;
+        pthread_mutex_unlock(&c->mu);
+        return;
+    }
+    job->c = c;
+    job->cfg = *src_cfg;
+    job->silent = silent;
+
+    pthread_t th;
+    if (pthread_create(&th, NULL, balance_worker, job) == 0) {
+        pthread_detach(th);
+    } else {
+        free(job);
+        pthread_mutex_lock(&c->mu);
+        c->bal_busy = false;
+        pthread_mutex_unlock(&c->mu);
+        if (c->cfg_ds_refresh_lbl) lv_label_set_text(c->cfg_ds_refresh_lbl, "刷新余额");
+    }
+}
+
+typedef struct {
+    ai_client_t   *c;
+    a7_ai_config_t cfg;
+    char           image_path[256];
+    char           purpose[32];
+    uint32_t       gen;
+    bool           silent;
+} cloud_ocr_job_t;
+
+static void *cloud_ocr_worker(void *arg) {
+    cloud_ocr_job_t *job = (cloud_ocr_job_t *)arg;
+    ai_client_t *c = job->c;
+    a7_ai_ocr_result_t *res = (a7_ai_ocr_result_t *)calloc(1, sizeof(*res));
+    if (res) {
+        (void)a7_ai_deepseek_ocr(&job->cfg, job->image_path, job->purpose, res);
+    }
+    pthread_mutex_lock(&c->mu);
+    if (c->cloud_ocr_res) {
+        a7_ai_ocr_result_free(c->cloud_ocr_res);
+        free(c->cloud_ocr_res);
+    }
+    c->cloud_ocr_res = res;
+    c->cloud_ocr_done_gen = job->gen;
+    c->cloud_ocr_silent = job->silent;
+    c->cloud_ocr_done = true;
+    c->cloud_ocr_busy = false;
+    pthread_mutex_unlock(&c->mu);
+    free(job);
+    return NULL;
+}
+
+static void launch_cloud_ocr(ai_client_t *c, const char *img_path, bool silent) {
+    if (!c || !img_path || img_path[0] == '\0' || access(img_path, R_OK) != 0) {
+        if (!silent && c) a7_app_toast(c->app, "当前无可用扫描图片", 1300);
+        return;
+    }
+    if (!a7_ai_is_deepseek_url(c->ai_cfg.base_url) || !a7_ai_config_is_ready(&c->ai_cfg)) {
+        if (!silent) a7_app_toast(c->app, "云OCR 需要配置 DeepSeek API Key", 1600);
+        return;
+    }
+
+    pthread_mutex_lock(&c->mu);
+    if (c->cloud_ocr_busy) {
+        pthread_mutex_unlock(&c->mu);
+        if (!silent) a7_app_toast(c->app, "云端 OCR 正在识别中...", 1000);
+        return;
+    }
+    c->cloud_ocr_busy = true;
+    c->cloud_ocr_gen++;
+    uint32_t gen = c->cloud_ocr_gen;
+    pthread_mutex_unlock(&c->mu);
+
+    sync_attach_bar_ui(c);
+    update_state_ui(c, a7_app_now_ms());
+    if (!silent) a7_app_toast(c->app, "正在调用 DeepSeek 云OCR...", 1200);
+
+    cloud_ocr_job_t *job = (cloud_ocr_job_t *)calloc(1, sizeof(*job));
+    if (!job) {
+        pthread_mutex_lock(&c->mu);
+        c->cloud_ocr_busy = false;
+        pthread_mutex_unlock(&c->mu);
+        sync_attach_bar_ui(c);
+        return;
+    }
+    job->c = c;
+    job->cfg = c->ai_cfg;
+    copy_str(job->image_path, sizeof(job->image_path), img_path);
+    copy_str(job->purpose, sizeof(job->purpose),
+             (c->sess.scene == A7_AI_SCENE_SOLVE) ? "rich_layout_recognition" : "text_recognition");
+    job->gen = gen;
+    job->silent = silent;
+
+    pthread_t th;
+    if (pthread_create(&th, NULL, cloud_ocr_worker, job) == 0) {
+        pthread_detach(th);
+    } else {
+        free(job);
+        pthread_mutex_lock(&c->mu);
+        c->cloud_ocr_busy = false;
+        pthread_mutex_unlock(&c->mu);
+        sync_attach_bar_ui(c);
+    }
+}
+
 /* ---------------- Fullscreen Stitched PNG Preview Modal ---------------- */
+
+typedef int (*client_zlib_uncompress_fn)(unsigned char *dest, unsigned long *destLen,
+                                         const unsigned char *source, unsigned long sourceLen);
+
+static pthread_once_t g_client_zlib_once = PTHREAD_ONCE_INIT;
+static client_zlib_uncompress_fn g_client_z_uncomp = NULL;
+
+static void init_client_zlib_sym(void) {
+    void *h = dlopen("libz.so.1", RTLD_LAZY);
+    if (!h) h = dlopen("/usr/lib/libz.so.1", RTLD_LAZY);
+    if (h) {
+        g_client_z_uncomp = (client_zlib_uncompress_fn)dlsym(h, "uncompress");
+    }
+}
+
+static uint32_t png_read_be32(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8)  | (uint32_t)p[3];
+}
+
+static int png_paeth_pred(int a, int b, int c) {
+    int p = a + b - c;
+    int pa = p - a; if (pa < 0) pa = -pa;
+    int pb = p - b; if (pb < 0) pb = -pb;
+    int pc = p - c; if (pc < 0) pc = -pc;
+    if (pa <= pb && pa <= pc) return a;
+    if (pb <= pc) return b;
+    return c;
+}
+
+/* Direct 8-bit grayscale PNG decoder via libz.so.1 (1 byte/pixel on system heap, bypasses 2 MiB LVGL pool) */
+static bool decode_gray_png_zlib(const uint8_t *png, size_t len,
+                                 uint8_t **out_gray, uint32_t *out_w, uint32_t *out_h) {
+    (void)pthread_once(&g_client_zlib_once, init_client_zlib_sym);
+    if (!g_client_z_uncomp || !png || len < 33u) return false;
+
+    static const uint8_t k_sig[8] = {137, 80, 78, 71, 13, 10, 26, 10};
+    if (memcmp(png, k_sig, 8u) != 0) return false;
+
+    uint32_t w = 0, h = 0;
+    uint8_t depth = 0, ctype = 0, interlace = 0;
+    uint8_t *idat = NULL;
+    size_t idat_len = 0, idat_cap = 0;
+
+    size_t off = 8u;
+    while (off + 12u <= len) {
+        uint32_t clen = png_read_be32(png + off);
+        if (clen > len - off - 12u) break;
+        const uint8_t *tag = png + off + 4u;
+        const uint8_t *cdata = png + off + 8u;
+
+        if (memcmp(tag, "IHDR", 4u) == 0 && clen >= 13u) {
+            w = png_read_be32(cdata);
+            h = png_read_be32(cdata + 4u);
+            depth = cdata[8];
+            ctype = cdata[9];
+            interlace = cdata[12];
+            if (depth != 8u || ctype != 0u || interlace != 0u ||
+                w == 0 || h == 0 || w > 4800u || h > 4096u ||
+                (uint64_t)w * (uint64_t)h > 16000000ULL) {
+                free(idat);
+                return false;
+            }
+        } else if (memcmp(tag, "IDAT", 4u) == 0 && clen > 0) {
+            if (idat_len + clen > idat_cap) {
+                size_t ncap = idat_cap ? (idat_cap * 2u) : ((size_t)clen + 4096u);
+                while (ncap < idat_len + clen) ncap *= 2u;
+                if (ncap > 24u * 1024u * 1024u) {
+                    free(idat);
+                    return false;
+                }
+                uint8_t *nb = (uint8_t *)realloc(idat, ncap);
+                if (!nb) {
+                    free(idat);
+                    return false;
+                }
+                idat = nb;
+                idat_cap = ncap;
+            }
+            memcpy(idat + idat_len, cdata, clen);
+            idat_len += clen;
+        } else if (memcmp(tag, "IEND", 4u) == 0) {
+            break;
+        }
+        off += 12u + clen;
+    }
+
+    if (w == 0 || h == 0 || !idat || idat_len == 0) {
+        free(idat);
+        return false;
+    }
+
+    size_t raw_sz = (size_t)h * ((size_t)w + 1u);
+    uint8_t *infl = (uint8_t *)malloc(raw_sz);
+    if (!infl) {
+        free(idat);
+        return false;
+    }
+    unsigned long dest_len = (unsigned long)raw_sz;
+    int rc = g_client_z_uncomp(infl, &dest_len, idat, (unsigned long)idat_len);
+    free(idat);
+    if (rc != 0 || dest_len < raw_sz) {
+        free(infl);
+        return false;
+    }
+
+    uint8_t *y8 = (uint8_t *)malloc((size_t)w * (size_t)h);
+    if (!y8) {
+        free(infl);
+        return false;
+    }
+
+    for (uint32_t y = 0; y < h; y++) {
+        const uint8_t *sr = infl + (size_t)y * ((size_t)w + 1u);
+        uint8_t filt = sr[0];
+        uint8_t *dr = y8 + (size_t)y * (size_t)w;
+        const uint8_t *pr = (y > 0) ? (y8 + (size_t)(y - 1u) * (size_t)w) : NULL;
+        for (uint32_t x = 0; x < w; x++) {
+            int v = sr[x + 1u];
+            int a = (x > 0) ? dr[x - 1u] : 0;
+            int b = pr ? pr[x] : 0;
+            int c = (x > 0 && pr) ? pr[x - 1u] : 0;
+            switch (filt) {
+            case 0: dr[x] = (uint8_t)v; break;
+            case 1: dr[x] = (uint8_t)((v + a) & 0xFF); break;
+            case 2: dr[x] = (uint8_t)((v + b) & 0xFF); break;
+            case 3: dr[x] = (uint8_t)((v + ((a + b) >> 1)) & 0xFF); break;
+            case 4: dr[x] = (uint8_t)((v + png_paeth_pred(a, b, c)) & 0xFF); break;
+            default:
+                free(infl);
+                free(y8);
+                return false;
+            }
+        }
+    }
+    free(infl);
+    *out_gray = y8;
+    *out_w = w;
+    *out_h = h;
+    return true;
+}
+
+static bool pgm_next_uint(const uint8_t *raw, size_t len, size_t *pos, uint32_t *out_val) {
+    size_t p = *pos;
+    while (p < len) {
+        if (raw[p] == '#') {
+            while (p < len && raw[p] != '\n') p++;
+        } else if (raw[p] == ' ' || raw[p] == '\t' || raw[p] == '\r' || raw[p] == '\n') {
+            p++;
+        } else {
+            break;
+        }
+    }
+    if (p >= len || raw[p] < '0' || raw[p] > '9') return false;
+    uint32_t v = 0;
+    while (p < len && raw[p] >= '0' && raw[p] <= '9') {
+        if (v <= 65535u) v = v * 10u + (uint32_t)(raw[p] - '0');
+        p++;
+    }
+    *pos = p;
+    *out_val = v;
+    return true;
+}
 
 static bool decode_pgm_to_gray(const uint8_t *raw, size_t len,
                                uint8_t **out_gray, uint32_t *out_w, uint32_t *out_h) {
-    if (!raw || len < 8u || raw[0] != 'P' || raw[1] != '5') return false;
+    if (!raw || len < 8u || raw[0] != 'P' || (raw[1] != '5' && raw[1] != '2')) return false;
+    bool is_ascii = (raw[1] == '2');
     size_t pos = 2u;
-    uint32_t vals[3] = {0, 0, 0};
-    for (int i = 0; i < 3; i++) {
-        while (pos < len) {
-            if (raw[pos] == '#') {
-                while (pos < len && raw[pos] != '\n') pos++;
-            } else if (raw[pos] == ' ' || raw[pos] == '\t' || raw[pos] == '\r' || raw[pos] == '\n') {
-                pos++;
-            } else {
-                break;
-            }
-        }
-        uint32_t v = 0;
-        while (pos < len && raw[pos] >= '0' && raw[pos] <= '9') {
-            if (v <= 65535u) v = v * 10u + (uint32_t)(raw[pos] - '0');
-            pos++;
-        }
-        vals[i] = v;
-    }
-    if (pos >= len) return false;
-    pos++;
-    uint32_t w = vals[0], h = vals[1];
-    if (w == 0 || h == 0 || w > 4800u || h > 4096u ||
-        (uint64_t)w * (uint64_t)h > (uint64_t)(len - pos)) {
+    uint32_t w = 0, h = 0, maxv = 0;
+    if (!pgm_next_uint(raw, len, &pos, &w) ||
+        !pgm_next_uint(raw, len, &pos, &h) ||
+        !pgm_next_uint(raw, len, &pos, &maxv)) {
         return false;
     }
-    uint8_t *g = (uint8_t *)malloc((size_t)w * (size_t)h);
+    if (w == 0 || h == 0 || maxv == 0 || maxv > 255u ||
+        w > 4800u || h > 4096u || (uint64_t)w * (uint64_t)h > 16000000ULL) {
+        return false;
+    }
+
+    size_t npix = (size_t)w * (size_t)h;
+    uint8_t *g = (uint8_t *)malloc(npix);
     if (!g) return false;
-    memcpy(g, raw + pos, (size_t)w * (size_t)h);
+
+    if (!is_ascii) {
+        if (pos >= len) { free(g); return false; }
+        pos++; /* Single whitespace delimiter after maxval */
+        if ((uint64_t)npix > (uint64_t)(len - pos)) {
+            free(g);
+            return false;
+        }
+        memcpy(g, raw + pos, npix);
+        if (maxv != 255u) {
+            for (size_t i = 0; i < npix; i++) {
+                g[i] = (uint8_t)(((uint32_t)g[i] * 255u) / maxv);
+            }
+        }
+    } else {
+        for (size_t i = 0; i < npix; i++) {
+            uint32_t pv = 0;
+            if (!pgm_next_uint(raw, len, &pos, &pv)) {
+                free(g);
+                return false;
+            }
+            if (pv > maxv) pv = maxv;
+            g[i] = (maxv == 255u) ? (uint8_t)pv : (uint8_t)((pv * 255u) / maxv);
+        }
+    }
+
     *out_gray = g;
     *out_w = w;
     *out_h = h;
@@ -1910,38 +2406,47 @@ static bool load_image_to_rgb565(const char *path, uint16_t *dst, int dst_w, int
     bool ok = false;
 
     if (got >= 24u && memcmp(raw, k_png_sig, 8u) == 0 && memcmp(raw + 12u, "IHDR", 4u) == 0) {
-        uint32_t iw = ((uint32_t)raw[16] << 24) | ((uint32_t)raw[17] << 16) |
-                      ((uint32_t)raw[18] << 8)  | (uint32_t)raw[19];
-        uint32_t ih = ((uint32_t)raw[20] << 24) | ((uint32_t)raw[21] << 16) |
-                      ((uint32_t)raw[22] << 8)  | (uint32_t)raw[23];
-        if (iw > 0 && ih > 0 && iw <= 4800u && ih <= 4096u &&
-            (uint64_t)iw * (uint64_t)ih <= 2400000ULL) {
-            lv_draw_buf_t *dbuf = NULL;
-            unsigned pw = 0, ph = 0;
-            unsigned err = lodepng_decode32((unsigned char **)&dbuf, &pw, &ph, raw, got);
-            if (err == 0 && dbuf && pw > 0 && ph > 0 &&
-                (uint64_t)pw * (uint64_t)ph <= 2400000ULL) {
-                uint8_t *gray = (uint8_t *)malloc((size_t)pw * (size_t)ph);
-                if (gray) {
-                    uint32_t stride = dbuf->header.stride ? dbuf->header.stride : (pw * 4u);
-                    for (unsigned y = 0; y < ph; y++) {
-                        const uint8_t *row = dbuf->data + (size_t)y * stride;
-                        uint8_t *grow = gray + (size_t)y * pw;
-                        for (unsigned x = 0; x < pw; x++) {
-                            uint32_t r = row[x * 4u + 0u];
-                            uint32_t g = row[x * 4u + 1u];
-                            uint32_t b = row[x * 4u + 2u];
-                            grow[x] = (uint8_t)((77u * r + 150u * g + 29u * b) >> 8);
+        /* 1. Fast path: 8-bit grayscale PNG direct decode via libz.so.1 (system malloc, up to 4800x4096 / 16M px) */
+        uint8_t *gray = NULL;
+        uint32_t gw = 0, gh = 0;
+        if (decode_gray_png_zlib(raw, got, &gray, &gw, &gh)) {
+            a7_scan_gray_to_rgb565_fit(gray, gw, gh, dst, dst_w, dst_h, 0x10A2u);
+            free(gray);
+            if (out_w) *out_w = gw;
+            if (out_h) *out_h = gh;
+            ok = true;
+        } else {
+            /* 2. Fallback for RGB/RGBA/palette PNG: lodepng_decode32 (uses lv_malloc -> free via lv_free) */
+            uint32_t iw = png_read_be32(raw + 16u);
+            uint32_t ih = png_read_be32(raw + 20u);
+            if (iw > 0 && ih > 0 && iw <= 4800u && ih <= 4096u &&
+                (uint64_t)iw * (uint64_t)ih <= 2400000ULL) {
+                unsigned char *rgba = NULL;
+                unsigned pw = 0, ph = 0;
+                unsigned err = lodepng_decode32(&rgba, &pw, &ph, raw, got);
+                if (err == 0 && rgba && pw > 0 && ph > 0 &&
+                    (uint64_t)pw * (uint64_t)ph <= 2400000ULL) {
+                    gray = (uint8_t *)malloc((size_t)pw * (size_t)ph);
+                    if (gray) {
+                        for (unsigned y = 0; y < ph; y++) {
+                            const uint8_t *row = rgba + (size_t)y * (size_t)pw * 4u;
+                            uint8_t *grow = gray + (size_t)y * (size_t)pw;
+                            for (unsigned x = 0; x < pw; x++) {
+                                uint32_t r = row[x * 4u + 0u];
+                                uint32_t g = row[x * 4u + 1u];
+                                uint32_t b = row[x * 4u + 2u];
+                                grow[x] = (uint8_t)((77u * r + 150u * g + 29u * b) >> 8);
+                            }
                         }
+                        a7_scan_gray_to_rgb565_fit(gray, pw, ph, dst, dst_w, dst_h, 0x10A2u);
+                        free(gray);
+                        if (out_w) *out_w = pw;
+                        if (out_h) *out_h = ph;
+                        ok = true;
                     }
-                    a7_scan_gray_to_rgb565_fit(gray, pw, ph, dst, dst_w, dst_h, 0x10A2u);
-                    free(gray);
-                    if (out_w) *out_w = pw;
-                    if (out_h) *out_h = ph;
-                    ok = true;
                 }
+                if (rgba) lv_free(rgba);
             }
-            if (dbuf) lv_draw_buf_destroy(dbuf);
         }
     } else {
         uint8_t *gray = NULL;
@@ -2105,6 +2610,9 @@ static void on_recent_scan_row_click(lv_event_t *e) {
     c->pending_img_w = it->w;
     c->pending_img_h = it->h;
     c->attach_send_image = c->send_image_default;
+    pthread_mutex_lock(&c->mu);
+    c->cloud_ocr_gen++;
+    pthread_mutex_unlock(&c->mu);
 
     /* Load full OCR text from sibling JSON bundle if present */
     char *ocr_txt = NULL;
@@ -2805,19 +3313,77 @@ static void open_model_picker_modal(ai_client_t *c, const a7_ai_model_list_t *li
 
 /* ---------------- Settings Modal ---------------- */
 
-static const char *k_effort_vals[4]   = { "off", "low", "medium", "high" };
-static const char *k_effort_labels[4] = { "关闭", "低", "中", "高" };
+static const char *k_effort_vals[5]   = { "off", "low", "medium", "high", "max" };
+static const char *k_effort_labels[5] = { "关闭", "低", "中", "高", "极高" };
 
 static int effort_to_idx(const char *s) {
     if (!s || s[0] == '\0' || strcmp(s, "off") == 0) return 0;
     if (strcmp(s, "low") == 0) return 1;
     if (strcmp(s, "medium") == 0) return 2;
     if (strcmp(s, "high") == 0) return 3;
+    if (strcmp(s, "max") == 0) return 4;
     return 0;
 }
 
 static void sync_settings_ui(ai_client_t *c) {
     if (!c || !c->cfg_modal) return;
+
+    /* DeepSeek Balance & Peak/Off-Peak pricing card */
+    if (c->cfg_ds_card) {
+        a7_ai_pricing_info_t pi;
+        a7_ai_deepseek_pricing_now(c->edit_cfg.model, (int64_t)time(NULL), &pi);
+
+        if (c->cfg_ds_bal_lbl) {
+            char btxt[160];
+            pthread_mutex_lock(&c->mu);
+            bool b_busy = c->bal_busy;
+            pthread_mutex_unlock(&c->mu);
+            if (b_busy && !c->bal_has_data) {
+                snprintf(btxt, sizeof(btxt), "DeepSeek 余额：查询中...");
+            } else if (c->bal_has_data && c->bal_info.total_balance[0]) {
+                const char *sym = (strcmp(c->bal_info.currency, "USD") == 0) ? "$" : "¥";
+                snprintf(btxt, sizeof(btxt), "余额 %s%s（充值 %s%s · 赠送 %s%s）",
+                         sym, c->bal_info.total_balance,
+                         sym, c->bal_info.topped_up_balance,
+                         sym, c->bal_info.granted_balance);
+            } else if (a7_ai_is_deepseek_url(c->edit_cfg.base_url) &&
+                       a7_ai_config_is_ready(&c->edit_cfg)) {
+                snprintf(btxt, sizeof(btxt), "DeepSeek 余额：点右侧「刷新余额」查询");
+            } else {
+                snprintf(btxt, sizeof(btxt), "DeepSeek 实时计价（配置 Key 后可查余额）");
+            }
+            lv_label_set_text(c->cfg_ds_bal_lbl, btxt);
+        }
+        if (c->cfg_ds_refresh_lbl) {
+            pthread_mutex_lock(&c->mu);
+            bool b_busy = c->bal_busy;
+            pthread_mutex_unlock(&c->mu);
+            lv_label_set_text(c->cfg_ds_refresh_lbl, b_busy ? "查询中" : "刷新余额");
+        }
+        if (c->cfg_ds_period_badge && c->cfg_ds_period_lbl) {
+            lv_obj_set_style_bg_color(c->cfg_ds_period_badge,
+                                      UI_COLOR(pi.is_peak ? UI_COL_ORANGE : UI_COL_GREEN), 0);
+            char plbl[48];
+            snprintf(plbl, sizeof(plbl), "当前：%s", pi.period_label);
+            lv_label_set_text(c->cfg_ds_period_lbl, plbl);
+        }
+        if (c->cfg_ds_hint_lbl) {
+            char htxt[96];
+            snprintf(htxt, sizeof(htxt), "北京时间 %02d:%02d · %s",
+                     pi.beijing_hour, pi.beijing_min, pi.next_switch_hint);
+            lv_label_set_text(c->cfg_ds_hint_lbl, htxt);
+        }
+        if (c->cfg_ds_price_lbl) {
+            char ptxt[224];
+            snprintf(ptxt, sizeof(ptxt),
+                     "%s (元/百万tok)  谷时: 命中¥%.2f 输入¥%.2f 输出¥%.2f  |  峰时: 命中¥%.2f 输入¥%.2f 输出¥%.2f\n"
+                     "联网搜索/抓取免工具费 · 云OCR ¥1.5/千页 · 云ASR ¥0.39/时",
+                     pi.model_tier,
+                     pi.offpeak_hit_price, pi.offpeak_miss_price, pi.offpeak_output_price,
+                     pi.peak_hit_price, pi.peak_miss_price, pi.peak_output_price);
+            lv_label_set_text(c->cfg_ds_price_lbl, ptxt);
+        }
+    }
 
     if (c->cfg_url_lbl) {
         lv_label_set_text(c->cfg_url_lbl,
@@ -2838,10 +3404,31 @@ static void sync_settings_ui(ai_client_t *c) {
     }
 
     int eidx = effort_to_idx(c->edit_cfg.reasoning_effort);
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 5; i++) {
         if (!c->cfg_effort_btns[i]) continue;
         lv_obj_set_style_bg_color(c->cfg_effort_btns[i],
                                   UI_COLOR(i == eidx ? COL_ACCENT_INDIGO : UI_COL_SURFACE_HI), 0);
+    }
+
+    if (c->cfg_tog_search_btn && c->cfg_tog_search_lbl) {
+        lv_obj_set_style_bg_color(c->cfg_tog_search_btn,
+                                  UI_COLOR(c->edit_cfg.web_search ? UI_COL_BLUE : UI_COL_SURFACE_HI), 0);
+        lv_label_set_text(c->cfg_tog_search_lbl, c->edit_cfg.web_search ? "联网搜索:开" : "联网搜索:关");
+    }
+    if (c->cfg_tog_fetch_btn && c->cfg_tog_fetch_lbl) {
+        lv_obj_set_style_bg_color(c->cfg_tog_fetch_btn,
+                                  UI_COLOR(c->edit_cfg.web_fetch ? UI_COL_BLUE : UI_COL_SURFACE_HI), 0);
+        lv_label_set_text(c->cfg_tog_fetch_lbl, c->edit_cfg.web_fetch ? "网页抓取:开" : "网页抓取:关");
+    }
+    if (c->cfg_tog_cocr_btn && c->cfg_tog_cocr_lbl) {
+        lv_obj_set_style_bg_color(c->cfg_tog_cocr_btn,
+                                  UI_COLOR(c->edit_cfg.cloud_ocr ? UI_COL_GREEN : UI_COL_SURFACE_HI), 0);
+        lv_label_set_text(c->cfg_tog_cocr_lbl, c->edit_cfg.cloud_ocr ? "云OCR:开" : "云OCR:关");
+    }
+    if (c->cfg_tog_casr_btn && c->cfg_tog_casr_lbl) {
+        lv_obj_set_style_bg_color(c->cfg_tog_casr_btn,
+                                  UI_COLOR(c->edit_cfg.cloud_asr ? COL_ACCENT_INDIGO : UI_COL_SURFACE_HI), 0);
+        lv_label_set_text(c->cfg_tog_casr_lbl, c->edit_cfg.cloud_asr ? "云ASR:开" : "云ASR:关");
     }
 
     if (c->cfg_tog_img_btn && c->cfg_tog_img_lbl) {
@@ -2865,19 +3452,35 @@ static void close_settings_modal(ai_client_t *c) {
     if (c && c->cfg_modal) {
         lv_obj_delete(c->cfg_modal);
         c->cfg_modal = NULL;
+        c->cfg_ds_card = NULL;
+        c->cfg_ds_bal_lbl = NULL;
+        c->cfg_ds_refresh_btn = NULL;
+        c->cfg_ds_refresh_lbl = NULL;
+        c->cfg_ds_period_badge = NULL;
+        c->cfg_ds_period_lbl = NULL;
+        c->cfg_ds_hint_lbl = NULL;
+        c->cfg_ds_price_lbl = NULL;
         c->cfg_url_lbl = NULL;
         c->cfg_key_lbl = NULL;
         c->cfg_model_lbl = NULL;
         c->cfg_vmodel_lbl = NULL;
         c->cfg_fetch_btn = NULL;
         c->cfg_fetch_lbl = NULL;
+        c->cfg_tog_search_btn = NULL;
+        c->cfg_tog_search_lbl = NULL;
+        c->cfg_tog_fetch_btn = NULL;
+        c->cfg_tog_fetch_lbl = NULL;
+        c->cfg_tog_cocr_btn = NULL;
+        c->cfg_tog_cocr_lbl = NULL;
+        c->cfg_tog_casr_btn = NULL;
+        c->cfg_tog_casr_lbl = NULL;
         c->cfg_tog_img_btn = NULL;
         c->cfg_tog_img_lbl = NULL;
         c->cfg_tog_multi_btn = NULL;
         c->cfg_tog_multi_lbl = NULL;
         c->cfg_tog_ten_btn = NULL;
         c->cfg_tog_ten_lbl = NULL;
-        for (int i = 0; i < 4; i++) c->cfg_effort_btns[i] = NULL;
+        for (int i = 0; i < 5; i++) c->cfg_effort_btns[i] = NULL;
     }
 }
 
@@ -2902,9 +3505,29 @@ static void on_cfg_save_click(lv_event_t *e) {
 
     c->attach_send_image = c->send_image_default;
     sync_attach_bar_ui(c);
+    sync_deepseek_topbar_ui(c);
+    if (a7_ai_is_deepseek_url(c->ai_cfg.base_url) && a7_ai_config_is_ready(&c->ai_cfg)) {
+        launch_balance_fetch(c, false, true);
+    }
 
     on_close_settings_modal(e);
     a7_app_toast(c->app, ok ? "配置已保存到 /userdata/a7os/ai.conf" : "保存失败，请检查权限", 1600);
+}
+
+static void on_cfg_refresh_bal_click(lv_event_t *e) {
+    ai_client_t *c = (ai_client_t *)lv_event_get_user_data(e);
+    launch_balance_fetch(c, true, false);
+}
+
+static void on_cfg_ds_tool_click(lv_event_t *e) {
+    ai_client_t *c = g_ai;
+    int which = (int)(intptr_t)lv_event_get_user_data(e);
+    if (!c) return;
+    if (which == 0) c->edit_cfg.web_search = !c->edit_cfg.web_search;
+    else if (which == 1) c->edit_cfg.web_fetch = !c->edit_cfg.web_fetch;
+    else if (which == 2) c->edit_cfg.cloud_ocr = !c->edit_cfg.cloud_ocr;
+    else if (which == 3) c->edit_cfg.cloud_asr = !c->edit_cfg.cloud_asr;
+    sync_settings_ui(c);
 }
 
 static void on_cfg_preset_click(lv_event_t *e) {
@@ -2992,7 +3615,7 @@ static void on_cfg_fetch_models_click(lv_event_t *e) {
 static void on_cfg_effort_click(lv_event_t *e) {
     ai_client_t *c = g_ai;
     int idx = (int)(intptr_t)lv_event_get_user_data(e);
-    if (!c || idx < 0 || idx > 3) return;
+    if (!c || idx < 0 || idx > 4) return;
     copy_str(c->edit_cfg.reasoning_effort, sizeof(c->edit_cfg.reasoning_effort), k_effort_vals[idx]);
     sync_settings_ui(c);
 }
@@ -3110,6 +3733,69 @@ static void open_settings_modal(ai_client_t *c) {
     lv_obj_set_style_pad_row(body, 5, 0);
     lv_obj_set_style_pad_right(body, 4, 0);
 
+    /* 0. DeepSeek Balance & Peak/Off-Peak Pricing Card */
+    c->cfg_ds_card = lv_obj_create(body);
+    lv_obj_set_width(c->cfg_ds_card, LV_PCT(100));
+    lv_obj_set_height(c->cfg_ds_card, LV_SIZE_CONTENT);
+    lv_obj_remove_flag(c->cfg_ds_card, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_bg_color(c->cfg_ds_card, UI_COLOR(UI_COL_SURFACE_ROW), 0);
+    lv_obj_set_style_bg_opa(c->cfg_ds_card, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(c->cfg_ds_card, 1, 0);
+    lv_obj_set_style_border_color(c->cfg_ds_card, UI_COLOR(0x334155u), 0);
+    lv_obj_set_style_radius(c->cfg_ds_card, 8, 0);
+    lv_obj_set_style_pad_hor(c->cfg_ds_card, 8, 0);
+    lv_obj_set_style_pad_ver(c->cfg_ds_card, 5, 0);
+    lv_obj_set_style_pad_row(c->cfg_ds_card, 3, 0);
+    lv_obj_set_flex_flow(c->cfg_ds_card, LV_FLEX_FLOW_COLUMN);
+
+    lv_obj_t *ds_r1 = lv_obj_create(c->cfg_ds_card);
+    ui_style_clear_container(ds_r1);
+    lv_obj_set_size(ds_r1, LV_PCT(100), 22);
+    lv_obj_set_flex_flow(ds_r1, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(ds_r1, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+    c->cfg_ds_bal_lbl = lv_label_create(ds_r1);
+    lv_obj_set_flex_grow(c->cfg_ds_bal_lbl, 1);
+    lv_label_set_long_mode(c->cfg_ds_bal_lbl, LV_LABEL_LONG_DOT);
+    lv_obj_set_style_text_font(c->cfg_ds_bal_lbl, UI_FONT_14, 0);
+    lv_obj_set_style_text_color(c->cfg_ds_bal_lbl, UI_COLOR(UI_COL_TEXT), 0);
+
+    c->cfg_ds_refresh_btn = make_btn(ds_r1, 76, 20, "刷新余额",
+                                     UI_COL_BLUE, UI_COL_TEXT, 7,
+                                     on_cfg_refresh_bal_click, c, &c->cfg_ds_refresh_lbl);
+
+    lv_obj_t *ds_r2 = lv_obj_create(c->cfg_ds_card);
+    ui_style_clear_container(ds_r2);
+    lv_obj_set_size(ds_r2, LV_PCT(100), 20);
+    lv_obj_set_flex_flow(ds_r2, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(ds_r2, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(ds_r2, 8, 0);
+
+    c->cfg_ds_period_badge = lv_obj_create(ds_r2);
+    ui_style_clear_container(c->cfg_ds_period_badge);
+    lv_obj_set_size(c->cfg_ds_period_badge, LV_SIZE_CONTENT, 18);
+    lv_obj_set_style_bg_color(c->cfg_ds_period_badge, UI_COLOR(UI_COL_GREEN), 0);
+    lv_obj_set_style_bg_opa(c->cfg_ds_period_badge, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(c->cfg_ds_period_badge, 6, 0);
+    lv_obj_set_style_pad_hor(c->cfg_ds_period_badge, 6, 0);
+    c->cfg_ds_period_lbl = lv_label_create(c->cfg_ds_period_badge);
+    lv_obj_set_style_text_font(c->cfg_ds_period_lbl, UI_FONT_14, 0);
+    lv_obj_set_style_text_color(c->cfg_ds_period_lbl, UI_COLOR(UI_COL_TEXT), 0);
+    lv_obj_center(c->cfg_ds_period_lbl);
+
+    c->cfg_ds_hint_lbl = lv_label_create(ds_r2);
+    lv_obj_set_flex_grow(c->cfg_ds_hint_lbl, 1);
+    lv_label_set_long_mode(c->cfg_ds_hint_lbl, LV_LABEL_LONG_DOT);
+    lv_obj_set_style_text_font(c->cfg_ds_hint_lbl, UI_FONT_14, 0);
+    lv_obj_set_style_text_color(c->cfg_ds_hint_lbl, UI_COLOR(UI_COL_MUTED), 0);
+
+    c->cfg_ds_price_lbl = lv_label_create(c->cfg_ds_card);
+    lv_obj_set_width(c->cfg_ds_price_lbl, LV_PCT(100));
+    lv_label_set_long_mode(c->cfg_ds_price_lbl, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_font(c->cfg_ds_price_lbl, UI_FONT_14, 0);
+    lv_obj_set_style_text_color(c->cfg_ds_price_lbl, UI_COLOR(0xCBD5E1u), 0);
+    lv_obj_set_style_text_line_space(c->cfg_ds_price_lbl, 2, 0);
+
     /* 1. Provider quick preset row */
     lv_obj_t *prow = lv_obj_create(body);
     ui_style_clear_container(prow);
@@ -3151,7 +3837,7 @@ static void open_settings_modal(ai_client_t *c) {
 
     (void)make_cfg_field_row(body, "视觉模型", IME_TARGET_VISION_MODEL, &c->cfg_vmodel_lbl, NULL);
 
-    /* 3. Reasoning effort 4-level segmented selector */
+    /* 3. Reasoning effort 5-level segmented selector (off/low/medium/high/max) */
     lv_obj_t *erow = lv_obj_create(body);
     ui_style_clear_container(erow);
     lv_obj_set_size(erow, LV_PCT(100), 26);
@@ -3165,11 +3851,34 @@ static void open_settings_modal(ai_client_t *c) {
     lv_obj_set_style_text_color(elbl, UI_COLOR(UI_COL_MUTED), 0);
     lv_label_set_text(elbl, "思考强度");
 
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 5; i++) {
         c->cfg_effort_btns[i] = make_btn(erow, 72, 22, k_effort_labels[i],
                                          UI_COL_SURFACE_HI, UI_COL_TEXT, 11,
                                          on_cfg_effort_click, (void *)(intptr_t)i, NULL);
     }
+
+    /* 3b. DeepSeek Cloud Tools 4-toggle row */
+    lv_obj_t *drow = lv_obj_create(body);
+    ui_style_clear_container(drow);
+    lv_obj_set_size(drow, LV_PCT(100), 26);
+    lv_obj_set_flex_flow(drow, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(drow, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(drow, 5, 0);
+
+    lv_obj_t *dlbl = lv_label_create(drow);
+    lv_obj_set_width(dlbl, 68);
+    lv_obj_set_style_text_font(dlbl, UI_FONT_14, 0);
+    lv_obj_set_style_text_color(dlbl, UI_COLOR(UI_COL_MUTED), 0);
+    lv_label_set_text(dlbl, "云端工具");
+
+    c->cfg_tog_search_btn = make_btn(drow, 114, 22, "联网搜索:开", UI_COL_BLUE, UI_COL_TEXT, 8,
+                                     on_cfg_ds_tool_click, (void *)(intptr_t)0, &c->cfg_tog_search_lbl);
+    c->cfg_tog_fetch_btn  = make_btn(drow, 114, 22, "网页抓取:开", UI_COL_BLUE, UI_COL_TEXT, 8,
+                                     on_cfg_ds_tool_click, (void *)(intptr_t)1, &c->cfg_tog_fetch_lbl);
+    c->cfg_tog_cocr_btn   = make_btn(drow, 102, 22, "云OCR:开", UI_COL_GREEN, UI_COL_TEXT, 8,
+                                     on_cfg_ds_tool_click, (void *)(intptr_t)2, &c->cfg_tog_cocr_lbl);
+    c->cfg_tog_casr_btn   = make_btn(drow, 102, 22, "云ASR:开", COL_ACCENT_INDIGO, UI_COL_TEXT, 8,
+                                     on_cfg_ds_tool_click, (void *)(intptr_t)3, &c->cfg_tog_casr_lbl);
 
     /* 4. Scan & Multimodal toggles */
     lv_obj_t *trow = lv_obj_create(body);
@@ -3231,6 +3940,9 @@ static void on_input_box_click(lv_event_t *e) {
     ai_client_t *c = (ai_client_t *)lv_event_get_user_data(e);
     if (!c) return;
     close_transient_menus(c);
+    pthread_mutex_lock(&c->mu);
+    c->cloud_ocr_gen++;
+    pthread_mutex_unlock(&c->mu);
     open_ime_for(c, IME_TARGET_DRAFT, "输入提问或编辑 OCR 文本",
                  c->draft_text, "支持中文拼音 / 英文 / 数学式",
                  sizeof(c->draft_text) - 1u, false);
@@ -3248,6 +3960,13 @@ static void on_attach_preview_click(lv_event_t *e) {
     }
 }
 
+static void on_attach_cloud_ocr_click(lv_event_t *e) {
+    ai_client_t *c = (ai_client_t *)lv_event_get_user_data(e);
+    if (c && c->pending_image_path[0]) {
+        launch_cloud_ocr(c, c->pending_image_path, false);
+    }
+}
+
 static void on_attach_vision_toggle(lv_event_t *e) {
     ai_client_t *c = (ai_client_t *)lv_event_get_user_data(e);
     if (!c) return;
@@ -3262,6 +3981,9 @@ static void on_attach_clear_click(lv_event_t *e) {
     c->pending_img_w = 0;
     c->pending_img_h = 0;
     c->pending_ocr_chars = 0;
+    pthread_mutex_lock(&c->mu);
+    c->cloud_ocr_gen++;
+    pthread_mutex_unlock(&c->mu);
     sync_attach_bar_ui(c);
 }
 
@@ -3344,6 +4066,7 @@ static void handle_stream_tick(ai_client_t *c, uint64_t now_ms) {
 
     bool content_dirty = false;
     bool reason_dirty  = false;
+    bool tool_dirty    = false;
     char *content_snap = NULL;
     char *reason_snap  = NULL;
     size_t content_len = 0;
@@ -3355,8 +4078,10 @@ static void handle_stream_tick(ai_client_t *c, uint64_t now_ms) {
     int tokens = 0;
     char model_used[96];
     char err_msg[256];
+    char tool_ev[64];
     model_used[0] = '\0';
     err_msg[0] = '\0';
+    tool_ev[0] = '\0';
     uint64_t t_start = c->think_start_ms;
     uint64_t t_end   = c->think_end_ms;
     uint64_t r_start = c->req_start_ms;
@@ -3365,8 +4090,11 @@ static void handle_stream_tick(ai_client_t *c, uint64_t now_ms) {
         c->stream_dirty = false;
         content_dirty = c->stream_content_dirty;
         reason_dirty  = c->stream_reason_dirty;
+        tool_dirty    = c->stream_tool_dirty;
         c->stream_content_dirty = false;
         c->stream_reason_dirty  = false;
+        c->stream_tool_dirty    = false;
+        copy_str(tool_ev, sizeof(tool_ev), c->stream_tool_event);
 
         content_len = c->stream_content_len;
         reason_len  = c->stream_reasoning_len;
@@ -3384,6 +4112,7 @@ static void handle_stream_tick(ai_client_t *c, uint64_t now_ms) {
         }
         if (done) {
             c->stream_done = false;
+            c->stream_tool_event[0] = '\0';
             ok = c->stream_ok;
             cancelled = c->stream_cancelled;
             elapsed_ms = c->stream_elapsed_ms;
@@ -3401,6 +4130,9 @@ static void handle_stream_tick(ai_client_t *c, uint64_t now_ms) {
     if (!done && content_len > 0 && c->state == AI_ST_THINKING) {
         c->state = AI_ST_STREAMING;
     }
+    if (!done && tool_dirty) {
+        update_state_ui(c, now_ms);
+    }
 
     uint32_t think_ms = 0;
     if (reason_len > 0) {
@@ -3411,7 +4143,12 @@ static void handle_stream_tick(ai_client_t *c, uint64_t now_ms) {
 
     /* Update ONLY the last active assistant bubble */
     if (c->live_think_fold) {
-        if (reason_len > 0) {
+        if (!done && content_len == 0 && tool_ev[0] != '\0' && strstr(tool_ev, "完成") == NULL) {
+            char thdr[96];
+            snprintf(thdr, sizeof(thdr), "▶ %s", tool_ev);
+            lv_label_set_text(c->live_think_fold->hdr_lbl, thdr);
+            lv_obj_remove_flag(c->live_think_fold->hdr_btn, LV_OBJ_FLAG_HIDDEN);
+        } else if (reason_len > 0) {
             c->live_think_fold->think_ms = think_ms;
             bool still_thinking = (!done && content_len == 0);
             char excerpt[80];
@@ -3430,7 +4167,8 @@ static void handle_stream_tick(ai_client_t *c, uint64_t now_ms) {
             lv_obj_add_flag(c->live_think_fold->body_box, LV_OBJ_FLAG_HIDDEN);
         } else {
             uint32_t el = (now_ms >= r_start) ? (uint32_t)(now_ms - r_start) : 0u;
-            update_think_fold_header(c->live_think_fold, true, el, NULL);
+            update_think_fold_header(c->live_think_fold, true, el,
+                                     tool_ev[0] ? tool_ev : NULL);
         }
     }
 
@@ -3575,6 +4313,27 @@ static void on_app_tick(a7_app_t *app, uint64_t now_ms, void *ud) {
         c->asr_res = NULL;
         c->asr_done = false;
     }
+
+    bool bal_done = c->bal_done;
+    bool bal_silent = c->bal_silent;
+    a7_ai_balance_t *bal_res = NULL;
+    if (bal_done) {
+        bal_res = c->bal_res;
+        c->bal_res = NULL;
+        c->bal_done = false;
+    }
+
+    bool cloud_ocr_done = c->cloud_ocr_done;
+    bool cloud_ocr_silent = c->cloud_ocr_silent;
+    uint32_t cloud_ocr_done_gen = c->cloud_ocr_done_gen;
+    uint32_t cloud_ocr_cur_gen = c->cloud_ocr_gen;
+    a7_ai_ocr_result_t *cloud_ocr_res = NULL;
+    if (cloud_ocr_done) {
+        cloud_ocr_res = c->cloud_ocr_res;
+        c->cloud_ocr_res = NULL;
+        c->cloud_ocr_done = false;
+    }
+
     bool ocr_busy_now = c->ocr_busy;
     pthread_mutex_unlock(&c->mu);
 
@@ -3631,7 +4390,16 @@ static void on_app_tick(a7_app_t *app, uint64_t now_ms, void *ud) {
             }
             sync_attach_bar_ui(c);
             sync_input_bar_ui(c);
-            a7_app_toast(c->app, "扫描拼接完成，点「发送」立即提问", 1500);
+            if (c->ai_cfg.cloud_ocr &&
+                a7_ai_is_deepseek_url(c->ai_cfg.base_url) &&
+                a7_ai_config_is_ready(&c->ai_cfg) &&
+                c->pending_image_path[0] != '\0' &&
+                !c->active_ime) {
+                launch_cloud_ocr(c, c->pending_image_path, true);
+                a7_app_toast(c->app, "拼接完成，云端OCR同步精校中...", 1500);
+            } else {
+                a7_app_toast(c->app, "扫描拼接完成，点「发送」立即提问", 1500);
+            }
         } else {
             a7_app_toast(c->app, fin_pl->error[0] ? fin_pl->error : "扫描拼接失败", 1500);
         }
@@ -3720,6 +4488,65 @@ static void on_app_tick(a7_app_t *app, uint64_t now_ms, void *ud) {
         free(asr_res);
     }
 
+    /* 5b. Handle DeepSeek Balance query result */
+    if (bal_done) {
+        if (bal_res && bal_res->ok) {
+            c->bal_info = *bal_res;
+            c->bal_has_data = true;
+            sync_deepseek_topbar_ui(c);
+            sync_settings_ui(c);
+            if (!bal_silent) {
+                const char *sym = (strcmp(bal_res->currency, "USD") == 0) ? "$" : "¥";
+                char msg[96];
+                snprintf(msg, sizeof(msg), "余额已刷新：%s%s", sym, bal_res->total_balance);
+                a7_app_toast(c->app, msg, 1400);
+            }
+        } else {
+            sync_settings_ui(c);
+            if (!bal_silent) {
+                char msg[160];
+                snprintf(msg, sizeof(msg), "查询余额失败: %.80s",
+                         (bal_res && bal_res->error[0]) ? bal_res->error : "网络或鉴权错误");
+                a7_app_toast(c->app, msg, 1800);
+            }
+        }
+        free(bal_res);
+    }
+
+    /* 5c. Handle DeepSeek Cloud OCR result */
+    if (cloud_ocr_done) {
+        sync_attach_bar_ui(c);
+        update_state_ui(c, now_ms);
+        if (cloud_ocr_res && cloud_ocr_res->ok && cloud_ocr_res->text && cloud_ocr_res->text[0]) {
+            if (cloud_ocr_done_gen == cloud_ocr_cur_gen && !c->active_ime &&
+                c->pending_image_path[0] != '\0') {
+                copy_str(c->draft_text, sizeof(c->draft_text), cloud_ocr_res->text);
+                c->pending_ocr_chars = utf8_char_count(c->draft_text);
+                sync_attach_bar_ui(c);
+                sync_input_bar_ui(c);
+                a7_app_toast(c->app,
+                             cloud_ocr_silent ? "DeepSeek 云OCR精校完成" : "DeepSeek 云OCR识别完成",
+                             1400);
+            }
+        } else if (!cloud_ocr_silent) {
+            char msg[160];
+            snprintf(msg, sizeof(msg), "云OCR失败: %.80s",
+                     (cloud_ocr_res && cloud_ocr_res->error[0]) ? cloud_ocr_res->error : "识别失败");
+            a7_app_toast(c->app, msg, 1800);
+        }
+        if (cloud_ocr_res) {
+            a7_ai_ocr_result_free(cloud_ocr_res);
+            free(cloud_ocr_res);
+        }
+    }
+
+    /* 5d. Refresh DeepSeek Beijing peak/off-peak badge every 30s */
+    if (now_ms >= c->last_pricing_tick_ms + 30000u) {
+        c->last_pricing_tick_ms = now_ms;
+        sync_deepseek_topbar_ui(c);
+        if (c->cfg_modal) sync_settings_ui(c);
+    }
+
     /* 6. Periodic live elapsed timer refresh in topbar (5Hz) */
     if (now_ms >= c->last_status_tick_ms + 200u) {
         c->last_status_tick_ms = now_ms;
@@ -3736,12 +4563,20 @@ static void on_app_tick(a7_app_t *app, uint64_t now_ms, void *ud) {
                 pthread_mutex_lock(&c->mu);
                 size_t rlen = c->stream_reasoning_len;
                 char ex[80];
+                char tev[64];
                 ex[0] = '\0';
+                copy_str(tev, sizeof(tev), c->stream_tool_event);
                 if (rlen > 0) {
                     utf8_tail_excerpt(c->stream_reasoning, rlen, 22u, ex, sizeof(ex));
                 }
                 pthread_mutex_unlock(&c->mu);
-                update_think_fold_header(c->live_think_fold, true, el, ex);
+                if (tev[0] != '\0' && strstr(tev, "完成") == NULL) {
+                    char thdr[96];
+                    snprintf(thdr, sizeof(thdr), "▶ %s", tev);
+                    lv_label_set_text(c->live_think_fold->hdr_lbl, thdr);
+                } else {
+                    update_think_fold_header(c->live_think_fold, true, el, ex);
+                }
             }
         }
     }
@@ -3765,10 +4600,10 @@ static void build_ui(ai_client_t *c) {
     lv_obj_set_size(tb_left, LV_SIZE_CONTENT, 24);
     lv_obj_set_flex_flow(tb_left, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(tb_left, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_set_style_pad_column(tb_left, 6, 0);
+    lv_obj_set_style_pad_column(tb_left, 4, 0);
 
     /* Scene capsule button */
-    c->btn_scene = make_btn(tb_left, 72, 22, "搜题 ▾", COL_ACCENT_INDIGO, UI_COL_TEXT, 11,
+    c->btn_scene = make_btn(tb_left, 64, 22, "搜题 ▾", COL_ACCENT_INDIGO, UI_COL_TEXT, 11,
                             on_topbar_scene_click, c, &c->lbl_scene);
 
     /* State + elapsed indicator capsule */
@@ -3778,8 +4613,8 @@ static void build_ui(ai_client_t *c) {
     lv_obj_set_style_bg_color(c->pill_state, UI_COLOR(UI_COL_TINT_GREEN), 0);
     lv_obj_set_style_bg_opa(c->pill_state, LV_OPA_COVER, 0);
     lv_obj_set_style_radius(c->pill_state, 10, 0);
-    lv_obj_set_style_pad_hor(c->pill_state, 8, 0);
-    lv_obj_set_style_pad_column(c->pill_state, 5, 0);
+    lv_obj_set_style_pad_hor(c->pill_state, 7, 0);
+    lv_obj_set_style_pad_column(c->pill_state, 4, 0);
     lv_obj_set_flex_flow(c->pill_state, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(c->pill_state, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
 
@@ -3795,17 +4630,29 @@ static void build_ui(ai_client_t *c) {
     lv_obj_set_style_text_color(c->lbl_state, UI_COLOR(UI_COL_TEXT), 0);
     lv_label_set_text(c->lbl_state, "就绪");
 
+    /* DeepSeek real-time Peak/Off-Peak & Balance capsule (clickable -> settings) */
+    c->pill_ds_info = lv_button_create(tb_left);
+    lv_obj_set_size(c->pill_ds_info, LV_SIZE_CONTENT, 20);
+    ui_style_button(c->pill_ds_info, UI_COL_TINT_GREEN, UI_COL_TEXT, 10);
+    lv_obj_set_style_pad_hor(c->pill_ds_info, 6, 0);
+    lv_obj_add_event_cb(c->pill_ds_info, on_topbar_cfg_click, LV_EVENT_CLICKED, c);
+    c->lbl_ds_info = lv_label_create(c->pill_ds_info);
+    lv_obj_set_style_text_font(c->lbl_ds_info, UI_FONT_14, 0);
+    lv_obj_set_style_text_color(c->lbl_ds_info, UI_COLOR(UI_COL_TEXT), 0);
+    lv_label_set_text(c->lbl_ds_info, "谷时5折");
+    lv_obj_center(c->lbl_ds_info);
+
     /* Right 3 compact utility buttons: 会话 / 新聊 / 设置 */
     lv_obj_t *tb_right = lv_obj_create(tb);
     ui_style_clear_container(tb_right);
     lv_obj_set_size(tb_right, LV_SIZE_CONTENT, 24);
     lv_obj_set_flex_flow(tb_right, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(tb_right, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_set_style_pad_column(tb_right, 4, 0);
+    lv_obj_set_style_pad_column(tb_right, 3, 0);
 
-    make_btn(tb_right, 48, 22, "会话", UI_COL_SURFACE_HI, UI_COL_TEXT, 10, on_topbar_sess_click, c, NULL);
-    make_btn(tb_right, 48, 22, "新聊", UI_COL_SURFACE_HI, UI_COL_TEXT, 10, on_topbar_new_click,  c, NULL);
-    make_btn(tb_right, 48, 22, "设置", UI_COL_SURFACE_HI, UI_COL_TEXT, 10, on_topbar_cfg_click,  c, NULL);
+    make_btn(tb_right, 44, 22, "会话", UI_COL_SURFACE_HI, UI_COL_TEXT, 10, on_topbar_sess_click, c, NULL);
+    make_btn(tb_right, 44, 22, "新聊", UI_COL_SURFACE_HI, UI_COL_TEXT, 10, on_topbar_new_click,  c, NULL);
+    make_btn(tb_right, 44, 22, "设置", UI_COL_SURFACE_HI, UI_COL_TEXT, 10, on_topbar_cfg_click,  c, NULL);
 
     /* 2. Main Content Container (640 x 144) */
     lv_obj_t *root = a7_app_content(c->app);
@@ -3878,6 +4725,8 @@ static void build_ui(ai_client_t *c) {
 
     make_btn(c->attach_bar, 48, 20, "看图", UI_COL_BLUE, UI_COL_TEXT, 6,
              on_attach_preview_click, c, NULL);
+    c->attach_ocr_btn = make_btn(c->attach_bar, 56, 20, "云OCR", UI_COL_GREEN, UI_COL_TEXT, 6,
+                                 on_attach_cloud_ocr_click, c, &c->attach_ocr_lbl);
     c->attach_vision_btn = make_btn(c->attach_bar, 64, 20, "原图:开", COL_ACCENT_INDIGO, UI_COL_TEXT, 6,
                                     on_attach_vision_toggle, c, &c->attach_vision_lbl);
     make_btn(c->attach_bar, 24, 20, "×", 0x94A3B8u, UI_COL_TEXT, 6,
@@ -3953,6 +4802,7 @@ static void build_ui(ai_client_t *c) {
     lv_obj_set_size(c->img_modal_pic, AI_MODAL_IMG_W, AI_MODAL_IMG_H);
 
     sync_scene_pill_ui(c);
+    sync_deepseek_topbar_ui(c);
     sync_attach_bar_ui(c);
     sync_input_bar_ui(c);
     update_state_ui(c, a7_app_now_ms());
@@ -4022,6 +4872,7 @@ int main(void) {
 
     build_ui(g_ai);
     ensure_scanner_started(g_ai);
+    launch_balance_fetch(g_ai, false, true);
 
     int rc = a7_app_run(g_ai->app);
 
@@ -4035,7 +4886,8 @@ int main(void) {
     }
 
     pthread_mutex_lock(&g_ai->mu);
-    bool workers_busy = g_ai->ocr_busy || g_ai->ai_busy || g_ai->asr_busy || g_ai->models_busy;
+    bool workers_busy = g_ai->ocr_busy || g_ai->ai_busy || g_ai->asr_busy ||
+                        g_ai->models_busy || g_ai->bal_busy || g_ai->cloud_ocr_busy;
     pthread_mutex_unlock(&g_ai->mu);
 
     a7_app_deinit(g_ai->app);
@@ -4052,6 +4904,11 @@ int main(void) {
         a7_study_payload_free(g_ai->pending_payload);
         free(g_ai->pending_payload);
     }
+    if (g_ai->cloud_ocr_res) {
+        a7_ai_ocr_result_free(g_ai->cloud_ocr_res);
+        free(g_ai->cloud_ocr_res);
+    }
+    free(g_ai->bal_res);
     free(g_ai->stroke_sum);
     free(g_ai->single_res);
     free(g_ai->models_res);

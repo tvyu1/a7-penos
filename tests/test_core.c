@@ -1132,6 +1132,8 @@ typedef struct {
     bool cancel_on_second;
     char acc[256];
     char r_acc[256];
+    int  tool_events;
+    char tool_log[256];
 } ut_sse_ctx_t;
 
 static bool ut_sse_cb(const a7_ai_delta_t *d, void *ud) {
@@ -1141,6 +1143,13 @@ static bool ut_sse_cb(const a7_ai_delta_t *d, void *ud) {
         return true;
     }
     c->chunks++;
+    if (d->tool_event && d->tool_event[0]) {
+        c->tool_events++;
+        if (c->tool_log[0]) {
+            strncat(c->tool_log, "|", sizeof(c->tool_log) - strlen(c->tool_log) - 1u);
+        }
+        strncat(c->tool_log, d->tool_event, sizeof(c->tool_log) - strlen(c->tool_log) - 1u);
+    }
     if (d->content && d->content[0]) {
         strncat(c->acc, d->content, sizeof(c->acc) - strlen(c->acc) - 1u);
     }
@@ -2471,6 +2480,256 @@ static void test_v11_ai_client_core(void) {
     a7_ai_session_free(&s2);
 }
 
+static int64_t make_bj_unix_utc(int year, int mon, int mday, int hour, int min) {
+    struct tm t;
+    memset(&t, 0, sizeof(t));
+    t.tm_year = year - 1900;
+    t.tm_mon  = mon - 1;
+    t.tm_mday = mday;
+    t.tm_hour = hour;
+    t.tm_min  = min;
+    t.tm_sec  = 0;
+    return (int64_t)timegm(&t) - 8LL * 3600LL;
+}
+
+static void test_v12_deepseek_protocol_tools_and_pricing(void) {
+    /* 1. Endpoint detection, origin URL normalization & new config defaults/overrides */
+    assert(a7_ai_is_deepseek_url("https://api.deepseek.com/v1"));
+    assert(a7_ai_is_deepseek_url("https://API.DEEPSEEK.COM/v1/"));
+    assert(!a7_ai_is_deepseek_url("https://api.openai.com/v1"));
+
+    char u[320] = {0};
+    assert(a7_ai_build_origin_url("https://api.deepseek.com/v1", "/v1/tools/ocr", u, sizeof(u)));
+    assert(strcmp(u, "https://api.deepseek.com/v1/tools/ocr") == 0);
+    assert(a7_ai_build_origin_url("https://api.deepseek.com/v1/", "/v1/tools/asr", u, sizeof(u)));
+    assert(strcmp(u, "https://api.deepseek.com/v1/tools/asr") == 0);
+    assert(a7_ai_build_origin_url("https://api.deepseek.com/v1", "/user/balance", u, sizeof(u)));
+    assert(strcmp(u, "https://api.deepseek.com/user/balance") == 0);
+    assert(a7_ai_build_origin_url("https://api.deepseek.com/v1/chat/completions", "/user/balance", u, sizeof(u)));
+    assert(strcmp(u, "https://api.deepseek.com/user/balance") == 0);
+
+    a7_ai_config_t cfg;
+    assert(a7_ai_config_parse(
+        "base_url=https://api.deepseek.com/v1\n"
+        "api_key=sk-dummy-unit-test-only\n"
+        "model=deepseek-flash\n"
+        "vision_model=deepseek-flash\n"
+        "reasoning_effort=max\n", &cfg));
+    /* Old configs without explicit flags default all 4 DeepSeek toggles to true */
+    assert(cfg.web_search && cfg.web_fetch && cfg.cloud_ocr && cfg.cloud_asr);
+    assert(strcmp(cfg.reasoning_effort, "max") == 0);
+
+    a7_ai_message_t msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.role = A7_AI_ROLE_USER;
+    msg.content = "查一下今天的新闻";
+
+    a7_ai_request_t req;
+    a7_ai_request_init(&req);
+    req.messages = &msg;
+    req.message_count = 1;
+
+    /* DeepSeek: thinking enabled + max + both web_search & read_url */
+    char *j_max = a7_ai_build_chat_json(&cfg, &req);
+    assert(j_max != NULL);
+    assert(strstr(j_max, "\"thinking\":{\"type\":\"enabled\"}") != NULL);
+    assert(strstr(j_max, "\"reasoning_effort\":\"max\"") != NULL);
+    assert(strstr(j_max, "\"tools\":[{\"type\":\"deepseek_web_search\"},{\"type\":\"deepseek_read_url\"}]") != NULL);
+    free(j_max);
+
+    /* DeepSeek: medium maps to high, only web_search enabled */
+    req.reasoning_effort = "medium";
+    req.enable_web_search = 1;
+    req.enable_web_fetch = 0;
+    char *j_med = a7_ai_build_chat_json(&cfg, &req);
+    assert(j_med != NULL);
+    assert(strstr(j_med, "\"thinking\":{\"type\":\"enabled\"}") != NULL);
+    assert(strstr(j_med, "\"reasoning_effort\":\"high\"") != NULL);
+    assert(strstr(j_med, "\"tools\":[{\"type\":\"deepseek_web_search\"}]") != NULL);
+    assert(strstr(j_med, "deepseek_read_url") == NULL);
+    free(j_med);
+
+    /* DeepSeek: low + only web_fetch */
+    req.reasoning_effort = "low";
+    req.enable_web_search = 0;
+    req.enable_web_fetch = 1;
+    char *j_low = a7_ai_build_chat_json(&cfg, &req);
+    assert(j_low != NULL);
+    assert(strstr(j_low, "\"thinking\":{\"type\":\"enabled\"}") != NULL);
+    assert(strstr(j_low, "\"reasoning_effort\":\"low\"") != NULL);
+    assert(strstr(j_low, "\"tools\":[{\"type\":\"deepseek_read_url\"}]") != NULL);
+    assert(strstr(j_low, "deepseek_web_search") == NULL);
+    free(j_low);
+
+    /* DeepSeek: off -> thinking disabled, omit reasoning_effort, both tools off -> omit tools */
+    req.reasoning_effort = "off";
+    req.enable_web_search = 0;
+    req.enable_web_fetch = 0;
+    char *j_off = a7_ai_build_chat_json(&cfg, &req);
+    assert(j_off != NULL);
+    assert(strstr(j_off, "\"thinking\":{\"type\":\"disabled\"}") != NULL);
+    assert(strstr(j_off, "reasoning_effort") == NULL);
+    assert(strstr(j_off, "\"tools\"") == NULL);
+    free(j_off);
+
+    /* Config parse explicit disable */
+    assert(a7_ai_config_parse(
+        "base_url=https://api.deepseek.com/v1\n"
+        "api_key=sk-dummy-unit-test-only\n"
+        "model=deepseek-flash\n"
+        "web_search=0\nweb_fetch=0\ncloud_ocr=0\ncloud_asr=0\n", &cfg));
+    assert(!cfg.web_search && !cfg.web_fetch && !cfg.cloud_ocr && !cfg.cloud_asr);
+
+    /* 2. Oversized (~48 KiB) DeepSeek server_tool_event SSE streaming test */
+    const size_t pad_sz = 48u * 1024u;
+    char *pad = (char *)malloc(pad_sz + 1u);
+    assert(pad != NULL);
+    memset(pad, 'A', pad_sz);
+    pad[pad_sz] = '\0';
+
+    size_t sse_cap = pad_sz + 2048u;
+    char *big_sse = (char *)malloc(sse_cap);
+    assert(big_sse != NULL);
+    int n_sse = snprintf(
+        big_sse, sse_cap,
+        "data: {\"id\":\"ds-1\",\"model\":\"deepseek-flash\",\"choices\":[{\"index\":0,\"delta\":{\"server_tool_event\":{\"type\":\"call_started\",\"tool\":\"deepseek_web_search\",\"query\":\"test\"}}}]}\n\n"
+        "data: {\"id\":\"ds-1\",\"choices\":[{\"index\":0,\"delta\":{\"server_tool_event\":{\"type\":\"call_started\",\"tool\":\"deepseek_read_url\",\"url\":\"https://example.com\"}}}]}\n\n"
+        "data: {\"id\":\"ds-1\",\"server_tool_event\":{\"type\":\"call_completed\",\"tool\":\"deepseek_web_search\",\"payload\":\"%s\"}}\n\n"
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"结合搜索结果\"}}]}\n\n"
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"结论已确认\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":8,\"total_tokens\":28}}\n\n"
+        "data: [DONE]\n\n",
+        pad);
+    assert(n_sse > (int)pad_sz);
+    free(pad);
+
+    ut_sse_ctx_t sctx;
+    memset(&sctx, 0, sizeof(sctx));
+    a7_ai_sse_t *sse = a7_ai_sse_create(ut_sse_cb, &sctx);
+    assert(sse != NULL);
+    for (size_t off = 0; off < (size_t)n_sse; off += 137u) {
+        size_t take = (off + 137u <= (size_t)n_sse) ? 137u : ((size_t)n_sse - off);
+        assert(a7_ai_sse_feed(sse, big_sse + off, take));
+    }
+    a7_ai_result_t ares;
+    memset(&ares, 0, sizeof(ares));
+    assert(a7_ai_sse_finish(sse, &ares));
+    assert(sctx.got_done);
+    assert(sctx.tool_events == 3);
+    assert(strcmp(sctx.tool_log, "正在联网搜索...|正在抓取网页...|联网检索完成") == 0);
+    assert(ares.reasoning_content && strcmp(ares.reasoning_content, "结合搜索结果") == 0);
+    assert(ares.content && strcmp(ares.content, "结论已确认") == 0);
+    assert(ares.total_tokens == 28);
+    a7_ai_result_free(&ares);
+    a7_ai_sse_destroy(sse);
+    free(big_sse);
+
+    /* 3. DeepSeek /user/balance, /v1/tools/ocr, /v1/tools/asr JSON response parsers */
+    a7_ai_balance_t bal;
+    memset(&bal, 0, sizeof(bal));
+    assert(a7_ai_parse_deepseek_balance_json(
+        "{\"is_available\":true,\"balance_infos\":["
+        "{\"currency\":\"USD\",\"total_balance\":\"1.50\",\"granted_balance\":\"0.50\",\"topped_up_balance\":\"1.00\"},"
+        "{\"currency\":\"CNY\",\"total_balance\":\"9.98\",\"granted_balance\":\"0.00\",\"topped_up_balance\":\"9.98\"}]}",
+        &bal));
+    assert(bal.ok && bal.is_available);
+    assert(strcmp(bal.currency, "CNY") == 0);
+    assert(strcmp(bal.total_balance, "9.98") == 0);
+    assert(strcmp(bal.granted_balance, "0.00") == 0);
+    assert(strcmp(bal.topped_up_balance, "9.98") == 0);
+    assert(strcmp(bal.usd_total_balance, "1.50") == 0);
+
+    /* USD-only fallback */
+    memset(&bal, 0, sizeof(bal));
+    assert(a7_ai_parse_deepseek_balance_json(
+        "{\"is_available\":true,\"balance_infos\":[{\"currency\":\"USD\",\"total_balance\":\"4.20\",\"granted_balance\":\"1.20\",\"topped_up_balance\":\"3.00\"}]}",
+        &bal));
+    assert(bal.ok && strcmp(bal.currency, "USD") == 0 && strcmp(bal.total_balance, "4.20") == 0);
+
+    /* OCR multi-page response */
+    a7_ai_ocr_result_t ocr;
+    memset(&ocr, 0, sizeof(ocr));
+    assert(a7_ai_parse_deepseek_ocr_json(
+        "{\"pages\":[{\"index\":0,\"text\":\"已知 $x^2-5x+6=0$\"},{\"index\":1,\"text\":\"求 $x$ 的值\"}],"
+        "\"usage\":{\"total_tokens\":148}}",
+        &ocr));
+    assert(ocr.ok && ocr.page_count == 2 && ocr.total_tokens == 148);
+    assert(ocr.text && strcmp(ocr.text, "已知 $x^2-5x+6=0$\n\n求 $x$ 的值") == 0);
+    a7_ai_ocr_result_free(&ocr);
+
+    /* ASR response */
+    a7_ai_asr_result_t asr;
+    memset(&asr, 0, sizeof(asr));
+    assert(a7_ai_parse_deepseek_asr_json(
+        "{\"text\":\"  帮我讲解勾股定理  \",\"duration_ms\":2450}",
+        &asr));
+    assert(asr.ok && asr.duration_ms == 2450);
+    assert(strcmp(asr.text, "帮我讲解勾股定理") == 0);
+
+    /* 4. DeepSeek Beijing (UTC+8) peak/off-peak pricing calculator boundary tests */
+    /* 2026-06-01 is Monday, 2026-06-06 is Saturday */
+    a7_ai_pricing_info_t pi;
+
+    /* Monday 10:30 BJ -> PEAK */
+    int64_t t_mon_1030 = make_bj_unix_utc(2026, 6, 1, 10, 30);
+    a7_ai_deepseek_pricing_now("deepseek-flash", t_mon_1030, &pi);
+    assert(pi.is_peak && !pi.is_pro);
+    assert(pi.beijing_wday == 1 && pi.beijing_hour == 10 && pi.beijing_min == 30);
+    assert(fabs(pi.cache_hit_price - 0.04) < 1e-6);
+    assert(fabs(pi.cache_miss_price - 2.00) < 1e-6);
+    assert(fabs(pi.output_price - 8.00) < 1e-6);
+    assert(strstr(pi.period_label, "高峰") != NULL);
+    assert(strstr(pi.next_switch_hint, "12:00") != NULL);
+
+    /* Same Monday 10:30 BJ for deepseek-v4-pro -> PEAK pro rates */
+    a7_ai_deepseek_pricing_now("deepseek-v4-pro", t_mon_1030, &pi);
+    assert(pi.is_peak && pi.is_pro);
+    assert(fabs(pi.cache_hit_price - 0.30) < 1e-6);
+    assert(fabs(pi.cache_miss_price - 9.00) < 1e-6);
+    assert(fabs(pi.output_price - 27.00) < 1e-6);
+
+    /* Monday 13:00 BJ -> OFF-PEAK (50% off) */
+    int64_t t_mon_1300 = make_bj_unix_utc(2026, 6, 1, 13, 0);
+    a7_ai_deepseek_pricing_now("deepseek-flash", t_mon_1300, &pi);
+    assert(!pi.is_peak);
+    assert(fabs(pi.cache_hit_price - 0.02) < 1e-6);
+    assert(fabs(pi.cache_miss_price - 1.00) < 1e-6);
+    assert(fabs(pi.output_price - 4.00) < 1e-6);
+    assert(strstr(pi.period_label, "谷时") != NULL);
+    assert(strstr(pi.next_switch_hint, "14:00") != NULL);
+
+    /* Monday 15:00 BJ -> PEAK */
+    int64_t t_mon_1500 = make_bj_unix_utc(2026, 6, 1, 15, 0);
+    a7_ai_deepseek_pricing_now("deepseek-flash", t_mon_1500, &pi);
+    assert(pi.is_peak);
+    assert(strstr(pi.next_switch_hint, "18:00") != NULL);
+
+    /* Monday 22:00 BJ -> OFF-PEAK */
+    int64_t t_mon_2200 = make_bj_unix_utc(2026, 6, 1, 22, 0);
+    a7_ai_deepseek_pricing_now("deepseek-v4-pro", t_mon_2200, &pi);
+    assert(!pi.is_peak && pi.is_pro);
+    assert(fabs(pi.cache_hit_price - 0.15) < 1e-6);
+    assert(fabs(pi.cache_miss_price - 4.50) < 1e-6);
+    assert(fabs(pi.output_price - 13.50) < 1e-6);
+    assert(strstr(pi.next_switch_hint, "09:00") != NULL);
+
+    /* Saturday 10:30 BJ -> OFF-PEAK all weekend */
+    int64_t t_sat_1030 = make_bj_unix_utc(2026, 6, 6, 10, 30);
+    a7_ai_deepseek_pricing_now("deepseek-flash", t_sat_1030, &pi);
+    assert(!pi.is_peak && pi.beijing_wday == 6);
+    assert(fabs(pi.output_price - 4.00) < 1e-6);
+    assert(strstr(pi.next_switch_hint, "09:00") != NULL);
+
+    /* Exact minute boundaries: Mon 09:00 (peak), Mon 12:00 (off), Mon 14:00 (peak), Mon 18:00 (off) */
+    a7_ai_deepseek_pricing_now("deepseek-flash", make_bj_unix_utc(2026, 6, 1, 9, 0), &pi);
+    assert(pi.is_peak);
+    a7_ai_deepseek_pricing_now("deepseek-flash", make_bj_unix_utc(2026, 6, 1, 12, 0), &pi);
+    assert(!pi.is_peak);
+    a7_ai_deepseek_pricing_now("deepseek-flash", make_bj_unix_utc(2026, 6, 1, 14, 0), &pi);
+    assert(pi.is_peak);
+    a7_ai_deepseek_pricing_now("deepseek-flash", make_bj_unix_utc(2026, 6, 1, 18, 0), &pi);
+    assert(!pi.is_peak);
+}
+
 int main(void) {
     test_hal_rotate_corners_and_pitch();
     test_proc_stat_and_cpu_percent();
@@ -2497,6 +2756,7 @@ int main(void) {
     test_v10_rfc1918_srs_clamp_and_prefs_edges();
     test_v7_pinyin_clipboard_notify_and_cn_dict();
     test_v11_ai_client_core();
+    test_v12_deepseek_protocol_tools_and_pricing();
     printf("ALL CORE UNIT TESTS PASSED\n");
     return 0;
 }

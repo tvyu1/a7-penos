@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 /* ---------------- Growable String Buffer ---------------- */
 
@@ -115,7 +116,24 @@ static char ascii_tolower(char c) {
     return (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : c;
 }
 
-/* Normalize reasoning_effort aliases (case-insensitive) into "", "off", "low", "medium", "high".
+static bool ascii_contains_ci(const char *haystack, const char *needle) {
+    if (!haystack || !needle || needle[0] == '\0') return false;
+    size_t nlen = strlen(needle);
+    for (const char *p = haystack; *p; p++) {
+        size_t i = 0;
+        while (i < nlen && p[i] && ascii_tolower(p[i]) == ascii_tolower(needle[i])) {
+            i++;
+        }
+        if (i == nlen) return true;
+    }
+    return false;
+}
+
+bool a7_ai_is_deepseek_url(const char *base_url) {
+    return ascii_contains_ci(base_url, "deepseek.com");
+}
+
+/* Normalize reasoning_effort aliases (case-insensitive) into "", "off", "low", "medium", "high", "max".
  * Returns canonical string pointer or NULL if unrecognized. */
 static const char *normalize_reasoning_effort(const char *raw) {
     if (!raw) return "";
@@ -144,9 +162,12 @@ static const char *normalize_reasoning_effort(const char *raw) {
         return "medium";
     }
     if (strcmp(tmp, "high") == 0 || strcmp(tmp, "hi") == 0 ||
-        strcmp(tmp, "h") == 0 || strcmp(tmp, "3") == 0 ||
-        strcmp(tmp, "max") == 0) {
+        strcmp(tmp, "h") == 0 || strcmp(tmp, "3") == 0) {
         return "high";
+    }
+    if (strcmp(tmp, "max") == 0 || strcmp(tmp, "xhigh") == 0 ||
+        strcmp(tmp, "4") == 0) {
+        return "max";
     }
     return NULL;
 }
@@ -177,6 +198,10 @@ void a7_ai_config_defaults(a7_ai_config_t *out) {
     out->connect_timeout_sec = 10;
     out->stream = true;
     out->insecure_tls = false;
+    out->web_search = true;
+    out->web_fetch = true;
+    out->cloud_ocr = true;
+    out->cloud_asr = true;
 }
 
 bool a7_ai_config_parse(const char *text, a7_ai_config_t *out) {
@@ -248,6 +273,14 @@ bool a7_ai_config_parse(const char *text, a7_ai_config_t *out) {
                     if (norm) {
                         snprintf(out->reasoning_effort, sizeof(out->reasoning_effort), "%s", norm);
                     }
+                } else if (strcmp(k, "web_search") == 0) {
+                    out->web_search = (strcmp(v, "1") == 0 || strcmp(v, "true") == 0 || strcmp(v, "yes") == 0);
+                } else if (strcmp(k, "web_fetch") == 0) {
+                    out->web_fetch = (strcmp(v, "1") == 0 || strcmp(v, "true") == 0 || strcmp(v, "yes") == 0);
+                } else if (strcmp(k, "cloud_ocr") == 0) {
+                    out->cloud_ocr = (strcmp(v, "1") == 0 || strcmp(v, "true") == 0 || strcmp(v, "yes") == 0);
+                } else if (strcmp(k, "cloud_asr") == 0) {
+                    out->cloud_asr = (strcmp(v, "1") == 0 || strcmp(v, "true") == 0 || strcmp(v, "yes") == 0);
                 }
             }
         }
@@ -327,6 +360,41 @@ bool a7_ai_build_endpoint_url(const char *base_url, const char *endpoint_path,
     return true;
 }
 
+bool a7_ai_build_origin_url(const char *base_url, const char *abs_path,
+                            char *out_url, size_t out_sz) {
+    if (!base_url || base_url[0] == '\0' || !abs_path || !out_url || out_sz < 16u) {
+        return false;
+    }
+    char base[256];
+    snprintf(base, sizeof(base), "%s", base_url);
+    size_t blen = strlen(base);
+    while (blen > 0 && base[blen - 1] == '/') {
+        base[--blen] = '\0';
+    }
+    if (blen == 0) return false;
+
+    /* Strip trailing /chat/completions and /v1 so /v1/tools/ocr and /user/balance never duplicate /v1 */
+    static const char *k_ep = "/chat/completions";
+    size_t ep_len = strlen(k_ep);
+    if (blen > ep_len && strcmp(base + (blen - ep_len), k_ep) == 0) {
+        blen -= ep_len;
+        base[blen] = '\0';
+    }
+    while (blen > 0 && base[blen - 1] == '/') base[--blen] = '\0';
+
+    if (blen > 3u && strcmp(base + (blen - 3u), "/v1") == 0) {
+        blen -= 3u;
+        base[blen] = '\0';
+    }
+    while (blen > 0 && base[blen - 1] == '/') base[--blen] = '\0';
+    if (blen == 0) return false;
+
+    const char *ap = abs_path;
+    while (*ap == '/') ap++;
+    snprintf(out_url, out_sz, "%s/%s", base, ap);
+    return true;
+}
+
 const char *a7_ai_role_name(a7_ai_role_t role) {
     switch (role) {
     case A7_AI_ROLE_SYSTEM:    return "system";
@@ -345,6 +413,8 @@ void a7_ai_request_init(a7_ai_request_t *req) {
     req->stream = -1;         /* Inherit cfg.stream */
     req->response_format = A7_AI_RESP_TEXT;
     req->max_image_dim = A7_AI_DEFAULT_MAX_IMG;
+    req->enable_web_search = -1;
+    req->enable_web_fetch = -1;
 }
 
 void a7_ai_result_free(a7_ai_result_t *res) {
@@ -353,6 +423,12 @@ void a7_ai_result_free(a7_ai_result_t *res) {
     free(res->reasoning_content);
     res->content = NULL;
     res->reasoning_content = NULL;
+}
+
+void a7_ai_ocr_result_free(a7_ai_ocr_result_t *res) {
+    if (!res) return;
+    free(res->text);
+    res->text = NULL;
 }
 
 /* ---------------- RFC 4648 Base64 Encoder ---------------- */
@@ -459,16 +535,43 @@ char *a7_ai_build_chat_json(const a7_ai_config_t *cfg, const a7_ai_request_t *re
         sb_append_str(&sb, ",\"stream_options\":{\"include_usage\":true}");
     }
 
+    bool is_deepseek = a7_ai_is_deepseek_url(cfg->base_url);
     const char *eff_effort = (req->reasoning_effort != NULL)
                                  ? req->reasoning_effort
                                  : cfg->reasoning_effort;
     const char *norm_effort = normalize_reasoning_effort(eff_effort);
-    if (norm_effort &&
-        (strcmp(norm_effort, "low") == 0 ||
-         strcmp(norm_effort, "medium") == 0 ||
-         strcmp(norm_effort, "high") == 0)) {
-        sb_append_str(&sb, ",\"reasoning_effort\":");
-        sb_append_json_escaped(&sb, norm_effort);
+
+    if (is_deepseek) {
+        if (norm_effort && strcmp(norm_effort, "off") == 0) {
+            sb_append_str(&sb, ",\"thinking\":{\"type\":\"disabled\"}");
+        } else if (norm_effort &&
+                   (strcmp(norm_effort, "low") == 0 ||
+                    strcmp(norm_effort, "medium") == 0 ||
+                    strcmp(norm_effort, "high") == 0 ||
+                    strcmp(norm_effort, "max") == 0)) {
+            const char *ds_lvl = (strcmp(norm_effort, "medium") == 0) ? "high" : norm_effort;
+            sb_append_str(&sb, ",\"thinking\":{\"type\":\"enabled\"},\"reasoning_effort\":");
+            sb_append_json_escaped(&sb, ds_lvl);
+        }
+
+        bool do_search = (req->enable_web_search < 0) ? cfg->web_search : (req->enable_web_search != 0);
+        bool do_fetch  = (req->enable_web_fetch < 0)  ? cfg->web_fetch  : (req->enable_web_fetch != 0);
+        if (do_search || do_fetch) {
+            sb_append_str(&sb, ",\"tools\":[");
+            if (do_search) sb_append_str(&sb, "{\"type\":\"deepseek_web_search\"}");
+            if (do_search && do_fetch) sb_append_char(&sb, ',');
+            if (do_fetch) sb_append_str(&sb, "{\"type\":\"deepseek_read_url\"}");
+            sb_append_char(&sb, ']');
+        }
+    } else {
+        if (norm_effort &&
+            (strcmp(norm_effort, "low") == 0 ||
+             strcmp(norm_effort, "medium") == 0 ||
+             strcmp(norm_effort, "high") == 0 ||
+             strcmp(norm_effort, "max") == 0)) {
+            sb_append_str(&sb, ",\"reasoning_effort\":");
+            sb_append_json_escaped(&sb, norm_effort);
+        }
     }
 
     if (req->response_format == A7_AI_RESP_JSON_OBJECT) {
@@ -835,6 +938,341 @@ bool a7_ai_parse_models_json(const char *json, a7_ai_model_list_t *out) {
     return true;
 }
 
+static bool json_val_to_bool(const char *val, bool *out) {
+    const char *p = skip_ws(val);
+    if (!p) return false;
+    if (strncmp(p, "true", 4) == 0 &&
+        (p[4] == '\0' || p[4] == ',' || p[4] == '}' || p[4] == ']' ||
+         p[4] == ' ' || p[4] == '\t' || p[4] == '\r' || p[4] == '\n')) {
+        if (out) *out = true;
+        return true;
+    }
+    if (strncmp(p, "false", 5) == 0 &&
+        (p[5] == '\0' || p[5] == ',' || p[5] == '}' || p[5] == ']' ||
+         p[5] == ' ' || p[5] == '\t' || p[5] == '\r' || p[5] == '\n')) {
+        if (out) *out = false;
+        return true;
+    }
+    return false;
+}
+
+static bool json_val_to_scalar_str(const char *val, char *dst, size_t dst_sz) {
+    const char *p = skip_ws(val);
+    if (!p || !dst || dst_sz < 2u) return false;
+    if (*p == '"') {
+        return json_val_to_cstr(p, dst, dst_sz);
+    }
+    size_t w = 0;
+    while (*p && *p != ',' && *p != '}' && *p != ']' &&
+           *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n' &&
+           w + 1u < dst_sz) {
+        dst[w++] = *p++;
+    }
+    dst[w] = '\0';
+    return w > 0;
+}
+
+bool a7_ai_parse_deepseek_ocr_json(const char *json, a7_ai_ocr_result_t *out) {
+    if (!json || !out) return false;
+    free(out->text);
+    out->text = NULL;
+    out->page_count = 0;
+    out->total_tokens = 0;
+
+    if (a7_ai_parse_error_json(json, out->error, sizeof(out->error))) {
+        out->ok = false;
+        return false;
+    }
+
+    int pt = 0, ct = 0, tt = 0;
+    parse_usage_obj(json, &pt, &ct, &tt);
+    if (tt == 0) {
+        const char *tv = json_obj_get(json, "total_tokens");
+        if (tv) (void)json_val_to_int(tv, &tt);
+    }
+    if (tt == 0 && (pt > 0 || ct > 0)) tt = pt + ct;
+    out->total_tokens = tt;
+
+    strbuf_t acc;
+    sb_init(&acc, 256u);
+
+    const char *pages = json_obj_get(json, "pages");
+    if (pages) {
+        const char *p = skip_ws(pages);
+        if (*p == '[') {
+            p = skip_ws(p + 1);
+            while (*p && *p != ']') {
+                if (*p == '{') {
+                    out->page_count++;
+                    const char *tv = json_obj_get(p, "text");
+                    if (!tv) tv = json_obj_get(p, "markdown");
+                    if (!tv) tv = json_obj_get(p, "content");
+                    if (tv) {
+                        strbuf_t pg;
+                        sb_init(&pg, 128u);
+                        if (json_val_to_strbuf(tv, &pg) && !pg.oom && pg.len > 0) {
+                            if (acc.len > 0) sb_append_mem(&acc, "\n\n", 2);
+                            sb_append_mem(&acc, pg.data, pg.len);
+                        }
+                        sb_free(&pg);
+                    }
+                }
+                p = skip_json_value(p);
+                if (!p) break;
+                p = skip_ws(p);
+                if (*p == ',') p = skip_ws(p + 1);
+            }
+        }
+    } else {
+        const char *tv = json_obj_get(json, "text");
+        if (tv && json_val_to_strbuf(tv, &acc) && !acc.oom) {
+            out->page_count = 1;
+        }
+    }
+
+    if (acc.oom) {
+        sb_free(&acc);
+        snprintf(out->error, sizeof(out->error), "OCR 文本解析内存不足");
+        out->ok = false;
+        return false;
+    }
+
+    if (acc.len > 0) {
+        out->text = acc.data;
+        out->ok = true;
+        return true;
+    }
+    sb_free(&acc);
+    out->ok = false;
+    if (out->error[0] == '\0') {
+        snprintf(out->error, sizeof(out->error), "云端 OCR 未识别出文字");
+    }
+    return false;
+}
+
+bool a7_ai_parse_deepseek_asr_json(const char *json, a7_ai_asr_result_t *out) {
+    if (!json || !out) return false;
+    out->text[0] = '\0';
+    out->duration_ms = 0;
+
+    if (a7_ai_parse_error_json(json, out->error, sizeof(out->error))) {
+        out->ok = false;
+        return false;
+    }
+
+    const char *tv = json_obj_get(json, "text");
+    if (!tv || !json_val_to_cstr(tv, out->text, sizeof(out->text))) {
+        snprintf(out->error, sizeof(out->error), "ASR 响应缺少 text 字段");
+        out->ok = false;
+        return false;
+    }
+    const char *dv = json_obj_get(json, "duration_ms");
+    if (dv) (void)json_val_to_int(dv, &out->duration_ms);
+
+    trim_ws(out->text);
+    out->ok = (out->text[0] != '\0');
+    if (!out->ok && out->error[0] == '\0') {
+        snprintf(out->error, sizeof(out->error), "未识别到有效语音内容");
+    }
+    return out->ok;
+}
+
+bool a7_ai_parse_deepseek_balance_json(const char *json, a7_ai_balance_t *out) {
+    if (!json || !out) return false;
+    out->is_available = false;
+    out->currency[0] = '\0';
+    out->total_balance[0] = '\0';
+    out->granted_balance[0] = '\0';
+    out->topped_up_balance[0] = '\0';
+    out->usd_total_balance[0] = '\0';
+
+    if (a7_ai_parse_error_json(json, out->error, sizeof(out->error))) {
+        out->ok = false;
+        return false;
+    }
+
+    const char *av = json_obj_get(json, "is_available");
+    bool has_avail = (av != NULL) && json_val_to_bool(av, &out->is_available);
+
+    const char *infos = json_obj_get(json, "balance_infos");
+    if (!infos) {
+        if (!has_avail) {
+            snprintf(out->error, sizeof(out->error), "余额响应缺少 balance_infos 字段");
+            out->ok = false;
+            return false;
+        }
+        snprintf(out->currency, sizeof(out->currency), "CNY");
+        snprintf(out->total_balance, sizeof(out->total_balance), "0.00");
+        snprintf(out->granted_balance, sizeof(out->granted_balance), "0.00");
+        snprintf(out->topped_up_balance, sizeof(out->topped_up_balance), "0.00");
+        out->ok = true;
+        return true;
+    }
+
+    const char *p = skip_ws(infos);
+    if (*p != '[') {
+        snprintf(out->error, sizeof(out->error), "余额 balance_infos 格式无效");
+        out->ok = false;
+        return false;
+    }
+
+    bool have_cny = false;
+    bool have_any = false;
+    p = skip_ws(p + 1);
+    while (*p && *p != ']') {
+        if (*p == '{') {
+            char cur[16] = {0}, tot[32] = {0}, gr[32] = {0}, top[32] = {0};
+            const char *v;
+            if ((v = json_obj_get(p, "currency")) != NULL) (void)json_val_to_cstr(v, cur, sizeof(cur));
+            if ((v = json_obj_get(p, "total_balance")) != NULL) (void)json_val_to_scalar_str(v, tot, sizeof(tot));
+            if ((v = json_obj_get(p, "granted_balance")) != NULL) (void)json_val_to_scalar_str(v, gr, sizeof(gr));
+            if ((v = json_obj_get(p, "topped_up_balance")) != NULL) (void)json_val_to_scalar_str(v, top, sizeof(top));
+
+            if (strcmp(cur, "USD") == 0 && tot[0] != '\0') {
+                snprintf(out->usd_total_balance, sizeof(out->usd_total_balance), "%s", tot);
+            }
+            if (cur[0] != '\0' && tot[0] != '\0') {
+                if (strcmp(cur, "CNY") == 0 || (!have_cny && !have_any)) {
+                    snprintf(out->currency, sizeof(out->currency), "%s", cur);
+                    snprintf(out->total_balance, sizeof(out->total_balance), "%s", tot);
+                    snprintf(out->granted_balance, sizeof(out->granted_balance), "%s", gr[0] ? gr : "0.00");
+                    snprintf(out->topped_up_balance, sizeof(out->topped_up_balance), "%s", top[0] ? top : "0.00");
+                    have_any = true;
+                    if (strcmp(cur, "CNY") == 0) have_cny = true;
+                }
+            }
+        }
+        p = skip_json_value(p);
+        if (!p) break;
+        p = skip_ws(p);
+        if (*p == ',') p = skip_ws(p + 1);
+    }
+
+    if (!have_any && has_avail) {
+        snprintf(out->currency, sizeof(out->currency), "CNY");
+        snprintf(out->total_balance, sizeof(out->total_balance), "0.00");
+        snprintf(out->granted_balance, sizeof(out->granted_balance), "0.00");
+        snprintf(out->topped_up_balance, sizeof(out->topped_up_balance), "0.00");
+        have_any = true;
+    }
+
+    out->ok = have_any;
+    if (!out->ok && out->error[0] == '\0') {
+        snprintf(out->error, sizeof(out->error), "未能解析账户余额");
+    }
+    return out->ok;
+}
+
+/* ---------------- DeepSeek Official Beijing (UTC+8) Peak/Off-Peak Pricing ---------------- */
+
+static void format_rem_duration(int rem_min, char *out, size_t out_sz) {
+    if (rem_min < 1) rem_min = 1;
+    if (rem_min < 60) {
+        snprintf(out, out_sz, "%d分", rem_min);
+    } else if (rem_min < 1440) {
+        int h = rem_min / 60;
+        int m = rem_min % 60;
+        if (m == 0) snprintf(out, out_sz, "%dh", h);
+        else snprintf(out, out_sz, "%dh%dm", h, m);
+    } else {
+        int d = rem_min / 1440;
+        int h = (rem_min % 1440) / 60;
+        snprintf(out, out_sz, "%d天%dh", d, h);
+    }
+}
+
+void a7_ai_deepseek_pricing_now(const char *model,
+                                int64_t unix_sec_utc,
+                                a7_ai_pricing_info_t *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+
+    if (unix_sec_utc <= 0) {
+        unix_sec_utc = (int64_t)time(NULL);
+    }
+
+    time_t bj_sec = (time_t)(unix_sec_utc + 8LL * 3600LL);
+    struct tm tm_bj;
+    memset(&tm_bj, 0, sizeof(tm_bj));
+    (void)gmtime_r(&bj_sec, &tm_bj);
+
+    int wday = tm_bj.tm_wday; /* 0=Sun, 1=Mon..5=Fri, 6=Sat */
+    int mins = tm_bj.tm_hour * 60 + tm_bj.tm_min;
+    bool is_weekday = (wday >= 1 && wday <= 5);
+    bool is_peak = is_weekday && ((mins >= 540 && mins < 720) || (mins >= 840 && mins < 1080));
+
+    bool is_pro = ascii_contains_ci(model, "pro");
+
+    out->is_peak = is_peak;
+    out->is_pro = is_pro;
+    out->beijing_wday = wday;
+    out->beijing_hour = tm_bj.tm_hour;
+    out->beijing_min = tm_bj.tm_min;
+
+    if (is_pro) {
+        snprintf(out->model_tier, sizeof(out->model_tier), "deepseek-v4-pro");
+        out->offpeak_hit_price    = 0.15;
+        out->offpeak_miss_price   = 4.50;
+        out->offpeak_output_price = 13.50;
+        out->peak_hit_price       = 0.30;
+        out->peak_miss_price      = 9.00;
+        out->peak_output_price    = 27.00;
+    } else {
+        snprintf(out->model_tier, sizeof(out->model_tier), "deepseek-flash");
+        out->offpeak_hit_price    = 0.02;
+        out->offpeak_miss_price   = 1.00;
+        out->offpeak_output_price = 4.00;
+        out->peak_hit_price       = 0.04;
+        out->peak_miss_price      = 2.00;
+        out->peak_output_price    = 8.00;
+    }
+
+    if (is_peak) {
+        out->cache_hit_price  = out->peak_hit_price;
+        out->cache_miss_price = out->peak_miss_price;
+        out->output_price     = out->peak_output_price;
+        snprintf(out->period_label, sizeof(out->period_label), "高峰标准");
+        snprintf(out->short_badge, sizeof(out->short_badge), "高峰");
+    } else {
+        out->cache_hit_price  = out->offpeak_hit_price;
+        out->cache_miss_price = out->offpeak_miss_price;
+        out->output_price     = out->offpeak_output_price;
+        snprintf(out->period_label, sizeof(out->period_label), "谷时 5折");
+        snprintf(out->short_badge, sizeof(out->short_badge), "谷时5折");
+    }
+
+    char dur[24];
+    if (is_peak && mins < 720) {
+        format_rem_duration(720 - mins, dur, sizeof(dur));
+        snprintf(out->next_switch_hint, sizeof(out->next_switch_hint), "距谷时 12:00 剩 %s", dur);
+    } else if (is_peak && mins < 1080) {
+        format_rem_duration(1080 - mins, dur, sizeof(dur));
+        snprintf(out->next_switch_hint, sizeof(out->next_switch_hint), "距谷时 18:00 剩 %s", dur);
+    } else if (is_weekday && mins < 540) {
+        format_rem_duration(540 - mins, dur, sizeof(dur));
+        snprintf(out->next_switch_hint, sizeof(out->next_switch_hint), "距高峰 09:00 剩 %s", dur);
+    } else if (is_weekday && mins >= 720 && mins < 840) {
+        format_rem_duration(840 - mins, dur, sizeof(dur));
+        snprintf(out->next_switch_hint, sizeof(out->next_switch_hint), "距高峰 14:00 剩 %s", dur);
+    } else if (wday >= 1 && wday <= 4 && mins >= 1080) {
+        format_rem_duration((1440 - mins) + 540, dur, sizeof(dur));
+        snprintf(out->next_switch_hint, sizeof(out->next_switch_hint), "距明早高峰 09:00 剩 %s", dur);
+    } else {
+        int rem = 0;
+        if (wday == 5) rem = (1440 - mins) + 2 * 1440 + 540;      /* Fri >= 18:00 -> Mon 09:00 */
+        else if (wday == 6) rem = (1440 - mins) + 1440 + 540;     /* Sat -> Mon 09:00 */
+        else rem = (1440 - mins) + 540;                           /* Sun -> Mon 09:00 */
+        format_rem_duration(rem, dur, sizeof(dur));
+        snprintf(out->next_switch_hint, sizeof(out->next_switch_hint), "距周一高峰 09:00 剩 %s", dur);
+    }
+
+    snprintf(out->summary, sizeof(out->summary),
+             "%s %s | 命中¥%.2f 输入¥%.2f 输出¥%.2f /百万tok (%s)",
+             out->model_tier, out->period_label,
+             out->cache_hit_price, out->cache_miss_price, out->output_price,
+             out->next_switch_hint);
+}
+
 /* ---------------- Incremental SSE (Server-Sent Events) Parser ---------------- */
 
 struct a7_ai_sse {
@@ -926,6 +1364,55 @@ a7_ai_sse_t *a7_ai_sse_create(a7_ai_stream_cb cb, void *ud) {
     return sse;
 }
 
+static void extract_server_tool_event(const char *root, const char *c0,
+                                      const char *delta, char *out, size_t out_sz) {
+    if (!out || out_sz == 0) return;
+    out[0] = '\0';
+
+    const char *ste = json_obj_get(root, "server_tool_event");
+    if (!ste && c0) ste = json_obj_get(c0, "server_tool_event");
+    if (!ste && delta) ste = json_obj_get(delta, "server_tool_event");
+    if (!ste) return;
+
+    ste = skip_ws(ste);
+    if (*ste != '{') return;
+
+    char ev_type[48] = {0};
+    char tool_name[64] = {0};
+    const char *v;
+
+    if ((v = json_obj_get(ste, "type")) != NULL) (void)json_val_to_cstr(v, ev_type, sizeof(ev_type));
+    if (!ev_type[0] && (v = json_obj_get(ste, "event")) != NULL) (void)json_val_to_cstr(v, ev_type, sizeof(ev_type));
+    if (!ev_type[0] && (v = json_obj_get(ste, "status")) != NULL) (void)json_val_to_cstr(v, ev_type, sizeof(ev_type));
+
+    if ((v = json_obj_get(ste, "tool")) != NULL) (void)json_val_to_cstr(v, tool_name, sizeof(tool_name));
+    if (!tool_name[0] && (v = json_obj_get(ste, "tool_type")) != NULL) (void)json_val_to_cstr(v, tool_name, sizeof(tool_name));
+    if (!tool_name[0] && (v = json_obj_get(ste, "tool_name")) != NULL) (void)json_val_to_cstr(v, tool_name, sizeof(tool_name));
+    if (!tool_name[0] && (v = json_obj_get(ste, "name")) != NULL) (void)json_val_to_cstr(v, tool_name, sizeof(tool_name));
+
+    if (!tool_name[0]) {
+        const char *tc = json_obj_get(ste, "tool_call");
+        if (!tc) tc = json_obj_get(ste, "call");
+        if (tc && *skip_ws(tc) == '{') {
+            if ((v = json_obj_get(tc, "type")) != NULL) (void)json_val_to_cstr(v, tool_name, sizeof(tool_name));
+            if (!tool_name[0] && (v = json_obj_get(tc, "name")) != NULL) (void)json_val_to_cstr(v, tool_name, sizeof(tool_name));
+            if (!tool_name[0] && (v = json_obj_get(tc, "tool")) != NULL) (void)json_val_to_cstr(v, tool_name, sizeof(tool_name));
+        }
+    }
+
+    if (ascii_contains_ci(ev_type, "call_started") || strcmp(ev_type, "started") == 0) {
+        if (ascii_contains_ci(tool_name, "web_search")) {
+            snprintf(out, out_sz, "正在联网搜索...");
+        } else if (ascii_contains_ci(tool_name, "read_url") || ascii_contains_ci(tool_name, "web_fetch")) {
+            snprintf(out, out_sz, "正在抓取网页...");
+        } else {
+            snprintf(out, out_sz, "正在调用工具...");
+        }
+    } else if (ascii_contains_ci(ev_type, "call_completed") || strcmp(ev_type, "completed") == 0) {
+        snprintf(out, out_sz, "联网检索完成");
+    }
+}
+
 static bool sse_process_line(a7_ai_sse_t *sse, const char *line, size_t len) {
     while (len > 0 && (line[len - 1] == '\r' || line[len - 1] == '\n')) len--;
     if (len == 0) return true;
@@ -968,6 +1455,7 @@ static bool sse_process_line(a7_ai_sse_t *sse, const char *line, size_t len) {
             d.prompt_tokens = sse->prompt_tokens;
             d.completion_tokens = sse->completion_tokens;
             d.total_tokens = sse->total_tokens;
+            d.tool_event = "";
             if (!sse->cb(&d, sse->ud)) {
                 sse->cancelled = true;
                 keep = false;
@@ -978,7 +1466,7 @@ static bool sse_process_line(a7_ai_sse_t *sse, const char *line, size_t len) {
         return keep;
     }
 
-    /* Null-terminated copy for JSON parsing */
+    /* Null-terminated copy for JSON parsing (supports arbitrary large server_tool_event lines) */
     char *jcopy = (char *)malloc(plen + 1u);
     if (!jcopy) return true;
     memcpy(jcopy, payload, plen);
@@ -1000,15 +1488,17 @@ static bool sse_process_line(a7_ai_sse_t *sse, const char *line, size_t len) {
     sb_init(&dc, 64u);
     sb_init(&dr, 64u);
     char fr[32] = {0};
+    char tool_ev[48] = {0};
 
     const char *choices = json_obj_get(jcopy, "choices");
     const char *c0 = choices ? json_arr_get(choices, 0) : NULL;
+    const char *delta = NULL;
     if (c0) {
         const char *frv = json_obj_get(c0, "finish_reason");
         if (frv && json_val_to_cstr(frv, fr, sizeof(fr)) && fr[0] != '\0') {
             snprintf(sse->finish_reason, sizeof(sse->finish_reason), "%s", fr);
         }
-        const char *delta = json_obj_get(c0, "delta");
+        delta = json_obj_get(c0, "delta");
         if (!delta) delta = json_obj_get(c0, "message");
         if (delta) {
             const char *cv = json_obj_get(delta, "content");
@@ -1019,6 +1509,8 @@ static bool sse_process_line(a7_ai_sse_t *sse, const char *line, size_t len) {
         }
     }
 
+    extract_server_tool_event(jcopy, c0, delta, tool_ev, sizeof(tool_ev));
+
     if (raw_dc.len > 0) {
         sse_split_think(sse, raw_dc.data, raw_dc.len, &dc, &dr);
     }
@@ -1027,7 +1519,7 @@ static bool sse_process_line(a7_ai_sse_t *sse, const char *line, size_t len) {
     if (dr.len > 0) sb_append_mem(&sse->reasoning_acc, dr.data, dr.len);
 
     bool keep_going = true;
-    if (sse->cb && (dc.len > 0 || dr.len > 0 || fr[0] != '\0')) {
+    if (sse->cb && (dc.len > 0 || dr.len > 0 || fr[0] != '\0' || tool_ev[0] != '\0')) {
         a7_ai_delta_t d;
         memset(&d, 0, sizeof(d));
         d.content = dc.data ? dc.data : "";
@@ -1037,6 +1529,7 @@ static bool sse_process_line(a7_ai_sse_t *sse, const char *line, size_t len) {
         d.prompt_tokens = sse->prompt_tokens;
         d.completion_tokens = sse->completion_tokens;
         d.total_tokens = sse->total_tokens;
+        d.tool_event = tool_ev;
         keep_going = sse->cb(&d, sse->ud);
         if (!keep_going) sse->cancelled = true;
     }
@@ -1062,7 +1555,13 @@ bool a7_ai_sse_feed(a7_ai_sse_t *sse, const char *chunk, size_t len) {
                 return false;
             }
             sse->line_buf.len = 0;
-            if (sse->line_buf.data) sse->line_buf.data[0] = '\0';
+            if (sse->line_buf.cap > 262144u) {
+                /* Release oversized server_tool_event line buffer to protect 90 MiB RAM */
+                sb_free(&sse->line_buf);
+                sb_init(&sse->line_buf, 4096u);
+            } else if (sse->line_buf.data) {
+                sse->line_buf.data[0] = '\0';
+            }
         } else {
             sb_append_char(&sse->line_buf, c);
         }

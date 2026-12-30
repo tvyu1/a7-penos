@@ -96,7 +96,11 @@ bool a7_ai_config_save(const char *path, const a7_ai_config_t *cfg) {
             "insecure_tls=%d\n"
             "proxy=%s\n"
             "extra_header=%s\n"
-            "reasoning_effort=%s\n",
+            "reasoning_effort=%s\n"
+            "web_search=%d\n"
+            "web_fetch=%d\n"
+            "cloud_ocr=%d\n"
+            "cloud_asr=%d\n",
             cfg->base_url,
             cfg->api_key,
             cfg->model,
@@ -112,7 +116,11 @@ bool a7_ai_config_save(const char *path, const a7_ai_config_t *cfg) {
             cfg->insecure_tls ? 1 : 0,
             cfg->proxy,
             cfg->extra_header,
-            cfg->reasoning_effort);
+            cfg->reasoning_effort,
+            cfg->web_search ? 1 : 0,
+            cfg->web_fetch ? 1 : 0,
+            cfg->cloud_ocr ? 1 : 0,
+            cfg->cloud_asr ? 1 : 0);
     bool ok = (fflush(fp) == 0);
     if (ok) (void)fsync(fileno(fp));
     if (fclose(fp) != 0) ok = false;
@@ -1279,6 +1287,331 @@ bool a7_ai_tts_to_file(const a7_ai_config_t *cfg,
         if (out_err) format_http_error(http_code, api_err, out_err, err_sz);
         return false;
     }
+    return true;
+}
+
+/* ---------------- DeepSeek Official Standalone Tool APIs ---------------- */
+
+static char *run_curl_sync_collect(const a7_ai_config_t *cfg,
+                                   const char *url,
+                                   const char *method,
+                                   const char *const *form_args,
+                                   size_t form_count,
+                                   size_t max_resp_bytes,
+                                   int *out_http_status,
+                                   uint32_t *out_elapsed_ms,
+                                   char *out_err,
+                                   size_t err_sz) {
+    if (out_http_status) *out_http_status = 0;
+    if (out_elapsed_ms) *out_elapsed_ms = 0;
+    if (access("/usr/bin/curl", X_OK) != 0) {
+        if (out_err) snprintf(out_err, err_sz, "系统缺少 /usr/bin/curl");
+        return NULL;
+    }
+
+    char cfg_path[96] = {0};
+    if (!write_curl_cfg_file(cfg_path, sizeof(cfg_path), cfg, url, method,
+                             NULL, NULL, false)) {
+        if (out_err) snprintf(out_err, err_sz, "写入 curl 配置失败");
+        return NULL;
+    }
+
+    int out_pipe[2], err_pipe[2];
+    if (pipe(out_pipe) != 0) {
+        unlink(cfg_path);
+        if (out_err) snprintf(out_err, err_sz, "pipe 失败");
+        return NULL;
+    }
+    if (pipe(err_pipe) != 0) {
+        close(out_pipe[0]); close(out_pipe[1]);
+        unlink(cfg_path);
+        if (out_err) snprintf(out_err, err_sz, "pipe 失败");
+        return NULL;
+    }
+
+    uint64_t t0 = ai_now_ms();
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(out_pipe[0]); close(out_pipe[1]);
+        close(err_pipe[0]); close(err_pipe[1]);
+        unlink(cfg_path);
+        if (out_err) snprintf(out_err, err_sz, "fork 失败");
+        return NULL;
+    }
+
+    if (pid == 0) {
+        close(out_pipe[0]);
+        close(err_pipe[0]);
+        (void)dup2(out_pipe[1], STDOUT_FILENO);
+        (void)dup2(err_pipe[1], STDERR_FILENO);
+        int dn = open("/dev/null", O_RDONLY);
+        if (dn >= 0) {
+            (void)dup2(dn, STDIN_FILENO);
+            if (dn > STDERR_FILENO) close(dn);
+        }
+        if (out_pipe[1] > STDERR_FILENO) close(out_pipe[1]);
+        if (err_pipe[1] > STDERR_FILENO) close(err_pipe[1]);
+
+        char *argv[12];
+        size_t ac = 0;
+        argv[ac++] = (char *)"/usr/bin/curl";
+        argv[ac++] = (char *)"-K";
+        argv[ac++] = cfg_path;
+        for (size_t i = 0; i < form_count && i < 4u && ac + 2u < 12u; i++) {
+            argv[ac++] = (char *)"-F";
+            argv[ac++] = (char *)form_args[i];
+        }
+        argv[ac] = NULL;
+        execv(argv[0], argv);
+        _exit(127);
+    }
+
+    close(out_pipe[1]);
+    close(err_pipe[1]);
+
+    size_t cap = 4096u, len = 0;
+    char *buf = (char *)malloc(cap);
+    if (buf) {
+        buf[0] = '\0';
+        for (;;) {
+            if (len + 1024u >= cap && cap < max_resp_bytes) {
+                size_t ncap = cap * 2u;
+                if (ncap > max_resp_bytes) ncap = max_resp_bytes;
+                char *nb = (char *)realloc(buf, ncap);
+                if (nb) { buf = nb; cap = ncap; }
+            }
+            if (len + 1u >= cap) break;
+            ssize_t n = read(out_pipe[0], buf + len, cap - 1u - len);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (n == 0) break;
+            len += (size_t)n;
+            buf[len] = '\0';
+        }
+    }
+    close(out_pipe[0]);
+
+    char curl_err[256] = {0};
+    ssize_t en = read(err_pipe[0], curl_err, sizeof(curl_err) - 1u);
+    if (en > 0) {
+        curl_err[en] = '\0';
+        while (en > 0 && (curl_err[en - 1] == '\n' || curl_err[en - 1] == '\r')) curl_err[--en] = '\0';
+    }
+    close(err_pipe[0]);
+
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    unlink(cfg_path);
+
+    if (out_elapsed_ms) *out_elapsed_ms = (uint32_t)(ai_now_ms() - t0);
+    int exit_code = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+
+    int http_code = 0;
+    if (buf) {
+        char *mk = strstr(buf, "\n" A7_HTTP_MARKER);
+        if (mk) {
+            http_code = (int)strtol(mk + 1u + strlen(A7_HTTP_MARKER), NULL, 10);
+            *mk = '\0';
+        } else if ((mk = strstr(buf, A7_HTTP_MARKER)) != NULL) {
+            http_code = (int)strtol(mk + strlen(A7_HTTP_MARKER), NULL, 10);
+            *mk = '\0';
+        }
+    }
+    if (out_http_status) *out_http_status = http_code;
+
+    if (!buf || (exit_code != 0 && buf[0] == '\0')) {
+        free(buf);
+        if (out_err) {
+            if (curl_err[0] != '\0') {
+                snprintf(out_err, err_sz, "网络错误 (curl=%d): %.180s", exit_code, curl_err);
+            } else {
+                format_http_error(http_code, NULL, out_err, err_sz);
+            }
+        }
+        return NULL;
+    }
+    return buf;
+}
+
+bool a7_ai_deepseek_ocr(const a7_ai_config_t *cfg,
+                        const char *image_path,
+                        const char *purpose,
+                        a7_ai_ocr_result_t *out) {
+    if (!out) return false;
+    memset(out, 0, sizeof(*out));
+    if (!image_path || image_path[0] == '\0' || access(image_path, R_OK) != 0) {
+        snprintf(out->error, sizeof(out->error), "OCR 图片文件不存在");
+        return false;
+    }
+
+    a7_ai_config_t *local_cfg = (a7_ai_config_t *)malloc(sizeof(*local_cfg));
+    if (!local_cfg) {
+        snprintf(out->error, sizeof(out->error), "内存不足");
+        return false;
+    }
+    if (cfg) *local_cfg = *cfg;
+    else (void)a7_ai_config_load(A7OS_AI_CONF_PATH, local_cfg);
+
+    if (!a7_ai_config_is_ready(local_cfg)) {
+        free(local_cfg);
+        snprintf(out->error, sizeof(out->error), "AI 未配置：请先设置 API Key");
+        return false;
+    }
+
+    char url[320];
+    if (!a7_ai_build_origin_url(local_cfg->base_url, "/v1/tools/ocr", url, sizeof(url))) {
+        free(local_cfg);
+        snprintf(out->error, sizeof(out->error), "无效的 base_url");
+        return false;
+    }
+
+    const char *eff_purpose = (purpose && purpose[0]) ? purpose : "text_recognition";
+    char f_purpose[64];
+    char f_file[300];
+    snprintf(f_purpose, sizeof(f_purpose), "purpose=%s", eff_purpose);
+    snprintf(f_file, sizeof(f_file), "file=@%s", image_path);
+    const char *forms[2] = { f_purpose, f_file };
+
+    char *resp = run_curl_sync_collect(local_cfg, url, "POST", forms, 2u,
+                                       2u * 1024u * 1024u,
+                                       &out->http_status, &out->elapsed_ms,
+                                       out->error, sizeof(out->error));
+    free(local_cfg);
+    if (!resp) return false;
+
+    bool ok = a7_ai_parse_deepseek_ocr_json(resp, out);
+    if (!ok || out->http_status >= 400) {
+        char api_err[256] = {0};
+        (void)a7_ai_parse_error_json(resp, api_err, sizeof(api_err));
+        format_http_error(out->http_status, api_err[0] ? api_err : out->error,
+                          out->error, sizeof(out->error));
+        a7_ai_ocr_result_free(out);
+        out->ok = false;
+        free(resp);
+        return false;
+    }
+    free(resp);
+    return true;
+}
+
+bool a7_ai_deepseek_asr(const a7_ai_config_t *cfg,
+                        const char *audio_path,
+                        a7_ai_asr_result_t *out) {
+    if (!out) return false;
+    memset(out, 0, sizeof(*out));
+    if (!audio_path || audio_path[0] == '\0') {
+        snprintf(out->error, sizeof(out->error), "音频路径为空");
+        return false;
+    }
+    struct stat st;
+    if (stat(audio_path, &st) != 0 || st.st_size <= 0) {
+        snprintf(out->error, sizeof(out->error), "音频文件不存在或为空");
+        return false;
+    }
+    if ((size_t)st.st_size > 8u * 1024u * 1024u) {
+        snprintf(out->error, sizeof(out->error), "音频文件超过 8MB 限制");
+        return false;
+    }
+
+    a7_ai_config_t *local_cfg = (a7_ai_config_t *)malloc(sizeof(*local_cfg));
+    if (!local_cfg) {
+        snprintf(out->error, sizeof(out->error), "内存不足");
+        return false;
+    }
+    if (cfg) *local_cfg = *cfg;
+    else (void)a7_ai_config_load(A7OS_AI_CONF_PATH, local_cfg);
+
+    if (!a7_ai_config_is_ready(local_cfg)) {
+        free(local_cfg);
+        snprintf(out->error, sizeof(out->error), "AI 未配置：请先设置 API Key");
+        return false;
+    }
+
+    char url[320];
+    if (!a7_ai_build_origin_url(local_cfg->base_url, "/v1/tools/asr", url, sizeof(url))) {
+        free(local_cfg);
+        snprintf(out->error, sizeof(out->error), "无效的 base_url");
+        return false;
+    }
+
+    char f_file[300];
+    snprintf(f_file, sizeof(f_file), "file=@%s", audio_path);
+    const char *forms[1] = { f_file };
+
+    char *resp = run_curl_sync_collect(local_cfg, url, "POST", forms, 1u,
+                                       256u * 1024u,
+                                       &out->http_status, &out->elapsed_ms,
+                                       out->error, sizeof(out->error));
+    free(local_cfg);
+    if (!resp) return false;
+
+    bool ok = a7_ai_parse_deepseek_asr_json(resp, out);
+    if (!ok || out->http_status >= 400) {
+        char api_err[256] = {0};
+        (void)a7_ai_parse_error_json(resp, api_err, sizeof(api_err));
+        format_http_error(out->http_status, api_err[0] ? api_err : out->error,
+                          out->error, sizeof(out->error));
+        out->ok = false;
+        free(resp);
+        return false;
+    }
+    free(resp);
+    return true;
+}
+
+bool a7_ai_deepseek_balance(const a7_ai_config_t *cfg, a7_ai_balance_t *out) {
+    if (!out) return false;
+    memset(out, 0, sizeof(*out));
+
+    a7_ai_config_t *local_cfg = (a7_ai_config_t *)malloc(sizeof(*local_cfg));
+    if (!local_cfg) {
+        snprintf(out->error, sizeof(out->error), "内存不足");
+        return false;
+    }
+    if (cfg) *local_cfg = *cfg;
+    else (void)a7_ai_config_load(A7OS_AI_CONF_PATH, local_cfg);
+
+    if (!a7_ai_config_is_ready(local_cfg)) {
+        free(local_cfg);
+        snprintf(out->error, sizeof(out->error), "AI 未配置：请先设置 API Key");
+        return false;
+    }
+
+    /* Keep background balance query snappy */
+    if (local_cfg->timeout_sec <= 0 || local_cfg->timeout_sec > 12) {
+        local_cfg->timeout_sec = 12;
+    }
+    if (local_cfg->connect_timeout_sec <= 0 || local_cfg->connect_timeout_sec > 6) {
+        local_cfg->connect_timeout_sec = 6;
+    }
+
+    char url[320];
+    if (!a7_ai_build_origin_url(local_cfg->base_url, "/user/balance", url, sizeof(url))) {
+        free(local_cfg);
+        snprintf(out->error, sizeof(out->error), "无效的 base_url");
+        return false;
+    }
+
+    char *resp = run_curl_sync_collect(local_cfg, url, "GET", NULL, 0u,
+                                       64u * 1024u,
+                                       &out->http_status, &out->elapsed_ms,
+                                       out->error, sizeof(out->error));
+    free(local_cfg);
+    if (!resp) return false;
+
+    bool ok = a7_ai_parse_deepseek_balance_json(resp, out);
+    if (!ok || out->http_status >= 400) {
+        char api_err[256] = {0};
+        (void)a7_ai_parse_error_json(resp, api_err, sizeof(api_err));
+        format_http_error(out->http_status, api_err[0] ? api_err : out->error,
+                          out->error, sizeof(out->error));
+        out->ok = false;
+        free(resp);
+        return false;
+    }
+    free(resp);
     return true;
 }
 

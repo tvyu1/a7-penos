@@ -64,7 +64,11 @@ typedef struct {
     int   connect_timeout_sec;   /* TCP/TLS connect timeout in seconds (default 10) */
     bool  stream;                /* Default true (SSE real-time streaming) */
     bool  insecure_tls;          /* 1 skips TLS cert verification (LAN self-signed only) */
-    char  reasoning_effort[16];  /* "" | "off" | "low" | "medium" | "high" */
+    char  reasoning_effort[16];  /* "" | "off" | "low" | "medium" | "high" | "max" */
+    bool  web_search;            /* Default true: DeepSeek server-side deepseek_web_search */
+    bool  web_fetch;             /* Default true: DeepSeek server-side deepseek_read_url */
+    bool  cloud_ocr;             /* Default true: prefer DeepSeek /v1/tools/ocr */
+    bool  cloud_asr;             /* Default true: prefer DeepSeek /v1/tools/asr */
 } a7_ai_config_t;
 
 typedef struct {
@@ -87,6 +91,8 @@ typedef struct {
     const char            *json_schema_body; /* Raw JSON schema object string */
     uint32_t               max_image_dim;    /* 0 -> A7_AI_DEFAULT_MAX_IMG (1280px) */
     const char            *reasoning_effort; /* NULL -> inherit cfg.reasoning_effort; ""/"off" omits */
+    int                    enable_web_search;/* -1 -> inherit cfg.web_search, 0 -> off, 1 -> on */
+    int                    enable_web_fetch; /* -1 -> inherit cfg.web_fetch, 0 -> off, 1 -> on */
 } a7_ai_request_t;
 
 typedef struct {
@@ -97,6 +103,7 @@ typedef struct {
     int         prompt_tokens;
     int         completion_tokens;
     int         total_tokens;
+    const char *tool_event;        /* Streaming server_tool_event status hint, "" if none */
 } a7_ai_delta_t;
 
 /* Streaming callback invoked per SSE chunk. Return false to cancel request immediately. */
@@ -127,6 +134,60 @@ typedef struct {
     char     error[256];
 } a7_ai_model_list_t;
 
+typedef struct {
+    bool     ok;
+    int      http_status;
+    uint32_t elapsed_ms;
+    int      page_count;
+    int      total_tokens;
+    char    *text;                 /* Heap-allocated pages[*].text (free via a7_ai_ocr_result_free) */
+    char     error[256];
+} a7_ai_ocr_result_t;
+
+typedef struct {
+    bool     ok;
+    int      http_status;
+    uint32_t elapsed_ms;
+    int      duration_ms;
+    char     text[2048];
+    char     error[256];
+} a7_ai_asr_result_t;
+
+typedef struct {
+    bool     ok;
+    bool     is_available;
+    int      http_status;
+    uint32_t elapsed_ms;
+    char     currency[16];          /* Preferred "CNY", fallback "USD" */
+    char     total_balance[32];
+    char     granted_balance[32];
+    char     topped_up_balance[32];
+    char     usd_total_balance[32]; /* Optional secondary USD total */
+    char     error[256];
+} a7_ai_balance_t;
+
+typedef struct {
+    bool     is_peak;
+    bool     is_pro;
+    int      beijing_wday;          /* 0=Sun .. 6=Sat */
+    int      beijing_hour;          /* 0..23 */
+    int      beijing_min;           /* 0..59 */
+    double   cache_hit_price;       /* Active CNY / 1M tokens */
+    double   cache_miss_price;      /* Active CNY / 1M tokens */
+    double   output_price;          /* Active CNY / 1M tokens */
+    double   offpeak_hit_price;     /* Off-peak CNY / 1M tokens */
+    double   offpeak_miss_price;    /* Off-peak CNY / 1M tokens */
+    double   offpeak_output_price;  /* Off-peak CNY / 1M tokens */
+    double   peak_hit_price;        /* Peak CNY / 1M tokens */
+    double   peak_miss_price;       /* Peak CNY / 1M tokens */
+    double   peak_output_price;     /* Peak CNY / 1M tokens */
+    char     model_tier[32];        /* "deepseek-flash" | "deepseek-v4-pro" */
+    char     period_label[32];      /* "谷时 5折" | "高峰标准" */
+    char     short_badge[24];       /* "谷时5折" | "高峰" */
+    char     next_switch_hint[64];  /* e.g. "距高峰 14:00 剩 52分" */
+    char     summary[192];          /* Complete pricing summary string */
+} a7_ai_pricing_info_t;
+
 /* ---------------- Config Lifecycle ---------------- */
 
 void a7_ai_config_defaults(a7_ai_config_t *out);
@@ -135,13 +196,17 @@ bool a7_ai_config_load(const char *path, a7_ai_config_t *out);
 bool a7_ai_config_save(const char *path, const a7_ai_config_t *cfg);
 bool a7_ai_config_ensure_template(const char *path);
 bool a7_ai_config_is_ready(const a7_ai_config_t *cfg);
+bool a7_ai_is_deepseek_url(const char *base_url);
 void a7_ai_config_mask_key(const char *api_key, char *out, size_t out_sz);
 bool a7_ai_build_endpoint_url(const char *base_url, const char *endpoint_path,
                               char *out_url, size_t out_sz);
+bool a7_ai_build_origin_url(const char *base_url, const char *abs_path,
+                            char *out_url, size_t out_sz);
 
 const char *a7_ai_role_name(a7_ai_role_t role);
 void        a7_ai_request_init(a7_ai_request_t *req);
 void        a7_ai_result_free(a7_ai_result_t *res);
+void        a7_ai_ocr_result_free(a7_ai_ocr_result_t *res);
 
 /* ---------------- Core Standard OpenAI Endpoints ---------------- */
 
@@ -172,6 +237,27 @@ bool a7_ai_tts_to_file(const a7_ai_config_t *cfg,
                        const char *out_path,
                        char *out_err,
                        size_t err_sz);
+
+/* ---------------- DeepSeek Official Standalone Tool APIs ---------------- */
+
+/* POST {origin}/v1/tools/ocr — purpose: "text_recognition" (default) | "rich_layout_recognition" */
+bool a7_ai_deepseek_ocr(const a7_ai_config_t *cfg,
+                        const char *image_path,
+                        const char *purpose,
+                        a7_ai_ocr_result_t *out);
+
+/* POST {origin}/v1/tools/asr — 16-bit PCM WAV / Ogg Opus (<= 8 MiB), auto-detects 21 languages */
+bool a7_ai_deepseek_asr(const a7_ai_config_t *cfg,
+                        const char *audio_path,
+                        a7_ai_asr_result_t *out);
+
+/* GET {origin}/user/balance — queries CNY/USD account balance */
+bool a7_ai_deepseek_balance(const a7_ai_config_t *cfg, a7_ai_balance_t *out);
+
+/* Pure-C real-time Beijing (UTC+8) peak/off-peak DeepSeek pricing calculator */
+void a7_ai_deepseek_pricing_now(const char *model,
+                                int64_t unix_sec_utc,
+                                a7_ai_pricing_info_t *out);
 
 /* ---------------- Study Bundle (Scan -> AI Solver) Bridge ---------------- */
 
@@ -213,6 +299,9 @@ char *a7_ai_build_chat_json(const a7_ai_config_t *cfg, const a7_ai_request_t *re
 bool  a7_ai_parse_error_json(const char *json, char *out_err, size_t err_sz);
 bool  a7_ai_parse_chat_json(const char *json, a7_ai_result_t *out);
 bool  a7_ai_parse_models_json(const char *json, a7_ai_model_list_t *out);
+bool  a7_ai_parse_deepseek_ocr_json(const char *json, a7_ai_ocr_result_t *out);
+bool  a7_ai_parse_deepseek_asr_json(const char *json, a7_ai_asr_result_t *out);
+bool  a7_ai_parse_deepseek_balance_json(const char *json, a7_ai_balance_t *out);
 
 /* Incremental SSE ("data: {...}\n\n") parser for real-time streaming */
 typedef struct a7_ai_sse a7_ai_sse_t;
