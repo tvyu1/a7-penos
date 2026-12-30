@@ -640,7 +640,7 @@ static lv_obj_t *make_btn(lv_obj_t *parent, int32_t w, int32_t h,
 static void sync_scene_pill_ui(ai_client_t *c) {
     if (!c || !c->btn_scene || !c->lbl_scene) return;
     char txt[32];
-    snprintf(txt, sizeof(txt), "%s▾", scene_short_name(c->sess.scene));
+    snprintf(txt, sizeof(txt), "%s", scene_short_name(c->sess.scene));
     lv_label_set_text(c->lbl_scene, txt);
     lv_obj_set_style_bg_color(c->btn_scene, UI_COLOR(scene_badge_color(c->sess.scene)), 0);
 }
@@ -4744,7 +4744,7 @@ static void handle_stream_tick(ai_client_t *c, uint64_t now_ms) {
         }
 
         if (c->live_meta_lbl) {
-            char meta[128];
+            char meta[192];
             if (cancelled) {
                 snprintf(meta, sizeof(meta), "已中断 · %u.%us",
                          (unsigned)(c->last_elapsed_ms / 1000u),
@@ -5216,20 +5216,19 @@ static void build_ui(ai_client_t *c) {
     lv_obj_set_size(tb, 444, 24);
     lv_obj_align(tb, LV_ALIGN_LEFT_MID, 136, 0);
     lv_obj_set_flex_flow(tb, LV_FLEX_FLOW_ROW);
-    lv_obj_set_flex_align(tb, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_flex_align(tb, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_style_pad_column(tb, 4, 0);
 
     lv_obj_t *tb_left = lv_obj_create(tb);
     ui_style_clear_container(tb_left);
-    lv_obj_set_height(tb_left, 24);
-    lv_obj_set_flex_grow(tb_left, 1);
+    lv_obj_set_size(tb_left, 306, 24);
     lv_obj_set_style_clip_corner(tb_left, true, 0);
     lv_obj_set_flex_flow(tb_left, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(tb_left, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_style_pad_column(tb_left, 4, 0);
 
     /* Scene capsule button */
-    c->btn_scene = make_btn(tb_left, 56, 22, "搜题▾", COL_ACCENT_INDIGO, UI_COL_TEXT, 11,
+    c->btn_scene = make_btn(tb_left, 48, 22, "搜题", COL_ACCENT_INDIGO, UI_COL_TEXT, 11,
                             on_topbar_scene_click, c, &c->lbl_scene);
 
     /* State + elapsed indicator capsule */
@@ -5268,13 +5267,13 @@ static void build_ui(ai_client_t *c) {
     lv_label_set_text(c->lbl_ds_info, "谷时5折");
     lv_obj_center(c->lbl_ds_info);
 
-    /* Right 3 compact utility buttons: 会话 / 新聊 / 设置 */
+    /* Right 3 compact utility buttons: 会话 / 新聊 / 设置 (explicit 134px so never clipped!) */
     lv_obj_t *tb_right = lv_obj_create(tb);
     ui_style_clear_container(tb_right);
-    lv_obj_set_size(tb_right, LV_SIZE_CONTENT, 24);
+    lv_obj_set_size(tb_right, 134, 24);
     lv_obj_set_flex_flow(tb_right, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(tb_right, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_set_style_pad_column(tb_right, 3, 0);
+    lv_obj_set_style_pad_column(tb_right, 4, 0);
 
     make_btn(tb_right, 42, 22, "会话", UI_COL_SURFACE_HI, UI_COL_TEXT, 10, on_topbar_sess_click, c, NULL);
     make_btn(tb_right, 42, 22, "新聊", UI_COL_SURFACE_HI, UI_COL_TEXT, 10, on_topbar_new_click,  c, NULL);
