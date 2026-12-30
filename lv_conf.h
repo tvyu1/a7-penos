@@ -87,9 +87,9 @@
 #define LV_USE_MENU                     0
 #define LV_USE_ROLLER                   0
 #define LV_USE_SCALE                    0
-#define LV_USE_SPAN                     0
+#define LV_USE_SPAN                     1
 #define LV_USE_SPINBOX                  0
-#define LV_USE_TABLE                    0
+#define LV_USE_TABLE                    1
 #define LV_USE_TABVIEW                  0
 #define LV_USE_TILEVIEW                 0
 #define LV_USE_WIN                      0

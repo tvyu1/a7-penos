@@ -111,6 +111,46 @@ static void sb_free(strbuf_t *sb) {
 
 /* ---------------- Config & URL Helpers ---------------- */
 
+static char ascii_tolower(char c) {
+    return (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : c;
+}
+
+/* Normalize reasoning_effort aliases (case-insensitive) into "", "off", "low", "medium", "high".
+ * Returns canonical string pointer or NULL if unrecognized. */
+static const char *normalize_reasoning_effort(const char *raw) {
+    if (!raw) return "";
+    char tmp[32];
+    size_t n = 0;
+    while (*raw == ' ' || *raw == '\t' || *raw == '\r' || *raw == '\n') raw++;
+    while (*raw && n + 1u < sizeof(tmp)) {
+        char c = *raw++;
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') break;
+        tmp[n++] = ascii_tolower(c);
+    }
+    tmp[n] = '\0';
+    if (n == 0) return "";
+    if (strcmp(tmp, "off") == 0 || strcmp(tmp, "none") == 0 ||
+        strcmp(tmp, "false") == 0 || strcmp(tmp, "0") == 0 ||
+        strcmp(tmp, "disabled") == 0 || strcmp(tmp, "disable") == 0) {
+        return "off";
+    }
+    if (strcmp(tmp, "low") == 0 || strcmp(tmp, "l") == 0 ||
+        strcmp(tmp, "1") == 0 || strcmp(tmp, "minimal") == 0) {
+        return "low";
+    }
+    if (strcmp(tmp, "medium") == 0 || strcmp(tmp, "med") == 0 ||
+        strcmp(tmp, "mid") == 0 || strcmp(tmp, "m") == 0 ||
+        strcmp(tmp, "2") == 0 || strcmp(tmp, "normal") == 0) {
+        return "medium";
+    }
+    if (strcmp(tmp, "high") == 0 || strcmp(tmp, "hi") == 0 ||
+        strcmp(tmp, "h") == 0 || strcmp(tmp, "3") == 0 ||
+        strcmp(tmp, "max") == 0) {
+        return "high";
+    }
+    return NULL;
+}
+
 static void trim_ws(char *s) {
     if (!s) return;
     char *p = s;
@@ -203,6 +243,11 @@ bool a7_ai_config_parse(const char *text, a7_ai_config_t *out) {
                     out->stream = (strcmp(v, "1") == 0 || strcmp(v, "true") == 0 || strcmp(v, "yes") == 0);
                 } else if (strcmp(k, "insecure_tls") == 0) {
                     out->insecure_tls = (strcmp(v, "1") == 0 || strcmp(v, "true") == 0);
+                } else if (strcmp(k, "reasoning_effort") == 0 || strcmp(k, "reasoning") == 0) {
+                    const char *norm = normalize_reasoning_effort(v);
+                    if (norm) {
+                        snprintf(out->reasoning_effort, sizeof(out->reasoning_effort), "%s", norm);
+                    }
                 }
             }
         }
@@ -412,6 +457,18 @@ char *a7_ai_build_chat_json(const a7_ai_config_t *cfg, const a7_ai_request_t *re
     sb_append_str(&sb, use_stream ? ",\"stream\":true" : ",\"stream\":false");
     if (use_stream) {
         sb_append_str(&sb, ",\"stream_options\":{\"include_usage\":true}");
+    }
+
+    const char *eff_effort = (req->reasoning_effort != NULL)
+                                 ? req->reasoning_effort
+                                 : cfg->reasoning_effort;
+    const char *norm_effort = normalize_reasoning_effort(eff_effort);
+    if (norm_effort &&
+        (strcmp(norm_effort, "low") == 0 ||
+         strcmp(norm_effort, "medium") == 0 ||
+         strcmp(norm_effort, "high") == 0)) {
+        sb_append_str(&sb, ",\"reasoning_effort\":");
+        sb_append_json_escaped(&sb, norm_effort);
     }
 
     if (req->response_format == A7_AI_RESP_JSON_OBJECT) {
@@ -796,7 +853,66 @@ struct a7_ai_sse {
     bool            saw_sse;
     bool            saw_done;
     bool            cancelled;
+    /* Streaming <think>...</think> splitter state */
+    bool            in_think;
+    char            think_tag_buf[16];
+    size_t          think_tag_len;
 };
+
+static bool ci_prefix_match(const char *buf, size_t len, const char *target) {
+    for (size_t i = 0; i < len; i++) {
+        if (target[i] == '\0') return false;
+        if (ascii_tolower(buf[i]) != target[i]) return false;
+    }
+    return true;
+}
+
+static void sse_split_think_byte(a7_ai_sse_t *sse, char c, strbuf_t *out_c, strbuf_t *out_r) {
+    const char *tag = sse->in_think ? "</think>" : "<think>";
+    size_t tag_target_len = sse->in_think ? 8u : 7u;
+
+    if (sse->think_tag_len == 0 && c != '<') {
+        sb_append_char(sse->in_think ? out_r : out_c, c);
+        return;
+    }
+
+    if (sse->think_tag_len < sizeof(sse->think_tag_buf)) {
+        sse->think_tag_buf[sse->think_tag_len++] = c;
+    }
+
+    while (sse->think_tag_len > 0) {
+        tag = sse->in_think ? "</think>" : "<think>";
+        tag_target_len = sse->in_think ? 8u : 7u;
+
+        if (ci_prefix_match(sse->think_tag_buf, sse->think_tag_len, tag)) {
+            if (sse->think_tag_len == tag_target_len) {
+                sse->in_think = !sse->in_think;
+                sse->think_tag_len = 0;
+            }
+            return;
+        }
+        /* First buffered byte cannot start the tag: emit it and re-evaluate remainder */
+        sb_append_char(sse->in_think ? out_r : out_c, sse->think_tag_buf[0]);
+        sse->think_tag_len--;
+        if (sse->think_tag_len > 0) {
+            memmove(sse->think_tag_buf, sse->think_tag_buf + 1, sse->think_tag_len);
+        }
+    }
+}
+
+static void sse_split_think(a7_ai_sse_t *sse, const char *in, size_t len,
+                            strbuf_t *out_c, strbuf_t *out_r) {
+    if (!in || len == 0) return;
+    for (size_t i = 0; i < len; i++) {
+        sse_split_think_byte(sse, in[i], out_c, out_r);
+    }
+}
+
+static void sse_flush_think(a7_ai_sse_t *sse, strbuf_t *out_c, strbuf_t *out_r) {
+    if (sse->think_tag_len == 0) return;
+    sb_append_mem(sse->in_think ? out_r : out_c, sse->think_tag_buf, sse->think_tag_len);
+    sse->think_tag_len = 0;
+}
 
 a7_ai_sse_t *a7_ai_sse_create(a7_ai_stream_cb cb, void *ud) {
     a7_ai_sse_t *sse = (a7_ai_sse_t *)calloc(1, sizeof(*sse));
@@ -835,11 +951,18 @@ static bool sse_process_line(a7_ai_sse_t *sse, const char *line, size_t len) {
 
     if (plen == 6u && strncmp(payload, "[DONE]", 6) == 0) {
         sse->saw_done = true;
+        strbuf_t fc, fr;
+        sb_init(&fc, 16u);
+        sb_init(&fr, 16u);
+        sse_flush_think(sse, &fc, &fr);
+        if (fc.len > 0) sb_append_mem(&sse->content_acc, fc.data, fc.len);
+        if (fr.len > 0) sb_append_mem(&sse->reasoning_acc, fr.data, fr.len);
+        bool keep = true;
         if (sse->cb) {
             a7_ai_delta_t d;
             memset(&d, 0, sizeof(d));
-            d.content = "";
-            d.reasoning_content = "";
+            d.content = (fc.len > 0 && fc.data) ? fc.data : "";
+            d.reasoning_content = (fr.len > 0 && fr.data) ? fr.data : "";
             d.finish_reason = sse->finish_reason;
             d.done = true;
             d.prompt_tokens = sse->prompt_tokens;
@@ -847,10 +970,12 @@ static bool sse_process_line(a7_ai_sse_t *sse, const char *line, size_t len) {
             d.total_tokens = sse->total_tokens;
             if (!sse->cb(&d, sse->ud)) {
                 sse->cancelled = true;
-                return false;
+                keep = false;
             }
         }
-        return true;
+        sb_free(&fc);
+        sb_free(&fr);
+        return keep;
     }
 
     /* Null-terminated copy for JSON parsing */
@@ -870,7 +995,8 @@ static bool sse_process_line(a7_ai_sse_t *sse, const char *line, size_t len) {
     }
     parse_usage_obj(jcopy, &sse->prompt_tokens, &sse->completion_tokens, &sse->total_tokens);
 
-    strbuf_t dc, dr;
+    strbuf_t raw_dc, dc, dr;
+    sb_init(&raw_dc, 64u);
     sb_init(&dc, 64u);
     sb_init(&dr, 64u);
     char fr[32] = {0};
@@ -886,11 +1012,15 @@ static bool sse_process_line(a7_ai_sse_t *sse, const char *line, size_t len) {
         if (!delta) delta = json_obj_get(c0, "message");
         if (delta) {
             const char *cv = json_obj_get(delta, "content");
-            if (cv) (void)json_val_to_strbuf(cv, &dc);
+            if (cv) (void)json_val_to_strbuf(cv, &raw_dc);
             const char *rv = json_obj_get(delta, "reasoning_content");
             if (!rv) rv = json_obj_get(delta, "reasoning");
             if (rv) (void)json_val_to_strbuf(rv, &dr);
         }
+    }
+
+    if (raw_dc.len > 0) {
+        sse_split_think(sse, raw_dc.data, raw_dc.len, &dc, &dr);
     }
 
     if (dc.len > 0) sb_append_mem(&sse->content_acc, dc.data, dc.len);
@@ -911,6 +1041,7 @@ static bool sse_process_line(a7_ai_sse_t *sse, const char *line, size_t len) {
         if (!keep_going) sse->cancelled = true;
     }
 
+    sb_free(&raw_dc);
     sb_free(&dc);
     sb_free(&dr);
     free(jcopy);
@@ -944,6 +1075,9 @@ bool a7_ai_sse_finish(a7_ai_sse_t *sse, a7_ai_result_t *out) {
     if (!sse->cancelled && sse->line_buf.len > 0) {
         (void)sse_process_line(sse, sse->line_buf.data, sse->line_buf.len);
         sse->line_buf.len = 0;
+    }
+    if (!sse->cancelled && sse->think_tag_len > 0) {
+        sse_flush_think(sse, &sse->content_acc, &sse->reasoning_acc);
     }
 
     out->cancelled = sse->cancelled;

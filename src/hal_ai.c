@@ -95,7 +95,8 @@ bool a7_ai_config_save(const char *path, const a7_ai_config_t *cfg) {
             "connect_timeout_sec=%d\n"
             "insecure_tls=%d\n"
             "proxy=%s\n"
-            "extra_header=%s\n",
+            "extra_header=%s\n"
+            "reasoning_effort=%s\n",
             cfg->base_url,
             cfg->api_key,
             cfg->model,
@@ -110,7 +111,8 @@ bool a7_ai_config_save(const char *path, const a7_ai_config_t *cfg) {
             cfg->connect_timeout_sec > 0 ? cfg->connect_timeout_sec : 10,
             cfg->insecure_tls ? 1 : 0,
             cfg->proxy,
-            cfg->extra_header);
+            cfg->extra_header,
+            cfg->reasoning_effort);
     bool ok = (fflush(fp) == 0);
     if (ok) (void)fsync(fileno(fp));
     if (fclose(fp) != 0) ok = false;

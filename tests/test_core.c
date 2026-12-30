@@ -15,6 +15,7 @@
 #include "a7os/scan_session.h"
 #include "a7os/asr.h"
 #include "a7os/ai.h"
+#include "a7os/ai_client_core.h"
 #include "a7os/calc_eval.h"
 #include "a7os/notes.h"
 #include "a7os/dict.h"
@@ -2258,6 +2259,218 @@ static void test_v7_pinyin_clipboard_notify_and_cn_dict(void) {
     assert(strcmp(req.cmd, "notify.clear") == 0);
 }
 
+static void test_v11_ai_client_core(void) {
+    /* 1. reasoning_effort config parsing (case-insensitive & aliases) + JSON serialization */
+    a7_ai_config_t cfg;
+    assert(a7_ai_config_parse(
+        "base_url=https://api.openai.com/v1\n"
+        "api_key=sk-testkey12345678\n"
+        "model=o3-mini\n"
+        "reasoning_effort=HIGH\n", &cfg));
+    assert(strcmp(cfg.reasoning_effort, "high") == 0);
+
+    a7_ai_message_t msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.role = A7_AI_ROLE_USER;
+    msg.content = "1+1=?";
+    a7_ai_request_t req;
+    a7_ai_request_init(&req);
+    req.messages = &msg;
+    req.message_count = 1;
+
+    /* Inherit cfg.reasoning_effort ("high") */
+    char *j1 = a7_ai_build_chat_json(&cfg, &req);
+    assert(j1 && strstr(j1, "\"reasoning_effort\":\"high\"") != NULL);
+    free(j1);
+
+    /* Request override to "medium" (alias "Med") */
+    req.reasoning_effort = "Med";
+    char *j2 = a7_ai_build_chat_json(&cfg, &req);
+    assert(j2 && strstr(j2, "\"reasoning_effort\":\"medium\"") != NULL);
+    free(j2);
+
+    /* Request override to "low" */
+    req.reasoning_effort = "low";
+    char *j3 = a7_ai_build_chat_json(&cfg, &req);
+    assert(j3 && strstr(j3, "\"reasoning_effort\":\"low\"") != NULL);
+    free(j3);
+
+    /* Request override to "off" or "" must omit reasoning_effort */
+    req.reasoning_effort = "off";
+    char *j4 = a7_ai_build_chat_json(&cfg, &req);
+    assert(j4 && strstr(j4, "reasoning_effort") == NULL);
+    free(j4);
+
+    assert(a7_ai_config_parse(
+        "base_url=https://api.openai.com/v1\napi_key=sk-12345678\nmodel=gpt-4o\nreasoning_effort=none\n", &cfg));
+    assert(strcmp(cfg.reasoning_effort, "off") == 0);
+    req.reasoning_effort = NULL;
+    char *j5 = a7_ai_build_chat_json(&cfg, &req);
+    assert(j5 && strstr(j5, "reasoning_effort") == NULL);
+    free(j5);
+
+    /* 2. SSE streaming <think>...</think> split across tiny chunks + delta.reasoning alias */
+    const char *sse_think =
+        "data: {\"model\":\"qwen3\",\"choices\":[{\"delta\":{\"content\":\"<th\"}}]}\n\n"
+        "data: {\"choices\":[{\"delta\":{\"content\":\"ink>先推\"}}]}\n\n"
+        "data: {\"choices\":[{\"delta\":{\"content\":\"导一步</th\"}}]}\n\n"
+        "data: {\"choices\":[{\"delta\":{\"content\":\"ink>正式答案：x=2\"}}]}\n\n"
+        "data: {\"choices\":[{\"delta\":{\"reasoning\":\"补充思考\"},\"finish_reason\":\"stop\"}]}\n\n"
+        "data: [DONE]\n\n";
+    ut_sse_ctx_t sctx;
+    memset(&sctx, 0, sizeof(sctx));
+    a7_ai_sse_t *sse = a7_ai_sse_create(ut_sse_cb, &sctx);
+    assert(sse != NULL);
+    size_t slen = strlen(sse_think);
+    for (size_t off = 0; off < slen; off += 7u) {
+        size_t take = (off + 7u <= slen) ? 7u : (slen - off);
+        assert(a7_ai_sse_feed(sse, sse_think + off, take));
+    }
+    a7_ai_result_t ares;
+    memset(&ares, 0, sizeof(ares));
+    assert(a7_ai_sse_finish(sse, &ares));
+    assert(sctx.got_done);
+    assert(ares.reasoning_content && strcmp(ares.reasoning_content, "先推导一步补充思考") == 0);
+    assert(ares.content && strcmp(ares.content, "正式答案：x=2") == 0);
+    assert(strcmp(sctx.r_acc, "先推导一步补充思考") == 0);
+    assert(strcmp(sctx.acc, "正式答案：x=2") == 0);
+    a7_ai_result_free(&ares);
+    a7_ai_sse_destroy(sse);
+
+    /* Partial non-tag '<' flushed cleanly at stream end */
+    memset(&sctx, 0, sizeof(sctx));
+    sse = a7_ai_sse_create(ut_sse_cb, &sctx);
+    const char *sse_lt =
+        "data: {\"choices\":[{\"delta\":{\"content\":\"a<b and <th\"}}]}\n\n"
+        "data: [DONE]\n\n";
+    assert(a7_ai_sse_feed(sse, sse_lt, strlen(sse_lt)));
+    memset(&ares, 0, sizeof(ares));
+    assert(a7_ai_sse_finish(sse, &ares));
+    assert(ares.content && strcmp(ares.content, "a<b and <th") == 0);
+    a7_ai_result_free(&ares);
+    a7_ai_sse_destroy(sse);
+
+    /* 3. Block math rendering via libtexprintf + streaming incomplete formula safety */
+    char *mb1 = a7_ai_math_render_block("\\frac{a+b}{c+d}", 44);
+    assert(mb1 && mb1[0] != '\0');
+    assert(strstr(mb1, "a") != NULL && strstr(mb1, "d") != NULL);
+    free(mb1);
+
+    char *mb2 = a7_ai_math_render_block("\\sqrt{x^2+1}", 44);
+    assert(mb2 && mb2[0] != '\0');
+    assert(strstr(mb2, "x") != NULL && strstr(mb2, "1") != NULL);
+    free(mb2);
+
+    char *mb3 = a7_ai_math_render_block("\\sum_{i=1}^n i", 44);
+    assert(mb3 && mb3[0] != '\0');
+    free(mb3);
+
+    /* Unclosed streaming formulas must never crash and must yield readable text */
+    char *mb4 = a7_ai_math_render_block("\\frac{1}{2", 44);
+    assert(mb4 && mb4[0] != '\0' && strstr(mb4, "1") != NULL && strstr(mb4, "2") != NULL);
+    free(mb4);
+
+    char *mb5 = a7_ai_math_render_block("\\sqrt{x^2 + \\", 44);
+    assert(mb5 && mb5[0] != '\0' && strstr(mb5, "x") != NULL);
+    free(mb5);
+
+    /* 4. Inline math rendering: single-line compact Unicode */
+    char *mi1 = a7_ai_math_render_inline("x^2 + y_1 \\le \\sqrt{a+b} \\to \\infty");
+    assert(mi1 && strchr(mi1, '\n') == NULL);
+    assert(strstr(mi1, "²") != NULL && strstr(mi1, "₁") != NULL);
+    assert(strstr(mi1, "≤") != NULL && strstr(mi1, "√") != NULL);
+    assert(strstr(mi1, "→") != NULL && strstr(mi1, "∞") != NULL);
+    free(mi1);
+
+    char *mi2 = a7_ai_math_render_inline("\\frac{\\alpha + \\beta}{2}");
+    assert(mi2 && strchr(mi2, '\n') == NULL);
+    assert(strstr(mi2, "α") != NULL && strstr(mi2, "β") != NULL && strstr(mi2, "/") != NULL);
+    free(mi2);
+
+    /* 5. Streaming Markdown preprocessor */
+    char *mp1 = a7_ai_md_prepare_streaming("```c\nint x = 1; // \\[raw\\]");
+    assert(mp1 != NULL);
+    assert(strstr(mp1, "\\[raw\\]") != NULL); /* Untouched inside code fence */
+    assert(strstr(mp1, "\n```") != NULL);     /* Auto-closed trailing fence */
+    free(mp1);
+
+    char *mp2 = a7_ai_md_prepare_streaming("求解 \\(x^2=4\\) 和 **重点");
+    assert(mp2 != NULL);
+    assert(strstr(mp2, "$x^2=4$") != NULL);
+    assert(strstr(mp2, "**重点**") != NULL);
+    free(mp2);
+
+    char *mp3 = a7_ai_md_prepare_streaming("公式：\n\\[\\frac{1}{2");
+    assert(mp3 != NULL);
+    assert(strstr(mp3, "$$\\frac{1}{2") != NULL);
+    assert(strstr(mp3, "\n$$") != NULL);
+    free(mp3);
+
+    /* 6. Study scenes & multi-session store roundtrip */
+    assert(a7_ai_scene_count() == 4u);
+    assert(strcmp(a7_ai_scene_name(A7_AI_SCENE_SOLVE), "搜题") == 0);
+    assert(strcmp(a7_ai_scene_name(A7_AI_SCENE_TRANSLATE), "中英翻译") == 0);
+    assert(strcmp(a7_ai_scene_name(A7_AI_SCENE_VOCAB), "词汇精讲") == 0);
+    assert(strcmp(a7_ai_scene_name(A7_AI_SCENE_FREE), "自由问答") == 0);
+    for (size_t i = 0; i < a7_ai_scene_count(); i++) {
+        const char *pr = a7_ai_scene_prompt((a7_ai_scene_t)i);
+        assert(pr && pr[0] != '\0');
+    }
+
+    const char *sdir = "/tmp/a7_ut_ai_sessions_v11";
+    a7_ai_session_t s1, s2, loaded;
+    assert(a7_ai_store_create(sdir, A7_AI_SCENE_SOLVE, NULL, &s1));
+    assert(s1.id[0] != '\0' && s1.scene == A7_AI_SCENE_SOLVE);
+    assert(a7_ai_session_append_msg(&s1, A7_AI_ROLE_USER,
+                                    "解一元二次方程 x^2 - 5x + 6 = 0", NULL,
+                                    "/userdisk/a7os/scans/q1.png", 0, 0));
+    /* First user message automatically sets readable session title */
+    assert(strstr(s1.title, "解一元二次方程") != NULL);
+    assert(a7_ai_session_append_msg(&s1, A7_AI_ROLE_ASSISTANT,
+                                    "答案：$x_1=2, x_2=3$", "因式分解 (x-2)(x-3)=0",
+                                    NULL, 820, 64));
+    assert(a7_ai_store_save(sdir, &s1));
+
+    /* Verify 0600 file permissions */
+    char spath[256];
+    snprintf(spath, sizeof(spath), "%s/%s.json", sdir, s1.id);
+    struct stat st_s;
+    assert(stat(spath, &st_s) == 0 && (st_s.st_mode & 0777) == 0600);
+
+    assert(a7_ai_store_load(sdir, s1.id, &loaded));
+    assert(strcmp(loaded.id, s1.id) == 0);
+    assert(strcmp(loaded.title, s1.title) == 0);
+    assert(loaded.scene == A7_AI_SCENE_SOLVE);
+    assert(loaded.msg_count == 2u);
+    assert(loaded.msgs[0].role == A7_AI_ROLE_USER);
+    assert(strcmp(loaded.msgs[0].image_path, "/userdisk/a7os/scans/q1.png") == 0);
+    assert(loaded.msgs[1].role == A7_AI_ROLE_ASSISTANT);
+    assert(strcmp(loaded.msgs[1].content, "答案：$x_1=2, x_2=3$") == 0);
+    assert(loaded.msgs[1].reasoning && strcmp(loaded.msgs[1].reasoning, "因式分解 (x-2)(x-3)=0") == 0);
+    assert(loaded.msgs[1].think_ms == 820u && loaded.msgs[1].tokens == 64);
+    a7_ai_session_free(&loaded);
+
+    assert(a7_ai_store_create(sdir, A7_AI_SCENE_VOCAB, "词汇测试", &s2));
+    s2.updated_ms = s1.updated_ms + 1000ULL;
+    assert(a7_ai_store_save(sdir, &s2));
+
+    a7_ai_session_meta_t metas[8];
+    size_t mcnt = a7_ai_store_list(sdir, metas, 8);
+    assert(mcnt == 2u);
+    assert(strcmp(metas[0].id, s2.id) == 0 && metas[0].scene == A7_AI_SCENE_VOCAB);
+    assert(strcmp(metas[1].id, s1.id) == 0 && metas[1].msg_count == 2u);
+
+    a7_ai_session_clear(&s1);
+    assert(s1.msg_count == 0u);
+    assert(a7_ai_store_delete(sdir, s1.id));
+    assert(a7_ai_store_delete(sdir, s2.id));
+    assert(!a7_ai_store_delete(sdir, "../evil"));
+    assert(a7_ai_store_list(sdir, metas, 8) == 0u);
+    (void)rmdir(sdir);
+    a7_ai_session_free(&s1);
+    a7_ai_session_free(&s2);
+}
+
 int main(void) {
     test_hal_rotate_corners_and_pitch();
     test_proc_stat_and_cpu_percent();
@@ -2283,6 +2496,7 @@ int main(void) {
     test_v9_edge_cases_and_roundtrips();
     test_v10_rfc1918_srs_clamp_and_prefs_edges();
     test_v7_pinyin_clipboard_notify_and_cn_dict();
+    test_v11_ai_client_core();
     printf("ALL CORE UNIT TESTS PASSED\n");
     return 0;
 }

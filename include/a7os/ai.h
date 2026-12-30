@@ -64,6 +64,7 @@ typedef struct {
     int   connect_timeout_sec;   /* TCP/TLS connect timeout in seconds (default 10) */
     bool  stream;                /* Default true (SSE real-time streaming) */
     bool  insecure_tls;          /* 1 skips TLS cert verification (LAN self-signed only) */
+    char  reasoning_effort[16];  /* "" | "off" | "low" | "medium" | "high" */
 } a7_ai_config_t;
 
 typedef struct {
@@ -85,6 +86,7 @@ typedef struct {
     const char            *json_schema_name; /* Required when A7_AI_RESP_JSON_SCHEMA */
     const char            *json_schema_body; /* Raw JSON schema object string */
     uint32_t               max_image_dim;    /* 0 -> A7_AI_DEFAULT_MAX_IMG (1280px) */
+    const char            *reasoning_effort; /* NULL -> inherit cfg.reasoning_effort; ""/"off" omits */
 } a7_ai_request_t;
 
 typedef struct {

@@ -1,0 +1,12 @@
+{
+  "api_version": 1,
+  "id": "ai-client",
+  "name": "AI 助手",
+  "version": "1.0.0",
+  "author": "A7-PenOS",
+  "exec": "/userdisk/a7os/apps/ai-client/a7-ai-client",
+  "icon": "ai",
+  "color": "#6366F1",
+  "description": "搜题 · 公式 · 流式问答",
+  "permissions": ["scanner", "ocr", "audio", "asr", "network", "ai"]
+}
