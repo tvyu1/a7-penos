@@ -310,6 +310,15 @@ bool a7_ai_list_models(const a7_ai_config_t *c, a7_ai_model_list_t *o) { (void)c
 bool a7_ai_tts_to_file(const a7_ai_config_t *c, const char *t, const char *v, const char *f, const char *p, char *e, size_t es) {
     (void)c; (void)t; (void)v; (void)f; (void)p; (void)e; (void)es; return false;
 }
+bool a7_ai_deepseek_ocr(const a7_ai_config_t *c, const char *p, const char *pu, a7_ai_ocr_result_t *o) {
+    (void)c; (void)p; (void)pu; (void)o; return false;
+}
+bool a7_ai_deepseek_asr(const a7_ai_config_t *c, const char *p, a7_ai_asr_result_t *o) {
+    (void)c; (void)p; (void)o; return false;
+}
+bool a7_ai_deepseek_balance(const a7_ai_config_t *c, a7_ai_balance_t *o) {
+    (void)c; (void)o; return false;
+}
 bool a7_ai_ask_study_bundle(const a7_ai_config_t *c, const char *b, const char *q, bool inc, a7_ai_stream_cb cb, void *ud, a7_ai_result_t *o) {
     (void)c; (void)b; (void)q; (void)inc; (void)cb; (void)ud; (void)o; return false;
 }

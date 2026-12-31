@@ -51,6 +51,8 @@
 #define AI_STREAM_THROTTLE_MS  85u
 #define AI_MAX_SCAN_FRAMES     420u
 #define AI_MAX_CONTEXT_MSGS    40u
+#define AI_MAX_HISTORY_IMAGES  6u
+#define AI_BAL_CACHE_TTL_MS    300000u
 #define AI_MODAL_IMG_W         600
 #define AI_MODAL_IMG_H         124
 #define AI_MAX_IMG_FILE_BYTES  (8u * 1024u * 1024u)
@@ -272,6 +274,7 @@ typedef struct ai_client {
     bool                bal_silent;
     a7_ai_balance_t     bal_info;
     a7_ai_balance_t    *bal_res;
+    uint64_t            bal_last_fetch_ms;
     uint64_t            last_pricing_tick_ms;
 
     /* Async model fetch state */
@@ -1768,6 +1771,8 @@ static think_fold_t *create_assistant_bubble(ai_client_t *c,
                                              size_t source_count,
                                              uint32_t think_ms,
                                              int tokens,
+                                             int prompt_tokens,
+                                             int cache_hit_tokens,
                                              size_t msg_idx,
                                              bool show_regen,
                                              bool is_live,
@@ -1870,8 +1875,14 @@ static think_fold_t *create_assistant_bubble(ai_client_t *c,
         lv_obj_set_style_text_font(meta, UI_FONT_14, 0);
         lv_obj_set_style_text_color(meta, UI_COLOR(0x94A3B8u), 0);
         if (tokens > 0) {
-            char mbuf[64];
-            snprintf(mbuf, sizeof(mbuf), "%d tokens", tokens);
+            char mbuf[96];
+            if (cache_hit_tokens > 0 && prompt_tokens > 0) {
+                int pct = (cache_hit_tokens * 100) / prompt_tokens;
+                if (pct > 100) pct = 100;
+                snprintf(mbuf, sizeof(mbuf), "%d tok · 缓存%d%%", tokens, pct);
+            } else {
+                snprintf(mbuf, sizeof(mbuf), "%d tok", tokens);
+            }
             lv_label_set_text(meta, mbuf);
         } else {
             lv_obj_add_flag(meta, LV_OBJ_FLAG_HIDDEN);
@@ -1888,69 +1899,18 @@ static think_fold_t *create_assistant_bubble(ai_client_t *c,
     return tf;
 }
 
-/* ---------------- Empty-State Quick Prompt Pills ---------------- */
-
-typedef struct {
-    const char *label;
-    const char *prompt;
-    int         action; /* 0 = send prompt, 1 = open scan hint/menu, 2 = open IME */
-} quick_pill_t;
-
-static void on_quick_pill_click(lv_event_t *e) {
-    ai_client_t *c = g_ai;
-    const quick_pill_t *qp = (const quick_pill_t *)lv_event_get_user_data(e);
-    if (!c || !qp) return;
-
-    if (qp->action == 1) {
-        a7_app_toast(c->app, "请按压笔尖滑动扫描，或点底部「扫图」", 1800);
-        return;
-    }
-    if (qp->action == 2) {
-        open_ime_for(c, IME_TARGET_DRAFT, "输入提问或编辑 OCR 文本",
-                     c->draft_text, "支持中文拼音 / 英文 / 数学式",
-                     sizeof(c->draft_text) - 1u, false);
-        return;
-    }
-    if (qp->prompt && qp->prompt[0]) {
-        send_user_message(c, qp->prompt);
-    }
-}
+/* ---------------- Empty-State Guide (Non-Clickable, Zero Accidental Taps) ---------------- */
 
 static void render_empty_scene_prompts(ai_client_t *c) {
-    static const quick_pill_t k_solve[3] = {
-        { "按笔尖扫描题目自动拼接求解", NULL, 1 },
-        { "解方程 x^2-5x+6=0", "请解一元二次方程 $x^2 - 5x + 6 = 0$，给出求根公式与验算。", 0 },
-        { "二次函数顶点公式", "请写出二次函数 $y=ax^2+bx+c$ 的顶点坐标公式与配方法推导。", 0 },
-    };
-    static const quick_pill_t k_trans[3] = {
-        { "输入或扫句进行中英互译", NULL, 2 },
-        { "英译中: Practice makes perfect.", "Practice makes perfect.", 0 },
-        { "中译英: 学而不思则罔", "请翻译：学而不思则罔，思而不学则殆。", 0 },
-    };
-    static const quick_pill_t k_vocab[3] = {
-        { "扫词或输入单词精讲", NULL, 2 },
-        { "精讲 perseverance", "perseverance", 0 },
-        { "辨析 affect / effect", "请辨析 affect 与 effect 的核心用法差异。", 0 },
-    };
-    static const quick_pill_t k_free[3] = {
-        { "表格对比 DNA 与 RNA", "请用简洁表格对比 DNA 与 RNA 的结构与功能差异。", 0 },
-        { "欧拉公式推导简介", "请简明介绍欧拉公式 $e^{i\\pi}+1=0$ 的意义。", 0 },
-        { "制定英语背词计划", "请给我制定一个 7 天高效背诵英语核心词的计划。", 0 },
-    };
-
-    const quick_pill_t *arr = k_free;
     const char *subtitle = "自由问答 · 支持 Markdown、表格与 2D 数学公式";
     switch (c->sess.scene) {
     case A7_AI_SCENE_SOLVE:
-        arr = k_solve;
-        subtitle = "搜题模式 · 压笔多行扫题自动拼图，公式 2D 排版";
+        subtitle = "搜题模式 · 压笔多行扫题自动拼图，支持分式 2D 排版";
         break;
     case A7_AI_SCENE_TRANSLATE:
-        arr = k_trans;
         subtitle = "中英翻译 · 自动判断语向，提炼高频地道搭配";
         break;
     case A7_AI_SCENE_VOCAB:
-        arr = k_vocab;
         subtitle = "词汇精讲 · 音标释义、词根记忆、例句与辨析";
         break;
     default:
@@ -1963,30 +1923,18 @@ static void render_empty_scene_prompts(ai_client_t *c) {
     lv_obj_set_height(box, LV_SIZE_CONTENT);
     lv_obj_set_flex_flow(box, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_flex_align(box, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_set_style_pad_top(box, 12, 0);
-    lv_obj_set_style_pad_row(box, 8, 0);
+    lv_obj_set_style_pad_top(box, 26, 0);
+    lv_obj_set_style_pad_row(box, 6, 0);
 
     lv_obj_t *hdr = lv_label_create(box);
     lv_obj_set_style_text_font(hdr, UI_FONT_14, 0);
-    lv_obj_set_style_text_color(hdr, UI_COLOR(0x475569u), 0);
+    lv_obj_set_style_text_color(hdr, UI_COLOR(0x334155u), 0);
     lv_label_set_text(hdr, subtitle);
 
-    lv_obj_t *row = lv_obj_create(box);
-    ui_style_clear_container(row);
-    lv_obj_set_width(row, LV_PCT(100));
-    lv_obj_set_height(row, LV_SIZE_CONTENT);
-    lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW_WRAP);
-    lv_obj_set_flex_align(row, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_set_style_pad_column(row, 6, 0);
-    lv_obj_set_style_pad_row(row, 6, 0);
-
-    for (int i = 0; i < 3; i++) {
-        lv_obj_t *pill = make_btn(row, 0, 26, arr[i].label,
-                                  COL_AI_CARD_BG, 0x1E293Bu, 13,
-                                  on_quick_pill_click, (void *)&arr[i], NULL);
-        lv_obj_set_style_border_width(pill, 1, 0);
-        lv_obj_set_style_border_color(pill, UI_COLOR(COL_AI_CARD_BORDER), 0);
-    }
+    lv_obj_t *hint = lv_label_create(box);
+    lv_obj_set_style_text_font(hint, UI_FONT_14, 0);
+    lv_obj_set_style_text_color(hint, UI_COLOR(0x94A3B8u), 0);
+    lv_label_set_text(hint, "压笔扫题 · 长按语音键提问 · 点击底部输入框开始对话");
 }
 
 static void rebuild_chat_list(ai_client_t *c) {
@@ -2022,6 +1970,7 @@ static void rebuild_chat_list(ai_client_t *c) {
             (void)create_assistant_bubble(c, m->content, m->reasoning,
                                           m->sources, m->source_count,
                                           m->think_ms, m->tokens,
+                                          m->prompt_tokens, m->cache_hit_tokens,
                                           i, (i == last_assistant_idx), false,
                                           NULL, NULL, NULL);
         }
@@ -2039,7 +1988,7 @@ typedef struct {
     a7_ai_config_t  cfg;
     a7_ai_message_t msgs[A7_AI_MAX_MESSAGES];
     char           *owned_texts[A7_AI_MAX_MESSAGES];
-    char           *owned_img;
+    char           *owned_imgs[A7_AI_MAX_MESSAGES];
     size_t          msg_count;
     bool            enable_title;
 } ai_stream_job_t;
@@ -2053,8 +2002,8 @@ static void free_stream_job(ai_stream_job_t *job) {
     if (!job) return;
     for (size_t i = 0; i < job->msg_count; i++) {
         free(job->owned_texts[i]);
+        free(job->owned_imgs[i]);
     }
-    free(job->owned_img);
     free(job);
 }
 
@@ -2202,7 +2151,7 @@ static void cancel_active_stream(ai_client_t *c, bool bump_gen) {
 static void launch_stream_for_session(ai_client_t *c, const char *img_path) {
     if (!c || c->sess.msg_count == 0) return;
 
-    c->live_think_fold = create_assistant_bubble(c, "", "", NULL, 0, 0, 0,
+    c->live_think_fold = create_assistant_bubble(c, "", "", NULL, 0, 0, 0, 0, 0,
                                                  SIZE_MAX, false, true,
                                                  &c->live_card, &c->live_body_cont, &c->live_meta_lbl);
 
@@ -2245,6 +2194,7 @@ static void launch_stream_for_session(ai_client_t *c, const char *img_path) {
     }
 
     const size_t max_slots = A7_AI_MAX_MESSAGES;
+    size_t imgs_attached = 0u;
     for (size_t i = start_idx; i < c->sess.msg_count && job->msg_count < max_slots; i++) {
         const a7_ai_chat_msg_t *m = &c->sess.msgs[i];
         if (m->role != A7_AI_ROLE_USER && m->role != A7_AI_ROLE_ASSISTANT) continue;
@@ -2272,11 +2222,21 @@ static void launch_stream_for_session(ai_client_t *c, const char *img_path) {
         job->owned_texts[slot] = dup;
         job->msgs[slot].role = m->role;
         job->msgs[slot].content = dup;
-        /* Attach Vision image only on the latest user turn to save RV1106G RAM & bandwidth */
-        if (i == last_user_idx && img_path && img_path[0] != '\0' && access(img_path, R_OK) == 0) {
-            job->owned_img = strdup(img_path);
-            job->msgs[slot].image_path = job->owned_img;
-            job->msgs[slot].image_detail = "auto";
+        /* KV Cache prefix preservation: keep historical scan images in the active prefix
+         * (backed by deterministic /tmp/a7_ai_imgcache Data-URIs) so multi-turn follow-ups
+         * never mutate earlier turns and keep DeepSeek KV Cache hits intact! */
+        const char *m_img = (i == last_user_idx && img_path && img_path[0] != '\0')
+                                ? img_path
+                                : m->image_path;
+        if (m->role == A7_AI_ROLE_USER && m_img && m_img[0] != '\0' &&
+            (i == last_user_idx || imgs_attached < AI_MAX_HISTORY_IMAGES) &&
+            access(m_img, R_OK) == 0) {
+            job->owned_imgs[slot] = strdup(m_img);
+            if (job->owned_imgs[slot]) {
+                job->msgs[slot].image_path = job->owned_imgs[slot];
+                job->msgs[slot].image_detail = "auto";
+                imgs_attached++;
+            }
         }
     }
 
@@ -2498,6 +2458,12 @@ static void launch_balance_fetch(ai_client_t *c, bool use_edit_cfg, bool silent)
         if (!silent) {
             a7_app_toast(c->app, "请先选择 DeepSeek 并配置 API Key", 1500);
         }
+        return;
+    }
+
+    uint64_t now = a7_app_now_ms();
+    if (silent && c->bal_has_data && c->bal_last_fetch_ms > 0 &&
+        now < c->bal_last_fetch_ms + AI_BAL_CACHE_TTL_MS) {
         return;
     }
 
@@ -3335,6 +3301,13 @@ static void on_close_session_modal(lv_event_t *e) {
 static void start_new_session(ai_client_t *c, bool close_modal) {
     if (!c) return;
     cancel_active_stream(c, true);
+    if (c->sess.msg_count == 0) {
+        if (close_modal && c->sess_modal) {
+            close_session_modal(c);
+        }
+        a7_app_toast(c->app, "当前已是新会话", 1000);
+        return;
+    }
     a7_ai_scene_t cur_sc = c->sess.scene;
     a7_ai_session_free(&c->sess);
     (void)a7_ai_store_create(NULL, cur_sc, NULL, &c->sess);
@@ -3343,10 +3316,7 @@ static void start_new_session(ai_client_t *c, bool close_modal) {
     sync_input_bar_ui(c);
     update_state_ui(c, a7_app_now_ms());
     if (close_modal && c->sess_modal) {
-        lv_obj_delete(c->sess_modal);
-        c->sess_modal = NULL;
-        c->sess_list = NULL;
-        c->sess_hdr_lbl = NULL;
+        close_session_modal(c);
     }
     a7_app_toast(c->app, "已创建新会话", 1100);
 }
@@ -3377,11 +3347,19 @@ static void on_sess_select_click(lv_event_t *e) {
     const char *target_id = c->sess_metas[idx].id;
     if (strcmp(target_id, c->sess.id) != 0) {
         cancel_active_stream(c, true);
+        char old_empty_id[40];
+        old_empty_id[0] = '\0';
+        if (c->sess.msg_count == 0 && c->sess.id[0] != '\0') {
+            copy_str(old_empty_id, sizeof(old_empty_id), c->sess.id);
+        }
         a7_ai_session_t loaded;
         memset(&loaded, 0, sizeof(loaded));
         if (a7_ai_store_load(NULL, target_id, &loaded)) {
             a7_ai_session_free(&c->sess);
             c->sess = loaded;
+            if (old_empty_id[0] != '\0') {
+                (void)a7_ai_store_delete(NULL, old_empty_id);
+            }
             sync_scene_pill_ui(c);
             rebuild_chat_list(c);
             sync_input_bar_ui(c);
@@ -4581,6 +4559,9 @@ static void handle_stream_tick(ai_client_t *c, uint64_t now_ms) {
     bool cancelled = false;
     uint32_t elapsed_ms = 0;
     int tokens = 0;
+    int prompt_tokens = 0;
+    int cache_hit = 0;
+    int cache_miss = 0;
     char model_used[96];
     char finish_reason[32];
     char gen_title[128];
@@ -4628,6 +4609,9 @@ static void handle_stream_tick(ai_client_t *c, uint64_t now_ms) {
             cancelled = c->stream_cancelled;
             elapsed_ms = c->stream_elapsed_ms;
             tokens = c->stream_tokens;
+            prompt_tokens = c->stream_prompt_tokens;
+            cache_hit = c->stream_cache_hit;
+            cache_miss = c->stream_cache_miss;
             copy_str(model_used, sizeof(model_used), c->stream_model_used);
             copy_str(finish_reason, sizeof(finish_reason), c->stream_finish_reason);
             copy_str(gen_title, sizeof(gen_title), c->stream_title);
@@ -4754,11 +4738,12 @@ static void handle_stream_tick(ai_client_t *c, uint64_t now_ms) {
                          (unsigned)(c->last_elapsed_ms / 1000u),
                          (unsigned)((c->last_elapsed_ms % 1000u) / 100u));
             } else if (ok) {
-                int c_hit = c->stream_cache_hit;
-                int c_tot = c->stream_prompt_tokens > 0
-                                ? c->stream_prompt_tokens
-                                : (c_hit + c->stream_cache_miss);
+                int c_hit = cache_hit;
+                int c_tot = prompt_tokens > 0
+                                ? prompt_tokens
+                                : (c_hit + cache_miss);
                 int c_pct = (c_hit > 0 && c_tot > 0) ? ((c_hit * 100) / c_tot) : 0;
+                if (c_pct > 100) c_pct = 100;
                 if (tokens > 0 && c_hit > 0) {
                     snprintf(meta, sizeof(meta), "%s · %u.%us · %d tok · 缓存%d%%",
                              model_used[0] ? model_used : c->ai_cfg.model,
@@ -4812,6 +4797,10 @@ static void handle_stream_tick(ai_client_t *c, uint64_t now_ms) {
                                          NULL, think_ms, tokens) &&
                 c->sess.msg_count > 0) {
                 saved_idx = c->sess.msg_count - 1u;
+                int eff_pt = prompt_tokens > 0 ? prompt_tokens : (cache_hit + cache_miss);
+                if (eff_pt > 0 || cache_hit > 0) {
+                    (void)a7_ai_session_set_msg_cache_stats(&c->sess, saved_idx, eff_pt, cache_hit);
+                }
                 if (sources_snap && source_count > 0) {
                     (void)a7_ai_session_set_msg_sources(&c->sess, saved_idx,
                                                         sources_snap, source_count);
@@ -5103,6 +5092,7 @@ static void on_app_tick(a7_app_t *app, uint64_t now_ms, void *ud) {
         if (bal_res && bal_res->ok) {
             c->bal_info = *bal_res;
             c->bal_has_data = true;
+            c->bal_last_fetch_ms = now_ms;
             sync_deepseek_topbar_ui(c);
             sync_settings_ui(c);
             if (!bal_silent) {

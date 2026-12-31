@@ -2912,6 +2912,78 @@ static void test_v13_deepseek_chatbot_features(void) {
     free(res);
 }
 
+static void test_v14_math_fractions_and_cache(void) {
+    a7_ai_math_cache_clear();
+
+    /* 1. Half-open intervals must NOT get a spurious trailing ']' */
+    char *b_int = a7_ai_math_render_block("\\boxed{g(x)\\text{ 在 }[0,+\\infty)\\text{ 上单调递增}}", 44);
+    assert(b_int && strstr(b_int, "[0,+∞)") != NULL);
+    assert(strstr(b_int, "]]") == NULL);
+    assert(strstr(b_int, "┌") != NULL && strstr(b_int, "┘") != NULL);
+    free(b_int);
+
+    /* 2. Braceless & nested fractions (\frac35, \dfrac43, \frac m2, \boxed) */
+    char *b_fr = a7_ai_math_render_block("\\tan\\theta=\\frac{\\sin\\theta}{\\cos\\theta}=\\frac{-\\frac35}{\\frac45}=-\\frac34", 44);
+    assert(b_fr && strstr(b_fr, "─") != NULL && strstr(b_fr, "sinθ") != NULL && strstr(b_fr, "cosθ") != NULL);
+    free(b_fr);
+
+    char *b_box = a7_ai_math_render_block("\\boxed{C.\\ -\\frac34}", 44);
+    assert(b_box && strstr(b_box, "┌") != NULL && strstr(b_box, "─") != NULL && strstr(b_box, "3") != NULL && strstr(b_box, "4") != NULL);
+    free(b_box);
+
+    char *b_lg = a7_ai_math_render_block("2^{60}=10^{60\\lg 2}\\approx 10^{60\\times 0.3}=10^{18}", 44);
+    assert(b_lg && strstr(b_lg, "2⁶⁰") != NULL && strstr(b_lg, "10¹⁸") != NULL);
+    free(b_lg);
+
+    /* 3. \not combinator, degree symbol & inline fraction denominator parens */
+    char *i_not = a7_ai_math_render_inline("q\\not\\Rightarrow p");
+    assert(i_not && strstr(i_not, "⇏") != NULL && strstr(i_not, "not") == NULL);
+    free(i_not);
+
+    char *i_deg = a7_ai_math_render_inline("\\sin 30^\\circ = \\dfrac12");
+    assert(i_deg && strstr(i_deg, "30°") != NULL && strstr(i_deg, "1/2") != NULL);
+    free(i_deg);
+
+    char *i_den = a7_ai_math_render_inline("\\frac{-b}{2a}");
+    assert(i_den && strstr(i_den, "/(2a)") != NULL);
+    free(i_den);
+
+    /* 4. Currency $ guard in streaming Markdown preprocessor */
+    char *p_cur = a7_ai_md_prepare_streaming("价格约 $100 或 $200，公式 $x^2+1$ 正常。");
+    assert(p_cur && strstr(p_cur, "\\$100") != NULL && strstr(p_cur, "$x^2+1$") != NULL);
+    free(p_cur);
+
+    /* 5. Thread-safe LRU math render cache hit verification */
+    size_t h0 = 0, m0 = 0, e0 = 0;
+    a7_ai_math_cache_stats(&h0, &m0, &e0);
+    assert(e0 > 0);
+    char *b_again = a7_ai_math_render_block("\\boxed{C.\\ -\\frac34}", 44);
+    char *i_again = a7_ai_math_render_inline("q\\not\\Rightarrow p");
+    assert(b_again && i_again);
+    free(b_again);
+    free(i_again);
+    size_t h1 = 0, m1 = 0, e1 = 0;
+    a7_ai_math_cache_stats(&h1, &m1, &e1);
+    assert(h1 == h0 + 2u && m1 == m0);
+    a7_ai_math_cache_clear();
+
+    /* 6. Session store cache stats roundtrip persistence */
+    const char *sdir = "/tmp/a7_ut_ai_sessions_v14";
+    a7_ai_session_t s, ld;
+    assert(a7_ai_store_create(sdir, A7_AI_SCENE_SOLVE, "缓存测试", &s));
+    assert(a7_ai_session_append_msg(&s, A7_AI_ROLE_USER, "测试", NULL, NULL, 0, 0));
+    assert(a7_ai_session_append_msg(&s, A7_AI_ROLE_ASSISTANT, "回答", NULL, NULL, 120, 420));
+    assert(a7_ai_session_set_msg_cache_stats(&s, 1u, 3200, 2560));
+    assert(a7_ai_store_save(sdir, &s));
+    assert(a7_ai_store_load(sdir, s.id, &ld));
+    assert(ld.msg_count == 2u);
+    assert(ld.msgs[1].prompt_tokens == 3200 && ld.msgs[1].cache_hit_tokens == 2560);
+    a7_ai_session_free(&ld);
+    assert(a7_ai_store_delete(sdir, s.id));
+    (void)rmdir(sdir);
+    a7_ai_session_free(&s);
+}
+
 int main(void) {
     test_hal_rotate_corners_and_pitch();
     test_proc_stat_and_cpu_percent();
@@ -2940,6 +3012,7 @@ int main(void) {
     test_v11_ai_client_core();
     test_v12_deepseek_protocol_tools_and_pricing();
     test_v13_deepseek_chatbot_features();
+    test_v14_math_fractions_and_cache();
     printf("ALL CORE UNIT TESTS PASSED\n");
     return 0;
 }

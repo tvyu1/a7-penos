@@ -52,6 +52,10 @@ char *a7_ai_math_render_block(const char *latex, int max_cols);
  * Caller must free() the returned string. Returns NULL only on OOM. */
 char *a7_ai_math_render_inline(const char *latex);
 
+/* Math render LRU cache telemetry & cleanup (thread-safe, bounded 64 KiB) */
+void  a7_ai_math_cache_stats(size_t *out_hits, size_t *out_misses, size_t *out_entries);
+void  a7_ai_math_cache_clear(void);
+
 /* Sanitize raw/streaming Markdown before feeding to md4c:
  *  - Auto-closes unclosed trailing ``` / ~~~ code fences and $$ math blocks
  *  - Auto-closes unclosed trailing inline **, `, and $ tokens
@@ -85,6 +89,8 @@ typedef struct {
     uint64_t        timestamp_ms;
     uint32_t        think_ms;
     int             tokens;
+    int             prompt_tokens;
+    int             cache_hit_tokens;
     a7_ai_source_t *sources;        /* Optional heap-allocated web search sources */
     size_t          source_count;
 } a7_ai_chat_msg_t;
@@ -138,6 +144,12 @@ bool   a7_ai_session_set_msg_sources(a7_ai_session_t *sess,
                                      size_t idx,
                                      const a7_ai_source_t *sources,
                                      size_t count);
+
+/* Record prompt & KV-cache hit token counts on a message in `sess`. */
+bool   a7_ai_session_set_msg_cache_stats(a7_ai_session_t *sess,
+                                         size_t idx,
+                                         int prompt_tokens,
+                                         int cache_hit_tokens);
 
 /* Remove the last message in `sess` (returns false if empty). */
 bool   a7_ai_session_pop_last(a7_ai_session_t *sess);

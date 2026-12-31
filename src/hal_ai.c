@@ -12,6 +12,7 @@
 #include "a7os/scan_session.h"
 #include "sys_ipc_parse.h"
 
+#include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -28,6 +29,106 @@
 #define A7_CA_CERT_PATH       "/etc/ssl/certs/ca-certificates.crt"
 #define A7_HTTP_MARKER        "__A7_HTTP_CODE__:"
 #define A7_AI_MAX_RAW_IMG_SZ  (4u * 1024u * 1024u) /* 4 MiB hard cap for raw image read */
+#define A7_AI_IMG_CACHE_DIR   "/tmp/a7_ai_imgcache"
+#define A7_AI_IMG_CACHE_MAX   8u
+
+static bool read_file_bytes(const char *path, size_t max_bytes, uint8_t **out_buf, size_t *out_len);
+
+static uint64_t ai_fnv1a64(const void *data, size_t n) {
+    uint64_t h = 14695981039346656037ULL;
+    const uint8_t *p = (const uint8_t *)data;
+    for (size_t i = 0; i < n; i++) {
+        h ^= (uint64_t)p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static bool build_img_cache_path(const char *path, uint32_t max_dim,
+                                 char *out_path, size_t out_sz) {
+    struct stat st;
+    if (stat(path, &st) != 0 || st.st_size <= 0) return false;
+    char key[384];
+    int kn = snprintf(key, sizeof(key), "%s|%lld|%lld|%u",
+                      path, (long long)st.st_mtime, (long long)st.st_size, (unsigned)max_dim);
+    if (kn <= 0 || (size_t)kn >= sizeof(key)) return false;
+    uint64_t h = ai_fnv1a64(key, (size_t)kn);
+    int pn = snprintf(out_path, out_sz, "%s/%016llx.uri",
+                      A7_AI_IMG_CACHE_DIR, (unsigned long long)h);
+    return pn > 0 && (size_t)pn < out_sz;
+}
+
+static void prune_img_cache_dir(void) {
+    DIR *dp = opendir(A7_AI_IMG_CACHE_DIR);
+    if (!dp) return;
+    char oldest[160] = {0};
+    time_t oldest_m = (time_t)0x7FFFFFFF;
+    size_t count = 0;
+    struct dirent *ent;
+    while ((ent = readdir(dp)) != NULL) {
+        if (ent->d_name[0] == '.') continue;
+        size_t nl = strlen(ent->d_name);
+        if (nl < 5u || strcmp(ent->d_name + nl - 4u, ".uri") != 0) continue;
+        char fp[160];
+        if (snprintf(fp, sizeof(fp), "%s/%s", A7_AI_IMG_CACHE_DIR, ent->d_name) >= (int)sizeof(fp)) continue;
+        struct stat st;
+        if (stat(fp, &st) == 0) {
+            count++;
+            if (st.st_mtime <= oldest_m) {
+                oldest_m = st.st_mtime;
+                snprintf(oldest, sizeof(oldest), "%s", fp);
+            }
+        }
+    }
+    closedir(dp);
+    if (count > A7_AI_IMG_CACHE_MAX && oldest[0]) {
+        (void)unlink(oldest);
+    }
+}
+
+static char *read_img_cache_uri(const char *cache_path) {
+    uint8_t *buf = NULL;
+    size_t len = 0;
+    if (!read_file_bytes(cache_path, 6u * 1024u * 1024u, &buf, &len)) return NULL;
+    if (len < 16u || memcmp(buf, "data:image/", 11u) != 0) {
+        free(buf);
+        return NULL;
+    }
+    char *s = (char *)realloc(buf, len + 1u);
+    if (!s) {
+        free(buf);
+        return NULL;
+    }
+    s[len] = '\0';
+    return s;
+}
+
+static void save_img_cache_uri(const char *cache_path, const char *uri, size_t len) {
+    if (!cache_path || !cache_path[0] || !uri || len == 0) return;
+    (void)mkdir(A7_AI_IMG_CACHE_DIR, 0700);
+    char tmp[160];
+    int tn = snprintf(tmp, sizeof(tmp), "%s.tmp.%d", cache_path, (int)getpid());
+    if (tn <= 0 || (size_t)tn >= sizeof(tmp)) return;
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) return;
+    size_t written = 0;
+    bool ok = true;
+    while (written < len) {
+        ssize_t n = write(fd, uri + written, len - written);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            ok = false;
+            break;
+        }
+        written += (size_t)n;
+    }
+    if (close(fd) != 0) ok = false;
+    if (!ok || rename(tmp, cache_path) != 0) {
+        (void)unlink(tmp);
+    } else {
+        prune_img_cache_dir();
+    }
+}
 
 static uint64_t ai_now_ms(void) {
     struct timespec ts;
@@ -431,9 +532,19 @@ static const char *detect_mime(const uint8_t *b, size_t n) {
 }
 
 /* Convert a local image file (.png/.jpg/.webp/.pgm) into a compact data:image/...;base64,... URI.
- * Automatically downscales & zlib-compresses large 8-bit grayscale scans so 9MB scans shrink to ~150KB. */
+ * Automatically downscales & zlib-compresses large 8-bit grayscale scans so 9MB scans shrink to ~150KB.
+ * Caches deterministic encoded URIs in /tmp/a7_ai_imgcache for 0ms multi-turn KV Cache replay. */
 static char *prepare_image_data_uri(const char *path, uint32_t max_dim, char *err, size_t err_sz) {
     if (!path || path[0] == '\0') return NULL;
+    uint32_t eff_dim = max_dim ? max_dim : A7_AI_DEFAULT_MAX_IMG;
+
+    char cache_path[128] = {0};
+    bool has_cache_key = build_img_cache_path(path, eff_dim, cache_path, sizeof(cache_path));
+    if (has_cache_key) {
+        char *cached = read_img_cache_uri(cache_path);
+        if (cached) return cached;
+    }
+
     /* Allow up to 16 MiB on disk for uncompressed scan PNGs before downscaling */
     uint8_t *raw = NULL;
     size_t raw_len = 0;
@@ -552,6 +663,9 @@ static char *prepare_image_data_uri(const char *path, uint32_t max_dim, char *er
     }
     snprintf(uri, uri_sz, "data:%s;base64,%s", mime, b64);
     free(b64);
+    if (has_cache_key) {
+        save_img_cache_uri(cache_path, uri, strlen(uri));
+    }
     return uri;
 }
 

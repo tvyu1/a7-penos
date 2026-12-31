@@ -601,6 +601,16 @@ bool a7_ai_session_set_msg_sources(a7_ai_session_t *sess,
     return true;
 }
 
+bool a7_ai_session_set_msg_cache_stats(a7_ai_session_t *sess,
+                                       size_t idx,
+                                       int prompt_tokens,
+                                       int cache_hit_tokens) {
+    if (!sess || idx >= sess->msg_count) return false;
+    sess->msgs[idx].prompt_tokens = prompt_tokens > 0 ? prompt_tokens : 0;
+    sess->msgs[idx].cache_hit_tokens = cache_hit_tokens > 0 ? cache_hit_tokens : 0;
+    return true;
+}
+
 bool a7_ai_session_pop_last(a7_ai_session_t *sess) {
     if (!sess || sess->msg_count == 0) return false;
     free_msg_fields(&sess->msgs[sess->msg_count - 1u]);
@@ -702,6 +712,8 @@ static const char *parse_msg_object(const char *p, a7_ai_session_t *sess, size_t
     uint64_t ts_ms = 0;
     uint32_t think_ms = 0;
     int tokens = 0;
+    int prompt_tokens = 0;
+    int cache_hit_tokens = 0;
     a7_ai_source_t *srcs = NULL;
     size_t src_cnt = 0;
 
@@ -742,6 +754,12 @@ static const char *parse_msg_object(const char *p, a7_ai_session_t *sess, size_t
         } else if (strcmp(key, "tokens") == 0) {
             p = parse_json_i32(p, &tokens);
             if (!p) goto fail;
+        } else if (strcmp(key, "prompt_tokens") == 0) {
+            p = parse_json_i32(p, &prompt_tokens);
+            if (!p) goto fail;
+        } else if (strcmp(key, "cache_hit_tokens") == 0) {
+            p = parse_json_i32(p, &cache_hit_tokens);
+            if (!p) goto fail;
         } else if (strcmp(key, "sources") == 0 && *p == '[') {
             free(srcs);
             srcs = NULL;
@@ -765,8 +783,14 @@ static const char *parse_msg_object(const char *p, a7_ai_session_t *sess, size_t
                              content_jb.data ? content_jb.data : "",
                              (reason_jb.len > 0) ? reason_jb.data : NULL,
                              image_path, ts_ms, think_ms, tokens, false) &&
-            srcs && src_cnt > 0 && sess->msg_count > 0) {
-            (void)a7_ai_session_set_msg_sources(sess, sess->msg_count - 1u, srcs, src_cnt);
+            sess->msg_count > 0) {
+            size_t idx = sess->msg_count - 1u;
+            if (prompt_tokens > 0 || cache_hit_tokens > 0) {
+                (void)a7_ai_session_set_msg_cache_stats(sess, idx, prompt_tokens, cache_hit_tokens);
+            }
+            if (srcs && src_cnt > 0) {
+                (void)a7_ai_session_set_msg_sources(sess, idx, srcs, src_cnt);
+            }
         }
     }
 
@@ -917,6 +941,12 @@ bool a7_ai_store_save(const char *dir, const a7_ai_session_t *sess) {
                             (unsigned long long)m->timestamp_ms,
                             (unsigned)m->think_ms,
                             m->tokens) > 0);
+        if (m->prompt_tokens > 0 && ok) {
+            ok = ok && (fprintf(fp, ", \"prompt_tokens\": %d", m->prompt_tokens) > 0);
+        }
+        if (m->cache_hit_tokens > 0 && ok) {
+            ok = ok && (fprintf(fp, ", \"cache_hit_tokens\": %d", m->cache_hit_tokens) > 0);
+        }
         if (m->sources && m->source_count > 0 && ok) {
             ok = ok && (fputs(", \"sources\": [", fp) != EOF);
             for (size_t s = 0; s < m->source_count && ok; s++) {

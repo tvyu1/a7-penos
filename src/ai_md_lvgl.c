@@ -25,6 +25,375 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* ---------------- Pixel-Exact Monospace Math Font (8x17 / 16x17) ----------------
+ *
+ * libtexprintf aligns 2D fractions, roots, matrices, and boxes on a fixed column
+ * grid (1 col = normal char, 2 cols = CJK/fullwidth). Rendering that grid with
+ * proportional UI_FONT_14 (space=4px, '─'=14px) breaks every fraction bar.
+ *
+ * a7_font_mono_14 snaps every regular glyph to an exact 8px (or 16px wide) cell
+ * and synthesizes crisp 8x17 A8 bitmaps for box-drawing, fraction bars, radicals,
+ * and tall brackets so adjacent horizontal/vertical segments join with 0px gap
+ * and 0px overhang.
+ */
+
+#define MONO_CELL_W    8
+#define MONO_CELL_H    17
+#define MONO_BASE_LINE 4
+
+static bool is_mono_wide_cp(uint32_t cp) {
+    return (cp >= 0x1100u && cp <= 0x115Fu) ||
+           (cp >= 0x2E80u && cp <= 0x303Eu) ||
+           (cp >= 0x3040u && cp <= 0xA4CFu) ||
+           (cp >= 0xAC00u && cp <= 0xD7A3u) ||
+           (cp >= 0xF900u && cp <= 0xFAFFu) ||
+           (cp >= 0xFE10u && cp <= 0xFE19u) ||
+           (cp >= 0xFE30u && cp <= 0xFE6Bu) ||
+           (cp >= 0xFF01u && cp <= 0xFF60u) ||
+           (cp >= 0xFFE0u && cp <= 0xFFE6u) ||
+           (cp >= 0x20000u && cp <= 0x2FFFFu);
+}
+
+static bool is_synth_math_glyph(uint32_t cp) {
+    switch (cp) {
+    case 0x00AFu: /* ¯ macron */
+    case 0x203Eu: /* ‾ overline */
+    case 0x2320u: case 0x2321u: /* ⌠ ⌡ integral */
+    case 0x239Bu: case 0x239Cu: case 0x239Du: /* ⎛ ⎜ ⎝ */
+    case 0x239Eu: case 0x239Fu: case 0x23A0u: /* ⎞ ⎟ ⎠ */
+    case 0x23A1u: case 0x23A2u: case 0x23A3u: /* ⎡ ⎢ ⎣ */
+    case 0x23A4u: case 0x23A5u: case 0x23A6u: /* ⎤ ⎥ ⎦ */
+    case 0x23A7u: case 0x23A8u: case 0x23A9u: case 0x23AAu: /* ⎧ ⎨ ⎩ ⎪ */
+    case 0x23ABu: case 0x23ACu: case 0x23ADu: /* ⎫ ⎬ ⎭ */
+    case 0x23B2u: case 0x23B3u: /* ⎲ ⎳ summation */
+    case 0x2500u: case 0x2501u: case 0x2502u: /* ─ ━ │ */
+    case 0x250Cu: case 0x2510u: case 0x2514u: case 0x2518u: /* ┌ ┐ └ ┘ */
+    case 0x251Cu: case 0x2524u: case 0x252Cu: case 0x2534u: case 0x253Cu: /* ├ ┤ ┬ ┴ ┼ */
+    case 0x2551u: /* ║ */
+    case 0x2571u: case 0x2572u: /* ╱ ╲ */
+    case 0x2575u: case 0x2577u: /* ╵ ╷ */
+        return true;
+    default:
+        return false;
+    }
+}
+
+static inline void synth_px(uint8_t *buf, uint32_t stride, int x, int y, uint8_t v) {
+    if (x >= 0 && x < MONO_CELL_W && y >= 0 && y < MONO_CELL_H) {
+        if (v > buf[(size_t)y * stride + (size_t)x]) {
+            buf[(size_t)y * stride + (size_t)x] = v;
+        }
+    }
+}
+
+static void synth_hline(uint8_t *buf, uint32_t stride, int x0, int x1, int y) {
+    for (int x = x0; x <= x1; x++) synth_px(buf, stride, x, y, 255u);
+}
+
+static void synth_vline(uint8_t *buf, uint32_t stride, int x, int y0, int y1) {
+    for (int y = y0; y <= y1; y++) synth_px(buf, stride, x, y, 255u);
+}
+
+static void synth_line(uint8_t *buf, uint32_t stride, int x0, int y0, int x1, int y1) {
+    int dx = x1 - x0;
+    int dy = y1 - y0;
+    int steps = (dx < 0 ? -dx : dx);
+    int ady = (dy < 0 ? -dy : dy);
+    if (ady > steps) steps = ady;
+    if (steps == 0) {
+        synth_px(buf, stride, x0, y0, 255u);
+        return;
+    }
+    for (int i = 0; i <= steps; i++) {
+        int x = x0 + (dx * i + (dx >= 0 ? steps / 2 : -steps / 2)) / steps;
+        int y = y0 + (dy * i + (dy >= 0 ? steps / 2 : -steps / 2)) / steps;
+        synth_px(buf, stride, x, y, 255u);
+    }
+}
+
+static void render_synth_math_glyph(uint32_t cp, uint8_t *dst, uint32_t stride) {
+    for (int r = 0; r < MONO_CELL_H; r++) {
+        memset(dst + (size_t)r * stride, 0, stride);
+    }
+    const int mid_y = 8;
+    const int mid_x = 4;
+
+    switch (cp) {
+    case 0x2500u: /* ─ fraction bar / box horizontal */
+        synth_hline(dst, stride, 0, 7, mid_y);
+        break;
+    case 0x2501u: /* ━ thick horizontal */
+        synth_hline(dst, stride, 0, 7, mid_y);
+        synth_hline(dst, stride, 0, 7, mid_y + 1);
+        break;
+    case 0x00AFu: /* ¯ */
+    case 0x203Eu: /* ‾ overline */
+        synth_hline(dst, stride, 0, 7, 2);
+        break;
+    case 0x2502u: /* │ vertical */
+        synth_vline(dst, stride, mid_x, 0, 16);
+        break;
+    case 0x2551u: /* ║ double vertical */
+        synth_vline(dst, stride, 2, 0, 16);
+        synth_vline(dst, stride, 5, 0, 16);
+        break;
+    case 0x2575u: /* ╵ upper half vertical */
+        synth_vline(dst, stride, mid_x, 0, mid_y);
+        break;
+    case 0x2577u: /* ╷ lower half vertical */
+        synth_vline(dst, stride, mid_x, mid_y, 16);
+        break;
+    case 0x250Cu: /* ┌ */
+        synth_hline(dst, stride, mid_x, 7, mid_y);
+        synth_vline(dst, stride, mid_x, mid_y, 16);
+        break;
+    case 0x2510u: /* ┐ */
+        synth_hline(dst, stride, 0, mid_x, mid_y);
+        synth_vline(dst, stride, mid_x, mid_y, 16);
+        break;
+    case 0x2514u: /* └ */
+        synth_hline(dst, stride, mid_x, 7, mid_y);
+        synth_vline(dst, stride, mid_x, 0, mid_y);
+        break;
+    case 0x2518u: /* ┘ */
+        synth_hline(dst, stride, 0, mid_x, mid_y);
+        synth_vline(dst, stride, mid_x, 0, mid_y);
+        break;
+    case 0x251Cu: /* ├ */
+        synth_vline(dst, stride, mid_x, 0, 16);
+        synth_hline(dst, stride, mid_x, 7, mid_y);
+        break;
+    case 0x2524u: /* ┤ */
+        synth_vline(dst, stride, mid_x, 0, 16);
+        synth_hline(dst, stride, 0, mid_x, mid_y);
+        break;
+    case 0x252Cu: /* ┬ */
+        synth_hline(dst, stride, 0, 7, mid_y);
+        synth_vline(dst, stride, mid_x, mid_y, 16);
+        break;
+    case 0x2534u: /* ┴ */
+        synth_hline(dst, stride, 0, 7, mid_y);
+        synth_vline(dst, stride, mid_x, 0, mid_y);
+        break;
+    case 0x253Cu: /* ┼ */
+        synth_hline(dst, stride, 0, 7, mid_y);
+        synth_vline(dst, stride, mid_x, 0, 16);
+        break;
+    case 0x2572u: /* ╲ radical hook diagonal */
+        synth_line(dst, stride, 0, 0, 7, 16);
+        break;
+    case 0x2571u: /* ╱ forward diagonal */
+        synth_line(dst, stride, 7, 0, 0, 16);
+        break;
+    /* Tall parentheses: ⎛ ⎜ ⎝ ⎞ ⎟ ⎠ */
+    case 0x239Bu: /* ⎛ */
+        synth_px(dst, stride, 6, 2, 255u);
+        synth_px(dst, stride, 5, 3, 255u);
+        synth_px(dst, stride, 4, 4, 255u);
+        synth_px(dst, stride, 4, 5, 255u);
+        synth_vline(dst, stride, 3, 6, 16);
+        break;
+    case 0x239Cu: /* ⎜ */
+        synth_vline(dst, stride, 3, 0, 16);
+        break;
+    case 0x239Du: /* ⎝ */
+        synth_vline(dst, stride, 3, 0, 10);
+        synth_px(dst, stride, 4, 11, 255u);
+        synth_px(dst, stride, 4, 12, 255u);
+        synth_px(dst, stride, 5, 13, 255u);
+        synth_px(dst, stride, 6, 14, 255u);
+        break;
+    case 0x239Eu: /* ⎞ */
+        synth_px(dst, stride, 1, 2, 255u);
+        synth_px(dst, stride, 2, 3, 255u);
+        synth_px(dst, stride, 3, 4, 255u);
+        synth_px(dst, stride, 3, 5, 255u);
+        synth_vline(dst, stride, 4, 6, 16);
+        break;
+    case 0x239Fu: /* ⎟ */
+        synth_vline(dst, stride, 4, 0, 16);
+        break;
+    case 0x23A0u: /* ⎠ */
+        synth_vline(dst, stride, 4, 0, 10);
+        synth_px(dst, stride, 3, 11, 255u);
+        synth_px(dst, stride, 3, 12, 255u);
+        synth_px(dst, stride, 2, 13, 255u);
+        synth_px(dst, stride, 1, 14, 255u);
+        break;
+    /* Tall square brackets: ⎡ ⎢ ⎣ ⎤ ⎥ ⎦ */
+    case 0x23A1u: /* ⎡ */
+        synth_hline(dst, stride, 2, 6, 2);
+        synth_vline(dst, stride, 2, 2, 16);
+        break;
+    case 0x23A2u: /* ⎢ */
+        synth_vline(dst, stride, 2, 0, 16);
+        break;
+    case 0x23A3u: /* ⎣ */
+        synth_vline(dst, stride, 2, 0, 14);
+        synth_hline(dst, stride, 2, 6, 14);
+        break;
+    case 0x23A4u: /* ⎤ */
+        synth_hline(dst, stride, 1, 5, 2);
+        synth_vline(dst, stride, 5, 2, 16);
+        break;
+    case 0x23A5u: /* ⎥ */
+        synth_vline(dst, stride, 5, 0, 16);
+        break;
+    case 0x23A6u: /* ⎦ */
+        synth_vline(dst, stride, 5, 0, 14);
+        synth_hline(dst, stride, 1, 5, 14);
+        break;
+    /* Tall curly braces: ⎧ ⎨ ⎩ ⎪ ⎫ ⎬ ⎭ */
+    case 0x23A7u: /* ⎧ */
+        synth_hline(dst, stride, 5, 6, 2);
+        synth_px(dst, stride, 4, 3, 255u);
+        synth_vline(dst, stride, 4, 4, 16);
+        break;
+    case 0x23A8u: /* ⎨ */
+        synth_vline(dst, stride, 4, 0, 6);
+        synth_px(dst, stride, 3, 7, 255u);
+        synth_px(dst, stride, 2, 8, 255u);
+        synth_px(dst, stride, 3, 9, 255u);
+        synth_vline(dst, stride, 4, 10, 16);
+        break;
+    case 0x23A9u: /* ⎩ */
+        synth_vline(dst, stride, 4, 0, 13);
+        synth_px(dst, stride, 4, 13, 255u);
+        synth_hline(dst, stride, 5, 6, 14);
+        break;
+    case 0x23AAu: /* ⎪ */
+        synth_vline(dst, stride, 4, 0, 16);
+        break;
+    case 0x23ABu: /* ⎫ */
+        synth_hline(dst, stride, 1, 2, 2);
+        synth_px(dst, stride, 3, 3, 255u);
+        synth_vline(dst, stride, 3, 4, 16);
+        break;
+    case 0x23ACu: /* ⎬ */
+        synth_vline(dst, stride, 3, 0, 6);
+        synth_px(dst, stride, 4, 7, 255u);
+        synth_px(dst, stride, 5, 8, 255u);
+        synth_px(dst, stride, 4, 9, 255u);
+        synth_vline(dst, stride, 3, 10, 16);
+        break;
+    case 0x23ADu: /* ⎭ */
+        synth_vline(dst, stride, 3, 0, 13);
+        synth_hline(dst, stride, 1, 2, 14);
+        break;
+    /* Summation ⎲ ⎳ */
+    case 0x23B2u: /* ⎲ */
+        synth_hline(dst, stride, 0, 7, 1);
+        synth_px(dst, stride, 7, 2, 255u);
+        synth_line(dst, stride, 0, 2, 6, 16);
+        break;
+    case 0x23B3u: /* ⎳ */
+        synth_line(dst, stride, 6, 0, 0, 14);
+        synth_hline(dst, stride, 0, 7, 15);
+        synth_px(dst, stride, 7, 14, 255u);
+        break;
+    /* Integral ⌠ ⌡ */
+    case 0x2320u: /* ⌠ */
+        synth_hline(dst, stride, 5, 6, 1);
+        synth_px(dst, stride, 4, 2, 255u);
+        synth_vline(dst, stride, 4, 3, 16);
+        break;
+    case 0x2321u: /* ⌡ */
+        synth_vline(dst, stride, 4, 0, 13);
+        synth_px(dst, stride, 3, 14, 255u);
+        synth_hline(dst, stride, 1, 2, 15);
+        break;
+    default:
+        break;
+    }
+}
+
+static const lv_font_t *mono_sub_font(uint32_t tag) {
+    const lv_font_t *f = UI_FONT_14;
+    for (uint32_t i = 0; i < tag && f; i++) {
+        f = f->fallback;
+    }
+    return f;
+}
+
+static bool mono_get_glyph_dsc(const lv_font_t *font, lv_font_glyph_dsc_t *dsc_out,
+                               uint32_t letter, uint32_t letter_next) {
+    (void)letter_next;
+    if (is_synth_math_glyph(letter)) {
+        dsc_out->resolved_font = font;
+        dsc_out->adv_w = MONO_CELL_W;
+        dsc_out->box_w = MONO_CELL_W;
+        dsc_out->box_h = MONO_CELL_H;
+        dsc_out->ofs_x = 0;
+        dsc_out->ofs_y = -MONO_BASE_LINE;
+        dsc_out->format = LV_FONT_GLYPH_FORMAT_A8;
+        dsc_out->is_placeholder = 0;
+        dsc_out->gid.index = (3u << 30) | (letter & 0x3FFFFFFFu);
+        return true;
+    }
+
+    const lv_font_t *f = UI_FONT_14;
+    uint32_t tag = 0;
+    bool found = false;
+    while (f && tag < 3u) {
+        if (f->get_glyph_dsc(f, dsc_out, letter, 0) && !dsc_out->is_placeholder) {
+            found = true;
+            break;
+        }
+        f = f->fallback;
+        tag++;
+    }
+    if (!found) return false;
+
+    uint16_t cell_w = is_mono_wide_cp(letter) ? (uint16_t)(MONO_CELL_W * 2) : (uint16_t)MONO_CELL_W;
+    dsc_out->adv_w = cell_w;
+    if (dsc_out->box_w > 0) {
+        int centered = ((int)cell_w - (int)dsc_out->box_w) / 2;
+        if (centered < 0) centered = 0;
+        dsc_out->ofs_x = (int16_t)centered;
+    } else {
+        dsc_out->ofs_x = 0;
+    }
+    dsc_out->gid.index = (tag << 30) | (dsc_out->gid.index & 0x3FFFFFFFu);
+    return true;
+}
+
+static const void *mono_get_glyph_bitmap(lv_font_glyph_dsc_t *g_dsc, lv_draw_buf_t *draw_buf) {
+    if (!g_dsc || !draw_buf || !draw_buf->data) return NULL;
+    uint32_t tag = g_dsc->gid.index >> 30;
+    uint32_t orig_gid = g_dsc->gid.index & 0x3FFFFFFFu;
+
+    if (tag == 3u) {
+        uint32_t stride = draw_buf->header.stride
+                              ? draw_buf->header.stride
+                              : lv_draw_buf_width_to_stride(MONO_CELL_W, LV_COLOR_FORMAT_A8);
+        if (stride < MONO_CELL_W ||
+            (draw_buf->data_size > 0 && (size_t)MONO_CELL_H * (size_t)stride > draw_buf->data_size)) {
+            return NULL;
+        }
+        render_synth_math_glyph(orig_gid, draw_buf->data, stride);
+        return draw_buf;
+    }
+
+    const lv_font_t *sub = mono_sub_font(tag);
+    if (!sub || !sub->get_glyph_bitmap) return NULL;
+    lv_font_glyph_dsc_t sub_dsc = *g_dsc;
+    sub_dsc.resolved_font = sub;
+    sub_dsc.gid.index = orig_gid;
+    return sub->get_glyph_bitmap(&sub_dsc, draw_buf);
+}
+
+static const lv_font_t a7_font_mono_14 = {
+    .get_glyph_dsc = mono_get_glyph_dsc,
+    .get_glyph_bitmap = mono_get_glyph_bitmap,
+    .release_glyph = NULL,
+    .line_height = MONO_CELL_H,
+    .base_line = MONO_BASE_LINE,
+    .subpx = LV_FONT_SUBPX_NONE,
+    .kerning = LV_FONT_KERNING_NONE,
+    .dsc = NULL,
+    .fallback = NULL,
+};
+
 #define MD_MAX_PARENT_DEPTH 8
 #define MD_MAX_LIST_DEPTH   6
 #define MD_MAX_TABLE_ROWS   32
@@ -366,9 +735,9 @@ static void create_math_block_card(md_ctx_t *ctx, const char *latex) {
     lv_obj_set_width(lbl, LV_SIZE_CONTENT);
     lv_obj_set_height(lbl, LV_SIZE_CONTENT);
     lv_label_set_long_mode(lbl, LV_LABEL_LONG_CLIP);
-    lv_obj_set_style_text_font(lbl, UI_FONT_14, 0);
+    lv_obj_set_style_text_font(lbl, &a7_font_mono_14, 0);
     lv_obj_set_style_text_color(lbl, lv_color_hex(ctx->pal.math_text), 0);
-    lv_obj_set_style_text_line_space(lbl, 1, 0);
+    lv_obj_set_style_text_line_space(lbl, 0, 0);
     lv_label_set_text(lbl, rendered);
 
     free(rendered);
@@ -409,7 +778,7 @@ static void create_code_block_card(md_ctx_t *ctx) {
     lv_obj_set_width(lbl, LV_SIZE_CONTENT);
     lv_obj_set_height(lbl, LV_SIZE_CONTENT);
     lv_label_set_long_mode(lbl, LV_LABEL_LONG_CLIP);
-    lv_obj_set_style_text_font(lbl, UI_FONT_14, 0);
+    lv_obj_set_style_text_font(lbl, &a7_font_mono_14, 0);
     lv_obj_set_style_text_color(lbl, lv_color_hex(ctx->pal.code_text), 0);
     lv_obj_set_style_text_line_space(lbl, 1, 0);
     lv_label_set_text(lbl, ctx->code_buf.data);
