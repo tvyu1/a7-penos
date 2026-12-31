@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     A7-PenOS v2.2 Safe Incremental ADB Deployer (Slot B Only)
 
@@ -13,13 +13,21 @@
     powershell -ExecutionPolicy Bypass -File e:\a7kaifa\a7-penos\scripts\deploy_os_v2.ps1
 #>
 param(
-    [string]$Serial = "A7PENOS000000001",
+    [string]$Serial = "",
     [switch]$Rebuild
 )
 
 $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $ArmDir   = Join-Path $RepoRoot "build\arm"
+
+if ([string]::IsNullOrWhiteSpace($Serial)) {
+    $devs = @(& adb devices | Select-String -Pattern '^(\S+)\s+device$' | ForEach-Object { $_.Matches[0].Groups[1].Value })
+    if ($devs.Count -eq 0) { throw "未检测到已授权的 ADB 设备，请确认 USB 调试已开启并连接电脑。" }
+    if ($devs.Count -gt 1) { throw "检测到多台 ADB 设备 ($($devs -join ', '))，请使用 -Serial 指定目标设备序列号。" }
+    $Serial = $devs[0]
+    Write-Host "自动选择 ADB 设备: $Serial" -ForegroundColor Cyan
+}
 
 function Invoke-Adb {
     param([string[]]$AdbArgs)

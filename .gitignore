@@ -9,15 +9,27 @@ out/
 *.png
 *.ext4
 *.img
+*.gz
 *.tar.gz
+*.zip
+*.log
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
 
 # Third-party fetched sources (pinned by script)
 third_party/lvgl/
 third_party/fonts/
 
-# Local caches & backups (never commit device dumps or keys)
+# Local caches, secrets & backups (never commit device dumps, cookies, or keys)
 .cache/
 backups/
 dropbear_*_host_key
 *.key
 wpa_supplicant.conf
+ai.conf
+ocr.conf
+asr.conf
+cookies.json

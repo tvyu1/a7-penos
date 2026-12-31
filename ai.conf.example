@@ -1,0 +1,31 @@
+# A7-PenOS AI 配置模板（请勿提交真实 API Key）
+# 复制到笔上 /userdata/a7os/ai.conf，建议权限设置为 0600：
+#   adb push ai.conf /userdata/a7os/ai.conf
+#   adb shell "chmod 600 /userdata/a7os/ai.conf"
+
+# DeepSeek 官方示例（也支持 OpenAI / Qwen / SiliconFlow / Ollama 等兼容接口）
+base_url=https://api.deepseek.com/v1
+api_key=sk-your-deepseek-api-key-here
+model=deepseek-chat
+vision_model=deepseek-chat
+
+# 联网搜索 / 网页抓取 / 云端 OCR / 云端 ASR（1=开启，0=关闭）
+web_search=1
+web_fetch=1
+cloud_ocr=1
+cloud_asr=1
+
+# 推理与生成参数
+reasoning_effort=off
+temperature=0.3
+max_tokens=1024
+stream=1
+timeout_sec=45
+connect_timeout_sec=10
+
+# 可选 TTS 配置
+# tts_model=tts-1
+# tts_voice=alloy
+
+# 可选代理（例如局域网代理）
+# proxy=http://192.168.1.2:7890

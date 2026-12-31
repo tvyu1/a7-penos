@@ -3,14 +3,14 @@
 # Runs in WSL (root). NEVER writes to any device flash/eMMC partition.
 #
 # Usage:
-#   bash scripts/stage2/build_rootfs_b.sh [--serial A7PENOS000000001] [--refresh-cache] [--size 256M]
+#   bash scripts/stage2/build_rootfs_b.sh [--serial <ADB_SERIAL>] [--refresh-cache] [--size 256M]
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
-SERIAL="A7PENOS000000001"
+SERIAL=""
 REFRESH_CACHE=0
 IMG_SIZE="256M"
 
@@ -72,6 +72,14 @@ extract_rootfs_a_cache() {
     if [ -z "$ADB_CMD" ]; then
         echo "ERROR: adb / adb.exe not found; cannot populate $ROOTFS_A cache." >&2
         exit 1
+    fi
+
+    if [ -z "$SERIAL" ]; then
+        SERIAL="$("$ADB_CMD" devices | tr -d '\r' | awk '$2=="device"{print $1; exit}')"
+        if [ -z "$SERIAL" ]; then
+            echo "ERROR: no authorized ADB device found; pass --serial <SERIAL>." >&2
+            exit 1
+        fi
     fi
 
     echo "[1/7] Pulling read-only stock rootfs_a subset from device $SERIAL into $ROOTFS_A..."
@@ -296,6 +304,13 @@ for rel in \
     "etc/alsa"; do
     copy_if_exists "$rel"
 done
+# Never copy live device Wi-Fi credentials into rootfs_b.ext4; write a clean template instead.
+cat > "$STAGING/etc/wpa_supplicant.conf" <<'EOF'
+ctrl_interface=/var/run/wpa_supplicant
+ap_scan=1
+update_config=1
+EOF
+chmod 0600 "$STAGING/etc/wpa_supplicant.conf"
 ln -snf ../tmp/resolv.conf "$STAGING/etc/resolv.conf"
 
 # 3f. Install freshly stripped a7-shell, CLI tools, CA certs, and first-party apps

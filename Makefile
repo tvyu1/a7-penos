@@ -33,7 +33,7 @@ LVGL_LIB     := $(BUILD_DIR)/liblvgl.a
 CFLAGS_COMMON := -std=c11 -O2 -Wall -Wextra -Wshadow -I. -Iinclude -Isrc -Ithird_party
 CFLAGS_ARM    := $(CFLAGS_COMMON) -MMD -MP -march=armv7-a -mfpu=neon-vfpv4 -mfloat-abi=hard \
                  --sysroot=$(SYSROOT) -I$(DEPS_INC) -I$(DEPS_INC)/libdrm \
-                 -I/mnt/e/a7kaifa/bilinext/bilipen-y09/native/third_party/headers/freetype \
+                 -I$(DEPS_INC)/freetype2 \
                  -DLV_CONF_INCLUDE_SIMPLE -D_GNU_SOURCE
 CXXFLAGS_ARM  := -std=c++14 -O2 -Wall -Wextra -MMD -MP -I. -Iinclude -Isrc \
                  -march=armv7-a -mfpu=neon-vfpv4 -mfloat-abi=hard \
@@ -243,7 +243,7 @@ HOST_CORE_SRCS      := src/hal_scanner.c src/hal_audio.c src/sys_prefs.c src/sys
                        src/scan_session.c src/ui/ui_kbd.c \
                        src/fonts/font_cn_14.c src/fonts/font_cn_18.c src/fonts/font_cn_full_18.c
 HOST_CORE_OBJS      := $(patsubst src/%.c,$(HOST_DIR)/core/%.o,$(HOST_CORE_SRCS)) $(HOST_MD4C_OBJS) $(HOST_TEXPRINTF_OBJS)
-PREVIEW_OUT         ?= build/host/preview
+PREVIEW_OUT         ?= $(HOST_DIR)/preview
 
 $(HOST_DIR)/lvgl/%.o: third_party/lvgl/src/%.c lv_conf.h
 	@mkdir -p $(dir $@)
