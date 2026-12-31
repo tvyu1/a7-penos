@@ -9,7 +9,7 @@
 | **A7-PenOS**（本仓库） | https://github.com/tvyu1/a7-penos | 精简双系统桌面 OS、HAL/App SDK、B 槽构建与安全刷机脚本 |
 | **a7-music（笔上音乐）** | https://github.com/tvyu1/a7-music | 原生 LVGL 播放器 + `a7-playerd` + Rust `a7-musicd` 多音源聚合 |
 | **a7-ai-client（AI 助手）** | https://github.com/tvyu1/a7-ai-client | 流式 Markdown、2D 数学公式渲染、扫描拼图搜题、联网搜索与 OCR/ASR/TTS |
-| **BiliNext / BiliPen（笔上哔哩）** | https://github.com/tvyu1/bilinext · https://github.com/tvyu1/bilipen | 独立开源 B 站客户端（请直接前往对应仓库获取） |
+| **BiliNext（笔上哔哩）** | https://github.com/tvyu1/bilinext | 独立开源 B 站客户端（请直接前往对应仓库获取） |
 
 > 提示：本仓库**不包含**任何个人 API Key、Wi-Fi 密码、Cookie、设备序列号，也**不包含**有道闭源 OCR 模型文件（请在本地从自己设备的原厂 A 槽提取）。
 
